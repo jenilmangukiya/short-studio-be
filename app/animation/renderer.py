@@ -147,7 +147,10 @@ def build_ffmpeg_zoompan_filter(
     fx = valid_plan.focal_x
     fy = valid_plan.focal_y
 
-    if valid_plan.animation_type in ("pan-left", "pan-right", "pan-up", "pan-down", "subtle-drift"):
+    if valid_plan.animation_type in (
+        "pan-left", "pan-right", "pan-up", "pan-down", "subtle-drift",
+        "pan_left", "pan_right", "pan_up", "pan_down", "drift",
+    ):
         # Explicit pan or drift with smooth interpolation inside valid crop bounds [0, iw - trunc(iw/zoom)]
         x_start = valid_plan.start_x
         x_end = valid_plan.end_x

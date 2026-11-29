@@ -5,7 +5,17 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal, get_args
 
+from app.schemas import BeatMotionPlan, MotionIntensity, MotionMovementType
+
 AnimationType = Literal[
+    "push_in",
+    "pull_out",
+    "pan_left",
+    "pan_right",
+    "pan_up",
+    "pan_down",
+    "drift",
+    "static",
     "zoom-in",
     "zoom-out",
     "pan-left",
@@ -13,10 +23,17 @@ AnimationType = Literal[
     "pan-up",
     "pan-down",
     "subtle-drift",
-    "static",
 ]
 
 ALLOWED_ANIMATION_TYPES: tuple[str, ...] = (
+    "push_in",
+    "pull_out",
+    "pan_left",
+    "pan_right",
+    "pan_up",
+    "pan_down",
+    "drift",
+    "static",
     "zoom-in",
     "zoom-out",
     "pan-left",
@@ -24,7 +41,6 @@ ALLOWED_ANIMATION_TYPES: tuple[str, ...] = (
     "pan-up",
     "pan-down",
     "subtle-drift",
-    "static",
 )
 
 # Subtitle safety boundary: focal point center should not drift below 68% frame height
@@ -34,10 +50,10 @@ DEFAULT_SUBJECT_Y: float = 0.42
 
 @dataclass
 class AnimationPlan:
-    """Structured camera animation instructions for a single scene in a video.
+    """Structured camera animation instructions for a single scene or visual beat in a video.
 
     Attributes:
-        animation_type: Camera movement style ('zoom-in', 'zoom-out', 'pan-left', etc.).
+        animation_type: Camera movement style ('push_in', 'pull_out', 'pan_left', etc.).
         focal_point: Description of the subject or focal element the camera tracks.
         focal_x: Normalized horizontal coordinate of focal subject (0.0 to 1.0).
         focal_y: Normalized vertical coordinate of focal subject (0.0 to 1.0).
@@ -47,12 +63,12 @@ class AnimationPlan:
         start_y: Normalized starting camera viewport center Y (0.0 to 1.0).
         end_x: Normalized ending camera viewport center X (0.0 to 1.0).
         end_y: Normalized ending camera viewport center Y (0.0 to 1.0).
-        intensity: Movement intensity ('subtle', 'moderate', 'restrained').
-        duration_seconds: Scene duration in seconds.
-        reasoning: Brief explanation of why this motion suits the scene composition and narration.
+        intensity: Movement intensity ('subtle', 'moderate', 'dramatic').
+        duration_seconds: Beat duration in seconds.
+        reasoning: Brief explanation of why this motion suits the composition and narration.
     """
 
-    animation_type: AnimationType = "zoom-in"
+    animation_type: AnimationType = "push_in"
     focal_point: str = ""
     focal_x: float = 0.5
     focal_y: float = DEFAULT_SUBJECT_Y
@@ -76,9 +92,23 @@ class AnimationPlan:
         Prevents extreme zoom, out-of-bounds crops, subtitle collisions, or invalid types.
         """
         # Validate animation type
-        anim_type = str(self.animation_type).lower().strip()
+        raw_type = str(self.animation_type).lower().strip()
+        alias_map = {
+            "zoom-in": "push_in",
+            "zoom_in": "push_in",
+            "zoom": "push_in",
+            "zoom-out": "pull_out",
+            "zoom_out": "pull_out",
+            "subtle-drift": "drift",
+            "subtle_drift": "drift",
+            "pan-left": "pan_left",
+            "pan-right": "pan_right",
+            "pan-up": "pan_up",
+            "pan-down": "pan_down",
+        }
+        anim_type = alias_map.get(raw_type, raw_type)
         if anim_type not in ALLOWED_ANIMATION_TYPES:
-            anim_type = "zoom-in"
+            anim_type = "push_in"
 
         # Clamp zoom scales to restrained range to preserve image clarity
         limit = max(1.00, float(max_scale))

@@ -22,12 +22,9 @@ import subprocess
 import uuid
 import pytest
 
-from app.animation.crop import (
-    QUESTIONABLE_REUSE_MAX_SCALE,
-    SAFE_REUSE_MAX_SCALE,
-    calculate_portrait_crop,
-    evaluate_beat_crop_feasibility,
-)
+from app.animation.crop import calculate_portrait_crop
+from app.animation.planner import resolve_beat_motion_plan
+from app.schemas import BeatMotionPlan
 from app.config import settings
 from app.images.mock import create_solid_png
 from app.steps.render import (
@@ -275,33 +272,22 @@ def test_resolve_beat_image_explicit_source_image_id(tmp_path):
 # 4. Feasibility Classification & Handling Tests
 # ===========================================================================
 
-def test_crop_feasibility_safe_reuse():
-    """Verify moderate reframing (wide to medium) yields safe_reuse."""
-    beat = {"shot_type": "medium", "camera_angle": "eye-level"}
-    parent = {"shot_type": "wide", "camera_angle": "eye-level"}
+def test_beat_canonical_motion_resolution():
+    """Verify visual beat canonical motion resolution for push_in, pull_out, and static."""
+    plan_push = resolve_beat_motion_plan(BeatMotionPlan(movement="push_in"), duration_seconds=2.5)
+    assert plan_push.animation_type == "push_in"
+    assert plan_push.start_scale == 1.000
+    assert plan_push.end_scale == 1.050
 
-    feasibility = evaluate_beat_crop_feasibility(beat, parent, 1024, 1536)
-    assert feasibility.status == "safe_reuse"
-    assert feasibility.scale_factor <= SAFE_REUSE_MAX_SCALE
+    plan_pull = resolve_beat_motion_plan(BeatMotionPlan(movement="pull_out"), duration_seconds=2.5)
+    assert plan_pull.animation_type == "pull_out"
+    assert plan_pull.start_scale == 1.050
+    assert plan_pull.end_scale == 1.000
 
-
-def test_crop_feasibility_questionable_reuse():
-    """Verify higher reframing (wide to close-up) yields questionable_reuse."""
-    beat = {"shot_type": "close-up", "camera_angle": "eye-level"}
-    parent = {"shot_type": "wide", "camera_angle": "eye-level"}
-
-    feasibility = evaluate_beat_crop_feasibility(beat, parent, 1024, 1536)
-    assert feasibility.status == "questionable_reuse"
-    assert SAFE_REUSE_MAX_SCALE < feasibility.scale_factor <= QUESTIONABLE_REUSE_MAX_SCALE
-
-
-def test_crop_feasibility_new_image_needed():
-    """Verify extreme reframing (wide to macro) or incompatible angle yields new_image_needed."""
-    beat = {"shot_type": "macro", "camera_angle": "eye-level"}
-    parent = {"shot_type": "wide", "camera_angle": "eye-level"}
-
-    feasibility = evaluate_beat_crop_feasibility(beat, parent, 1024, 1536)
-    assert feasibility.status == "new_image_needed"
+    plan_static = resolve_beat_motion_plan(BeatMotionPlan(movement="static"), duration_seconds=2.5)
+    assert plan_static.animation_type == "static"
+    assert plan_static.start_scale == 1.000
+    assert plan_static.end_scale == 1.000
 
 
 # ===========================================================================
@@ -428,8 +414,8 @@ def test_end_to_end_render_mixed_scenes_beats_and_legacy(tmp_path, monkeypatch):
                         "index": 1,
                         "shot_type": "wide",
                         "visual_beats": [
-                            {"id": "b1_1", "order": 1, "shot_type": "wide"},
-                            {"id": "b1_2", "order": 2, "shot_type": "medium"},
+                            {"id": "b1_1", "order": 1, "shot_type": "wide", "motion": {"movement": "push_in"}},
+                            {"id": "b1_2", "order": 2, "shot_type": "medium", "motion": {"movement": "pull_out"}},
                         ],
                     },
                     {
@@ -471,31 +457,13 @@ def test_end_to_end_render_mixed_scenes_beats_and_legacy(tmp_path, monkeypatch):
         },
     }
 
-    res = generate_render_step(video, prev)
-
-    assert res["render"]["scenes_rendered"] == 2
-    assert res["render"]["beats_rendered"] == 2
-    assert res["render"]["render_mode"] == "visual_beats"
-
-    anims = res["render"]["animations"]
-    assert len(anims) == 3
-    # Scene 1: Beat 1 and Beat 2
-    assert anims[0]["scene_index"] == 1
-    assert anims[0]["render_mode"] == "visual_beat"
-    assert anims[1]["scene_index"] == 1
-    assert anims[1]["render_mode"] == "visual_beat"
-
-    # Scene 2: Legacy scene-level render
-    assert anims[2]["scene_index"] == 2
-    assert anims[2]["render_mode"] == "scene"
-
-    # Total frames match continuous duration (1.2s * 30fps = 36 frames)
-    total_frames = sum(a["frames"] for a in anims)
-    assert total_frames == 36
+    # In Phase 2B canonical architecture, a scene lacking visual beats fails closed
+    with pytest.raises(PipelineError, match="missing or unallocatable visual beats"):
+        generate_render_step(video, prev)
 
 
-def test_end_to_end_render_new_image_needed_conservative_fallback(tmp_path, monkeypatch):
-    """Verify beat with new_image_needed uses conservative full framing without generating images."""
+def test_end_to_end_render_beat_canonical_motion(tmp_path, monkeypatch):
+    """Verify beat with canonical motion renders correctly."""
     monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
     monkeypatch.setattr(settings, "render_fps", 30)
 
@@ -509,7 +477,6 @@ def test_end_to_end_render_new_image_needed_conservative_fallback(tmp_path, monk
     wav_rel = f"{video.id}/narration.wav"
     (tmp_path / wav_rel).write_bytes(create_mock_wav(0.6, 24000))
 
-    # Beat specifies 'macro' from 'wide' parent and 'new_image' strategy
     prev = {
         "storyboard": {
             "storyboard": {
@@ -522,8 +489,8 @@ def test_end_to_end_render_new_image_needed_conservative_fallback(tmp_path, monk
                                 "id": "beat_extreme",
                                 "order": 1,
                                 "shot_type": "macro",
-                                "image_strategy": "new_image",
                                 "visual_description": "Sub-atomic detail of silicon",
+                                "motion": {"movement": "pull_out", "intensity": "moderate"},
                             }
                         ],
                     }
@@ -554,12 +521,10 @@ def test_end_to_end_render_new_image_needed_conservative_fallback(tmp_path, monk
 
     assert "render" in res
     anim = res["render"]["animations"][0]
-    assert anim["feasibility_status"] == "new_image_needed"
-    assert anim["fallback_applied"] == "conservative_parent_framing"
-    assert len(anim["warnings"]) > 0
-    assert "requires new image" in anim["warnings"][0]
+    assert anim["render_mode"] == "visual_beat"
+    assert anim["motion"]["movement"] == "pull_out"
+    assert anim["animation_type"] == "pull_out"
 
-    # Video successfully renders using the fallback
     final_file = Path(res["video_path"])
     assert final_file.is_file()
 
@@ -649,7 +614,13 @@ def test_render_audio_above_frame_boundary(tmp_path, monkeypatch):
         "storyboard": {
             "storyboard": {
                 "scenes": [
-                    {"index": 1, "shot_type": "wide"}
+                    {
+                        "index": 1,
+                        "shot_type": "wide",
+                        "visual_beats": [
+                            {"id": "b1", "order": 1, "shot_type": "wide", "motion": {"movement": "push_in"}}
+                        ],
+                    }
                 ]
             }
         },
@@ -658,7 +629,14 @@ def test_render_audio_above_frame_boundary(tmp_path, monkeypatch):
             "audio_file": wav_rel,
             "voiceover": {
                 "items": [
-                    {"index": 1, "status": "ok", "duration_seconds": 0.612}
+                    {
+                        "index": 1,
+                        "status": "ok",
+                        "duration_seconds": 0.612,
+                        "visual_beats": [
+                            {"id": "b1", "order": 1, "start_time": 0.0, "end_time": 0.612, "duration_seconds": 0.612}
+                        ],
+                    }
                 ]
             },
         },
@@ -694,12 +672,33 @@ def test_render_audio_below_frame_boundary(tmp_path, monkeypatch):
     (tmp_path / wav_rel).write_bytes(create_mock_wav(0.590, 24000))
 
     prev = {
-        "storyboard": {"storyboard": {"scenes": [{"index": 1, "shot_type": "wide"}]}},
+        "storyboard": {
+            "storyboard": {
+                "scenes": [
+                    {
+                        "index": 1,
+                        "shot_type": "wide",
+                        "visual_beats": [
+                            {"id": "b1", "order": 1, "shot_type": "wide", "motion": {"movement": "push_in"}}
+                        ],
+                    }
+                ]
+            }
+        },
         "images": {"images": {"items": [{"index": 1, "status": "ok", "file": img_rel}]}},
         "voiceover": {
             "audio_file": wav_rel,
             "voiceover": {
-                "items": [{"index": 1, "status": "ok", "duration_seconds": 0.590}]
+                "items": [
+                    {
+                        "index": 1,
+                        "status": "ok",
+                        "duration_seconds": 0.590,
+                        "visual_beats": [
+                            {"id": "b1", "order": 1, "start_time": 0.0, "end_time": 0.590, "duration_seconds": 0.590}
+                        ],
+                    }
+                ]
             },
         },
     }
@@ -757,11 +756,34 @@ def test_render_final_audio_content_not_truncated(tmp_path, monkeypatch):
     (tmp_path / wav_rel).write_bytes(buf.getvalue())
 
     prev = {
-        "storyboard": {"storyboard": {"scenes": [{"index": 1, "shot_type": "wide"}]}},
+        "storyboard": {
+            "storyboard": {
+                "scenes": [
+                    {
+                        "index": 1,
+                        "shot_type": "wide",
+                        "visual_beats": [
+                            {"id": "b1", "order": 1, "shot_type": "wide", "motion": {"movement": "push_in"}}
+                        ],
+                    }
+                ]
+            }
+        },
         "images": {"images": {"items": [{"index": 1, "status": "ok", "file": img_rel}]}},
         "voiceover": {
             "audio_file": wav_rel,
-            "voiceover": {"items": [{"index": 1, "status": "ok", "duration_seconds": 0.615}]},
+            "voiceover": {
+                "items": [
+                    {
+                        "index": 1,
+                        "status": "ok",
+                        "duration_seconds": 0.615,
+                        "visual_beats": [
+                            {"id": "b1", "order": 1, "start_time": 0.0, "end_time": 0.615, "duration_seconds": 0.615}
+                        ],
+                    }
+                ]
+            },
         },
     }
 
@@ -1040,15 +1062,12 @@ def test_fallback_observability_no_beats(tmp_path, monkeypatch):
         },
     }
 
-    res = generate_render_step(video, prev)
-    anim = res["render"]["animations"][0]
-    assert anim["render_mode"] == "scene"
-    assert anim["beat_fallback_reason"] is None
-    assert res["render"]["beat_fallback_reasons"] == {}
+    with pytest.raises(PipelineError, match="missing or unallocatable visual beats"):
+        generate_render_step(video, prev)
 
 
 def test_fallback_observability_missing_timing(tmp_path, monkeypatch):
-    """Scene with missing beat timing records beat_fallback_reason: 'missing_or_invalid_timing'."""
+    """Scene with missing beat timing raises PipelineError fail-closed."""
     monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
     monkeypatch.setattr(settings, "render_fps", 30)
 
@@ -1083,15 +1102,12 @@ def test_fallback_observability_missing_timing(tmp_path, monkeypatch):
         },
     }
 
-    res = generate_render_step(video, prev)
-    anim = res["render"]["animations"][0]
-    assert anim["render_mode"] == "scene"
-    assert anim["beat_fallback_reason"] == "missing_or_invalid_timing"
-    assert res["render"]["beat_fallback_reasons"] == {1: "missing_or_invalid_timing"}
+    with pytest.raises(PipelineError, match="missing or unallocatable visual beats"):
+        generate_render_step(video, prev)
 
 
 def test_fallback_observability_non_monotonic(tmp_path, monkeypatch):
-    """Scene with non-monotonic timing records beat_fallback_reason: 'non_monotonic_or_overlapping'."""
+    """Scene with non-monotonic timing raises PipelineError fail-closed."""
     monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
     monkeypatch.setattr(settings, "render_fps", 30)
 
@@ -1138,15 +1154,12 @@ def test_fallback_observability_non_monotonic(tmp_path, monkeypatch):
         },
     }
 
-    res = generate_render_step(video, prev)
-    anim = res["render"]["animations"][0]
-    assert anim["render_mode"] == "scene"
-    assert anim["beat_fallback_reason"] == "non_monotonic_or_overlapping"
-    assert res["render"]["beat_fallback_reasons"] == {1: "non_monotonic_or_overlapping"}
+    with pytest.raises(PipelineError, match="missing or unallocatable visual beats"):
+        generate_render_step(video, prev)
 
 
 def test_fallback_observability_insufficient_frames(tmp_path, monkeypatch):
-    """Scene with fewer frames than visual beats records beat_fallback_reason: 'insufficient_frames'."""
+    """Scene with fewer frames than visual beats raises PipelineError fail-closed."""
     monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
     monkeypatch.setattr(settings, "render_fps", 30)
 
@@ -1195,12 +1208,9 @@ def test_fallback_observability_insufficient_frames(tmp_path, monkeypatch):
         },
     }
 
-    # At 30fps, 0.6s is 18 frames, but we have 20 beats! 18 < 20 -> insufficient_frames
-    res = generate_render_step(video, prev)
-    anim = res["render"]["animations"][0]
-    assert anim["render_mode"] == "scene"
-    assert anim["beat_fallback_reason"] == "insufficient_frames"
-    assert res["render"]["beat_fallback_reasons"] == {1: "insufficient_frames"}
+    # At 30fps, 0.6s is 18 frames, but we have 20 beats! 18 < 20 -> insufficient_frames -> fail closed
+    with pytest.raises(PipelineError, match="insufficient frames for visual beats"):
+        generate_render_step(video, prev)
 
 
 # ===========================================================================
@@ -1266,6 +1276,7 @@ def test_render_new_image_beats_receive_duration_aware_movement(tmp_path, monkey
             "narration_text": "A long establishing scene.",
             "shot_type": "medium",
             "image_strategy": "new_image",
+            "motion": {"movement": "push_in", "intensity": "moderate"},
         }
     ]
     vo_beats = [
@@ -1306,14 +1317,13 @@ def test_render_new_image_beats_receive_duration_aware_movement(tmp_path, monkey
     anims = res["render"]["animations"]
     assert len(anims) == 1
     assert anims[0]["render_mode"] == "visual_beat"
-    # Stage 4.5 fix: Must NOT be static! Must have active zoom motion for 4.5s hold!
-    assert anims[0]["animation_type"] == "zoom-in"
+    assert anims[0]["animation_type"] == "push_in"
     assert anims[0]["start_scale"] == 1.0
-    assert anims[0]["end_scale"] == 1.07  # 7% zoom for > 4.0s
+    assert anims[0]["end_scale"] == 1.07
 
 
 def test_render_beat_explicit_static_honored(tmp_path, monkeypatch):
-    """Beats > 2.0s with explicit camera_plan.movement='static' remain static as requested."""
+    """Beats with explicit motion.movement='static' remain static as requested."""
     storage_root = tmp_path / "storage"
     storage_root.mkdir(parents=True)
     monkeypatch.setattr(settings, "storage_dir", str(storage_root))
@@ -1329,7 +1339,7 @@ def test_render_beat_explicit_static_honored(tmp_path, monkeypatch):
             "narration_text": "A static diagram shot.",
             "shot_type": "medium",
             "image_strategy": "new_image",
-            "camera_plan": {"movement": "static"},
+            "motion": {"movement": "static"},
         }
     ]
     vo_beats = [
@@ -1374,7 +1384,7 @@ def test_render_beat_explicit_static_honored(tmp_path, monkeypatch):
 
 
 def test_render_alternating_zoom_directions_across_scenes(tmp_path, monkeypatch):
-    """Verify camera movement alternates directions (zoom-in -> zoom-out) across consecutive scenes."""
+    """Verify camera motion plans are faithfully executed across consecutive scenes."""
     storage_root = tmp_path / "storage"
     storage_root.mkdir(parents=True)
     monkeypatch.setattr(settings, "storage_dir", str(storage_root))
@@ -1392,14 +1402,14 @@ def test_render_alternating_zoom_directions_across_scenes(tmp_path, monkeypatch)
                         "index": 1,
                         "shot_type": "medium",
                         "visual_beats": [
-                            {"id": "b1_1", "order": 1, "shot_type": "medium", "image_strategy": "new_image"}
+                            {"id": "b1_1", "order": 1, "shot_type": "medium", "motion": {"movement": "push_in"}}
                         ],
                     },
                     {
                         "index": 2,
                         "shot_type": "medium",
                         "visual_beats": [
-                            {"id": "b2_1", "order": 1, "shot_type": "medium", "image_strategy": "new_image"}
+                            {"id": "b2_1", "order": 1, "shot_type": "medium", "motion": {"movement": "pull_out"}}
                         ],
                     },
                 ]
@@ -1437,17 +1447,17 @@ def test_render_alternating_zoom_directions_across_scenes(tmp_path, monkeypatch)
     res = generate_render_step(video, prev)
     anims = res["render"]["animations"]
     assert len(anims) == 2
-    # Beat 1 starts with zoom-in
-    assert anims[0]["animation_type"] == "zoom-in"
+    # Beat 1 executes push_in
+    assert anims[0]["animation_type"] == "push_in"
     assert anims[0]["end_scale"] == 1.05
-    # Beat 2 alternates to zoom-out (pull-out)
-    assert anims[1]["animation_type"] == "zoom-out"
+    # Beat 2 executes pull_out
+    assert anims[1]["animation_type"] == "pull_out"
     assert anims[1]["start_scale"] == 1.05
     assert anims[1]["end_scale"] == 1.00
 
 
 def test_render_cross_scene_reuse_receives_active_movement(tmp_path, monkeypatch):
-    """Verify cross-scene reused image beat > 2.0s receives active camera movement."""
+    """Verify cross-scene reused image beat receives its configured camera movement."""
     storage_root = tmp_path / "storage"
     storage_root.mkdir(parents=True)
     monkeypatch.setattr(settings, "storage_dir", str(storage_root))
@@ -1465,7 +1475,7 @@ def test_render_cross_scene_reuse_receives_active_movement(tmp_path, monkeypatch
                         "index": 1,
                         "shot_type": "medium",
                         "visual_beats": [
-                            {"id": "b1_1", "order": 1, "shot_type": "medium", "image_strategy": "new_image"}
+                            {"id": "b1_1", "order": 1, "shot_type": "medium", "motion": {"movement": "push_in"}}
                         ],
                     },
                     {
@@ -1478,6 +1488,7 @@ def test_render_cross_scene_reuse_receives_active_movement(tmp_path, monkeypatch
                                 "shot_type": "medium",
                                 "image_strategy": "reuse_previous_image",
                                 "source_image_id": "1",
+                                "motion": {"movement": "pull_out"},
                             }
                         ],
                     },
@@ -1518,8 +1529,8 @@ def test_render_cross_scene_reuse_receives_active_movement(tmp_path, monkeypatch
     assert len(anims) == 2
     # Beat 2 resolved to Scene 1's image asset
     assert anims[1]["image_file"] == img1_rel
-    # And received active camera movement
-    assert anims[1]["animation_type"] == "zoom-out"
+    # And received configured camera movement
+    assert anims[1]["animation_type"] == "pull_out"
     assert anims[1]["render_mode"] == "visual_beat"
 
 

@@ -118,6 +118,18 @@ def test_ffmpeg_subprocess_error_cleanup(tmp_path, monkeypatch):
     vo_path.write_bytes(create_mock_wav(1.0, 24000))
 
     prev = {
+        "storyboard": {
+            "storyboard": {
+                "scenes": [
+                    {
+                        "index": 1,
+                        "visual_beats": [
+                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in"}}
+                        ],
+                    }
+                ]
+            }
+        },
         "images": {
             "images": {
                 "items": [
@@ -128,7 +140,16 @@ def test_ffmpeg_subprocess_error_cleanup(tmp_path, monkeypatch):
         "voiceover": {
             "audio_file": f"{video.id}/narration.wav",
             "voiceover": {
-                "items": [{"index": 1, "status": "ok", "duration_seconds": 1.0}]
+                "items": [
+                    {
+                        "index": 1,
+                        "status": "ok",
+                        "duration_seconds": 1.0,
+                        "visual_beats": [
+                            {"id": "beat_1_1", "order": 1, "start_time": 0.0, "end_time": 1.0}
+                        ],
+                    }
+                ]
             },
         },
     }
@@ -170,13 +191,34 @@ def test_fast_real_render_synthetic_clip(tmp_path, monkeypatch):
     (tmp_path / wav_rel).write_bytes(wav_bytes)
 
     prev = {
+        "storyboard": {
+            "storyboard": {
+                "scenes": [
+                    {
+                        "index": 1,
+                        "visual_beats": [
+                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in"}}
+                        ],
+                    }
+                ]
+            }
+        },
         "images": {
             "images": {"items": [{"index": 1, "status": "ok", "file": img_rel}]}
         },
         "voiceover": {
             "audio_file": wav_rel,
             "voiceover": {
-                "items": [{"index": 1, "status": "ok", "duration_seconds": 0.6}]
+                "items": [
+                    {
+                        "index": 1,
+                        "status": "ok",
+                        "duration_seconds": 0.6,
+                        "visual_beats": [
+                            {"id": "beat_1_1", "order": 1, "start_time": 0.0, "end_time": 0.6}
+                        ],
+                    }
+                ]
             },
         },
     }
@@ -236,8 +278,20 @@ def test_render_ken_burns_motion_validation(tmp_path, monkeypatch):
         "storyboard": {
             "storyboard": {
                 "scenes": [
-                    {"index": 1, "shot_type": "wide"},
-                    {"index": 2, "shot_type": "close-up"},
+                    {
+                        "index": 1,
+                        "shot_type": "wide",
+                        "visual_beats": [
+                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in"}}
+                        ],
+                    },
+                    {
+                        "index": 2,
+                        "shot_type": "close-up",
+                        "visual_beats": [
+                            {"id": "beat_2_1", "order": 1, "motion": {"movement": "pull_out"}}
+                        ],
+                    },
                 ]
             }
         },
@@ -253,8 +307,22 @@ def test_render_ken_burns_motion_validation(tmp_path, monkeypatch):
             "audio_file": cont_wav_rel,
             "voiceover": {
                 "items": [
-                    {"index": 1, "status": "ok", "duration_seconds": 0.6},
-                    {"index": 2, "status": "ok", "duration_seconds": 0.6},
+                    {
+                        "index": 1,
+                        "status": "ok",
+                        "duration_seconds": 0.6,
+                        "visual_beats": [
+                            {"id": "beat_1_1", "order": 1, "start_time": 0.0, "end_time": 0.6}
+                        ],
+                    },
+                    {
+                        "index": 2,
+                        "status": "ok",
+                        "duration_seconds": 0.6,
+                        "visual_beats": [
+                            {"id": "beat_2_1", "order": 1, "start_time": 0.6, "end_time": 1.2}
+                        ],
+                    },
                 ]
             },
         },
@@ -274,12 +342,13 @@ def test_render_ken_burns_motion_validation(tmp_path, monkeypatch):
     assert anim1["scene_index"] == 1
     assert anim2["scene_index"] == 2
     assert anim1["animation_type"] in (
+        "push_in",
         "pan-right",
         "pan-left",
         "zoom-in",
         "subtle-drift",
     )
-    assert anim2["animation_type"] in ("zoom-out", "subtle-drift", "zoom-in")
+    assert anim2["animation_type"] in ("pull_out", "zoom-out", "subtle-drift", "zoom-in")
 
     # Extract two frames from scene 1 at different timestamps (t=0.1s and t=0.45s)
     f1_path = tmp_path / "f1.png"
@@ -357,8 +426,20 @@ def test_continuous_audio_rendering_integration(tmp_path, monkeypatch):
         "storyboard": {
             "storyboard": {
                 "scenes": [
-                    {"index": 1, "shot_type": "wide"},
-                    {"index": 2, "shot_type": "close-up"},
+                    {
+                        "index": 1,
+                        "shot_type": "wide",
+                        "visual_beats": [
+                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in"}}
+                        ],
+                    },
+                    {
+                        "index": 2,
+                        "shot_type": "close-up",
+                        "visual_beats": [
+                            {"id": "beat_2_1", "order": 1, "motion": {"movement": "pull_out"}}
+                        ],
+                    },
                 ]
             }
         },
@@ -383,6 +464,9 @@ def test_continuous_audio_rendering_integration(tmp_path, monkeypatch):
                         "duration_seconds": 0.7,
                         "start_time": 0.0,
                         "end_time": 0.7,
+                        "visual_beats": [
+                            {"id": "beat_1_1", "order": 1, "start_time": 0.0, "end_time": 0.7}
+                        ],
                     },
                     {
                         "index": 2,
@@ -390,6 +474,9 @@ def test_continuous_audio_rendering_integration(tmp_path, monkeypatch):
                         "duration_seconds": 0.8,
                         "start_time": 0.7,
                         "end_time": 1.5,
+                        "visual_beats": [
+                            {"id": "beat_2_1", "order": 1, "start_time": 0.7, "end_time": 1.5}
+                        ],
                     },
                 ],
             },
@@ -462,6 +549,18 @@ def test_render_rejects_missing_continuous_audio_in_voiceover_output(
     (tmp_path / img_rel).write_bytes(create_solid_png(1024, 1536, 60, 60, 60))
 
     prev = {
+        "storyboard": {
+            "storyboard": {
+                "scenes": [
+                    {
+                        "index": 1,
+                        "visual_beats": [
+                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in"}}
+                        ],
+                    }
+                ]
+            }
+        },
         "images": {
             "images": {"items": [{"index": 1, "status": "ok", "file": img_rel}]}
         },
@@ -488,6 +587,18 @@ def test_continuous_audio_missing_on_disk(tmp_path, monkeypatch):
     (tmp_path / img_rel).write_bytes(create_solid_png(1024, 1536, 10, 20, 30))
 
     prev = {
+        "storyboard": {
+            "storyboard": {
+                "scenes": [
+                    {
+                        "index": 1,
+                        "visual_beats": [
+                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in"}}
+                        ],
+                    }
+                ]
+            }
+        },
         "images": {
             "images": {"items": [{"index": 1, "status": "ok", "file": img_rel}]}
         },
@@ -522,6 +633,18 @@ def test_continuous_audio_corrupted_decoding_error(tmp_path, monkeypatch):
     )
 
     prev = {
+        "storyboard": {
+            "storyboard": {
+                "scenes": [
+                    {
+                        "index": 1,
+                        "visual_beats": [
+                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in"}}
+                        ],
+                    }
+                ]
+            }
+        },
         "images": {
             "images": {"items": [{"index": 1, "status": "ok", "file": img_rel}]}
         },
@@ -563,6 +686,30 @@ def test_audio_video_duration_alignment(tmp_path, monkeypatch):
 
     # Scene 1 estimated 0.6s, Scene 2 estimated 0.7s -> Scene 3 adapts to 2.15 - 1.3 = 0.85s
     prev = {
+        "storyboard": {
+            "storyboard": {
+                "scenes": [
+                    {
+                        "index": 1,
+                        "visual_beats": [
+                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in"}}
+                        ],
+                    },
+                    {
+                        "index": 2,
+                        "visual_beats": [
+                            {"id": "beat_2_1", "order": 1, "motion": {"movement": "pull_out"}}
+                        ],
+                    },
+                    {
+                        "index": 3,
+                        "visual_beats": [
+                            {"id": "beat_3_1", "order": 1, "motion": {"movement": "push_in"}}
+                        ],
+                    },
+                ]
+            }
+        },
         "images": {
             "images": {
                 "items": [
@@ -576,9 +723,30 @@ def test_audio_video_duration_alignment(tmp_path, monkeypatch):
             "audio_file": cont_audio_rel,
             "voiceover": {
                 "items": [
-                    {"index": 1, "status": "ok", "duration_seconds": 0.6},
-                    {"index": 2, "status": "ok", "duration_seconds": 0.7},
-                    {"index": 3, "status": "ok", "duration_seconds": 0.85},
+                    {
+                        "index": 1,
+                        "status": "ok",
+                        "duration_seconds": 0.6,
+                        "visual_beats": [
+                            {"id": "beat_1_1", "order": 1, "start_time": 0.0, "end_time": 0.6}
+                        ],
+                    },
+                    {
+                        "index": 2,
+                        "status": "ok",
+                        "duration_seconds": 0.7,
+                        "visual_beats": [
+                            {"id": "beat_2_1", "order": 1, "start_time": 0.6, "end_time": 1.3}
+                        ],
+                    },
+                    {
+                        "index": 3,
+                        "status": "ok",
+                        "duration_seconds": 0.85,
+                        "visual_beats": [
+                            {"id": "beat_3_1", "order": 1, "start_time": 1.3, "end_time": 2.15}
+                        ],
+                    },
                 ]
             },
         },

@@ -27,8 +27,7 @@ STEPS = [
 LEGACY_STEPS = ["script", "storyboard", "images", "voiceover", "render", "subtitles"]
 
 
-class PipelineError(Exception):
-    pass
+from .exceptions import PipelineError
 
 
 def _now():

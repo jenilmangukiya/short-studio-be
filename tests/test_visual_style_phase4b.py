@@ -241,8 +241,28 @@ def _populate_mock_completed_pipeline(db: Session, video: Video) -> None:
             "audio_hash": "abc12345fullaudiohash",
             "duration_seconds": 6.0,
             "items": [
-                {"index": 1, "status": "ok", "start_time": 0.0, "end_time": 3.0, "duration_seconds": 3.0, "timing_type": "aligned"},
-                {"index": 2, "status": "ok", "start_time": 3.0, "end_time": 6.0, "duration_seconds": 3.0, "timing_type": "aligned"},
+                {
+                    "index": 1,
+                    "status": "ok",
+                    "start_time": 0.0,
+                    "end_time": 3.0,
+                    "duration_seconds": 3.0,
+                    "timing_type": "aligned",
+                    "visual_beats": [
+                        {"id": "beat_1_1", "order": 1, "start_time": 0.0, "end_time": 3.0, "duration_seconds": 3.0}
+                    ],
+                },
+                {
+                    "index": 2,
+                    "status": "ok",
+                    "start_time": 3.0,
+                    "end_time": 6.0,
+                    "duration_seconds": 3.0,
+                    "timing_type": "aligned",
+                    "visual_beats": [
+                        {"id": "beat_2_1", "order": 1, "start_time": 3.0, "end_time": 6.0, "duration_seconds": 3.0}
+                    ],
+                },
             ],
         }
     }

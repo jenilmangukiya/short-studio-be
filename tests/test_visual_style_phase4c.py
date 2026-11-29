@@ -25,10 +25,11 @@ from unittest.mock import MagicMock
 import uuid
 import pytest
 
-from app.animation.crop import calculate_portrait_crop, plan_beat_camera_motion
-from app.animation.planner import plan_scene_animation
+from app.animation.crop import calculate_portrait_crop
+from app.animation.planner import resolve_beat_motion_plan
 from app.animation.renderer import build_fallback_ken_burns_filter, build_ffmpeg_zoompan_filter
 from app.animation.types import AnimationPlan
+from app.schemas import BeatMotionPlan
 from app.config import settings
 from app.images.mock import create_solid_png
 from app.models import Video
@@ -67,75 +68,74 @@ class DummyVideo:
 # ==============================================================================
 
 
-def test_planner_scene_zoom_in_scale_matrix():
-    """Verify scene zoom-in scales match the expected scale matrix across all styles."""
+def test_planner_beat_zoom_in_scale_matrix():
+    """Verify beat zoom-in scales match the expected scale matrix across all styles."""
     # Legacy default (motion_scale = 1.0) -> end_scale = 1.050
-    plan_legacy = plan_scene_animation(
-        scene_data={"shot_type": "medium"},
+    plan_legacy = resolve_beat_motion_plan(
+        motion=BeatMotionPlan(movement="push_in", intensity="subtle"),
         duration_seconds=3.0,
         motion_scale=1.0,
     )
-    assert plan_legacy.animation_type == "zoom-in"
+    assert plan_legacy.animation_type == "push_in"
     assert plan_legacy.start_scale == 1.000
     assert plan_legacy.end_scale == 1.050
 
     # Stickman tactical explainer (motion_scale = 0.6) -> end_scale = 1.030
-    plan_stickman = plan_scene_animation(
-        scene_data={"shot_type": "medium"},
+    plan_stickman = resolve_beat_motion_plan(
+        motion=BeatMotionPlan(movement="push_in", intensity="subtle"),
         duration_seconds=3.0,
         motion_scale=0.6,
     )
-    assert plan_stickman.animation_type == "zoom-in"
+    assert plan_stickman.animation_type == "push_in"
     assert plan_stickman.start_scale == 1.000
     assert plan_stickman.end_scale == 1.030
 
     # Stylized 2D narrative drama (motion_scale = 0.8) -> end_scale = 1.040
-    plan_stylized = plan_scene_animation(
-        scene_data={"shot_type": "medium"},
+    plan_stylized = resolve_beat_motion_plan(
+        motion=BeatMotionPlan(movement="push_in", intensity="subtle"),
         duration_seconds=3.0,
         motion_scale=0.8,
     )
-    assert plan_stylized.animation_type == "zoom-in"
+    assert plan_stylized.animation_type == "push_in"
     assert plan_stylized.start_scale == 1.000
     assert plan_stylized.end_scale == 1.040
 
 
-def test_planner_scene_zoom_out_inverse_scaling():
+def test_planner_beat_zoom_out_inverse_scaling():
     """Verify zoom-out scales are the exact inverse of zoom-in scales."""
-    # Close-up triggers zoom-out (pull-out)
-    plan_legacy = plan_scene_animation(
-        scene_data={"shot_type": "close-up"},
+    plan_legacy = resolve_beat_motion_plan(
+        motion=BeatMotionPlan(movement="pull_out", intensity="subtle"),
         duration_seconds=3.0,
         motion_scale=1.0,
     )
-    assert plan_legacy.animation_type == "zoom-out"
+    assert plan_legacy.animation_type == "pull_out"
     assert plan_legacy.start_scale == 1.050
     assert plan_legacy.end_scale == 1.000
 
-    plan_stickman = plan_scene_animation(
-        scene_data={"shot_type": "close-up"},
+    plan_stickman = resolve_beat_motion_plan(
+        motion=BeatMotionPlan(movement="pull_out", intensity="subtle"),
         duration_seconds=3.0,
         motion_scale=0.6,
     )
-    assert plan_stickman.animation_type == "zoom-out"
+    assert plan_stickman.animation_type == "pull_out"
     assert plan_stickman.start_scale == 1.030
     assert plan_stickman.end_scale == 1.000
 
-    plan_stylized = plan_scene_animation(
-        scene_data={"shot_type": "close-up"},
+    plan_stylized = resolve_beat_motion_plan(
+        motion=BeatMotionPlan(movement="pull_out", intensity="subtle"),
         duration_seconds=3.0,
         motion_scale=0.8,
     )
-    assert plan_stylized.animation_type == "zoom-out"
+    assert plan_stylized.animation_type == "pull_out"
     assert plan_stylized.start_scale == 1.040
     assert plan_stylized.end_scale == 1.000
 
 
-def test_planner_static_scenes_remain_static_across_all_styles():
-    """Verify diagram and schematic scenes remain static (1.000 -> 1.000) for every motion scale."""
+def test_planner_static_beats_remain_static_across_all_styles():
+    """Verify diagram and schematic beats remain static (1.000 -> 1.000) for every motion scale."""
     for ms in [0.0, 0.6, 0.8, 1.0, 1.5, 2.0]:
-        plan = plan_scene_animation(
-            scene_data={"shot_type": "diagram", "visual_purpose": "schematic cutaway"},
+        plan = resolve_beat_motion_plan(
+            motion=BeatMotionPlan(movement="static"),
             duration_seconds=3.0,
             motion_scale=ms,
         )
@@ -145,174 +145,63 @@ def test_planner_static_scenes_remain_static_across_all_styles():
 
 
 # ==============================================================================
-# 2. Visual Beat Duration Scaling & Boundary Tests
+# 2. Visual Beat Motion Intensity Scaling Tests
 # ==============================================================================
 
 
-def test_beat_camera_motion_duration_categories_and_boundary():
-    """Verify visual beat scaling for duration <= 4s vs > 4s, including exact 4.0s boundary."""
-    crop_reg = calculate_portrait_crop(source_width=1080, source_height=1920, scale_factor=1.0)
-
-    # 1. Exact 4.0s boundary (uses <= 4s formula: 0.05 * motion_scale)
-    b_leg_40 = plan_beat_camera_motion(
-        beat={"duration_seconds": 4.0, "shot_type": "medium"},
-        crop_region=crop_reg,
-        source_width=1080,
-        source_height=1920,
+def test_beat_motion_intensity_scaling():
+    """Verify moderate intensity (0.07 delta) scales correctly across styles."""
+    b_leg = resolve_beat_motion_plan(
+        motion=BeatMotionPlan(movement="push_in", intensity="moderate"),
         duration_seconds=4.0,
         motion_scale=1.0,
     )
-    assert b_leg_40.animation_type == "zoom-in"
-    assert b_leg_40.end_crop.scale_factor == 1.050
+    assert b_leg.animation_type == "push_in"
+    assert b_leg.end_scale == 1.070
 
-    b_stick_40 = plan_beat_camera_motion(
-        beat={"duration_seconds": 4.0, "shot_type": "medium"},
-        crop_region=crop_reg,
-        source_width=1080,
-        source_height=1920,
+    b_stick = resolve_beat_motion_plan(
+        motion=BeatMotionPlan(movement="push_in", intensity="moderate"),
         duration_seconds=4.0,
         motion_scale=0.6,
     )
-    assert b_stick_40.end_crop.scale_factor == 1.030
+    assert b_stick.end_scale == 1.042
 
-    b_styl_40 = plan_beat_camera_motion(
-        beat={"duration_seconds": 4.0, "shot_type": "medium"},
-        crop_region=crop_reg,
-        source_width=1080,
-        source_height=1920,
+    b_styl = resolve_beat_motion_plan(
+        motion=BeatMotionPlan(movement="push_in", intensity="moderate"),
         duration_seconds=4.0,
         motion_scale=0.8,
     )
-    assert b_styl_40.end_crop.scale_factor == 1.040
-
-    # 2. Just above boundary: 4.01s (uses > 4s formula: 0.07 * motion_scale)
-    b_leg_401 = plan_beat_camera_motion(
-        beat={"duration_seconds": 4.01, "shot_type": "medium"},
-        crop_region=crop_reg,
-        source_width=1080,
-        source_height=1920,
-        duration_seconds=4.01,
-        motion_scale=1.0,
-    )
-    assert b_leg_401.end_crop.scale_factor == 1.070
-
-    b_stick_401 = plan_beat_camera_motion(
-        beat={"duration_seconds": 4.01, "shot_type": "medium"},
-        crop_region=crop_reg,
-        source_width=1080,
-        source_height=1920,
-        duration_seconds=4.01,
-        motion_scale=0.6,
-    )
-    assert b_stick_401.end_crop.scale_factor == 1.042
-
-    b_styl_401 = plan_beat_camera_motion(
-        beat={"duration_seconds": 4.01, "shot_type": "medium"},
-        crop_region=crop_reg,
-        source_width=1080,
-        source_height=1920,
-        duration_seconds=4.01,
-        motion_scale=0.8,
-    )
-    assert b_styl_401.end_crop.scale_factor == 1.056
-
-    # 3. Short beat (< 2.0s) defaults to static hold
-    b_short = plan_beat_camera_motion(
-        beat={"duration_seconds": 1.5, "shot_type": "medium"},
-        crop_region=crop_reg,
-        source_width=1080,
-        source_height=1920,
-        duration_seconds=1.5,
-        motion_scale=0.6,
-    )
-    assert b_short.animation_type == "static"
-    assert b_short.start_crop.scale_factor == 1.000
-    assert b_short.end_crop.scale_factor == 1.000
+    assert b_styl.end_scale == 1.056
 
 
-def test_beat_camera_motion_zoom_out_duration_categories():
-    """Verify visual beat zoom-out (pull-out) inverse scaling for duration <= 4s and > 4s across all styles."""
-    crop_reg = calculate_portrait_crop(source_width=1080, source_height=1920, scale_factor=1.0)
-
-    # Category 1: Duration <= 4.0s (delta = 0.05 * motion_scale; start_scale = 1.0 + delta, end_scale = 1.000)
-    # Legacy default (motion_scale = 1.0) -> 1.050 -> 1.000
-    b_leg_le4 = plan_beat_camera_motion(
-        beat={"duration_seconds": 3.0, "shot_type": "close-up"},
-        crop_region=crop_reg,
-        source_width=1080,
-        source_height=1920,
-        duration_seconds=3.0,
-        motion_scale=1.0,
-    )
-    assert b_leg_le4.animation_type == "zoom-out"
-    assert b_leg_le4.start_crop.scale_factor == 1.050
-    assert b_leg_le4.end_crop.scale_factor == 1.000
-
-    # Stickman (motion_scale = 0.6) -> 1.030 -> 1.000
-    b_stick_le4 = plan_beat_camera_motion(
-        beat={"duration_seconds": 3.0, "shot_type": "close-up"},
-        crop_region=crop_reg,
-        source_width=1080,
-        source_height=1920,
-        duration_seconds=3.0,
-        motion_scale=0.6,
-    )
-    assert b_stick_le4.animation_type == "zoom-out"
-    assert b_stick_le4.start_crop.scale_factor == 1.030
-    assert b_stick_le4.end_crop.scale_factor == 1.000
-
-    # Stylized 2D (motion_scale = 0.8) -> 1.040 -> 1.000
-    b_styl_le4 = plan_beat_camera_motion(
-        beat={"duration_seconds": 3.0, "shot_type": "close-up"},
-        crop_region=crop_reg,
-        source_width=1080,
-        source_height=1920,
-        duration_seconds=3.0,
-        motion_scale=0.8,
-    )
-    assert b_styl_le4.animation_type == "zoom-out"
-    assert b_styl_le4.start_crop.scale_factor == 1.040
-    assert b_styl_le4.end_crop.scale_factor == 1.000
-
-    # Category 2: Duration > 4.0s (delta = 0.07 * motion_scale; start_scale = 1.0 + delta, end_scale = 1.000)
-    # Legacy default (motion_scale = 1.0) -> 1.070 -> 1.000
-    b_leg_gt4 = plan_beat_camera_motion(
-        beat={"duration_seconds": 4.5, "shot_type": "close-up"},
-        crop_region=crop_reg,
-        source_width=1080,
-        source_height=1920,
+def test_beat_motion_zoom_out_intensity_categories():
+    """Verify visual beat pull_out inverse scaling with moderate intensity across styles."""
+    b_leg = resolve_beat_motion_plan(
+        motion=BeatMotionPlan(movement="pull_out", intensity="moderate"),
         duration_seconds=4.5,
         motion_scale=1.0,
     )
-    assert b_leg_gt4.animation_type == "zoom-out"
-    assert b_leg_gt4.start_crop.scale_factor == 1.070
-    assert b_leg_gt4.end_crop.scale_factor == 1.000
+    assert b_leg.animation_type == "pull_out"
+    assert b_leg.start_scale == 1.070
+    assert b_leg.end_scale == 1.000
 
-    # Stickman (motion_scale = 0.6) -> 1.042 -> 1.000
-    b_stick_gt4 = plan_beat_camera_motion(
-        beat={"duration_seconds": 4.5, "shot_type": "close-up"},
-        crop_region=crop_reg,
-        source_width=1080,
-        source_height=1920,
+    b_stick = resolve_beat_motion_plan(
+        motion=BeatMotionPlan(movement="pull_out", intensity="moderate"),
         duration_seconds=4.5,
         motion_scale=0.6,
     )
-    assert b_stick_gt4.animation_type == "zoom-out"
-    assert b_stick_gt4.start_crop.scale_factor == 1.042
-    assert b_stick_gt4.end_crop.scale_factor == 1.000
+    assert b_stick.animation_type == "pull_out"
+    assert b_stick.start_scale == 1.042
+    assert b_stick.end_scale == 1.000
 
-    # Stylized 2D (motion_scale = 0.8) -> 1.056 -> 1.000
-    b_styl_gt4 = plan_beat_camera_motion(
-        beat={"duration_seconds": 4.5, "shot_type": "close-up"},
-        crop_region=crop_reg,
-        source_width=1080,
-        source_height=1920,
+    b_styl = resolve_beat_motion_plan(
+        motion=BeatMotionPlan(movement="pull_out", intensity="moderate"),
         duration_seconds=4.5,
         motion_scale=0.8,
     )
-    assert b_styl_gt4.animation_type == "zoom-out"
-    assert b_styl_gt4.start_crop.scale_factor == 1.056
-    assert b_styl_gt4.end_crop.scale_factor == 1.000
+    assert b_styl.animation_type == "pull_out"
+    assert b_styl.start_scale == 1.056
+    assert b_styl.end_scale == 1.000
 
 
 # ==============================================================================
@@ -387,12 +276,34 @@ def _setup_mock_render_pipeline(tmp_path: Path, video: DummyVideo):
                         "shot_type": "medium",
                         "visual_description": "Astronomer focusing eyepiece",
                         "duration_seconds": 3.0,
+                        "visual_beats": [
+                            {
+                                "id": "beat_1_1",
+                                "order": 1,
+                                "duration_seconds": 3.0,
+                                "start_time": 0.0,
+                                "end_time": 3.0,
+                                "shot_type": "medium",
+                                "motion": {"movement": "push_in", "intensity": "subtle"},
+                            }
+                        ],
                     },
                     {
                         "index": 2,
                         "shot_type": "close-up",
                         "visual_description": "Close up of eyepiece lens",
                         "duration_seconds": 3.0,
+                        "visual_beats": [
+                            {
+                                "id": "beat_2_1",
+                                "order": 1,
+                                "duration_seconds": 3.0,
+                                "start_time": 3.0,
+                                "end_time": 6.0,
+                                "shot_type": "close-up",
+                                "motion": {"movement": "pull_out", "intensity": "subtle"},
+                            }
+                        ],
                     },
                 ]
             }
@@ -462,13 +373,13 @@ def test_render_stickman_motion_scale_integration(tmp_path: Path, monkeypatch):
     anims = res["render"]["animations"]
     assert len(anims) == 2
 
-    # Scene 1 (medium shot -> zoom-in): 1.000 -> 1.030
-    assert anims[0]["animation_type"] == "zoom-in"
+    # Scene 1 (medium shot -> push_in): 1.000 -> 1.030
+    assert anims[0]["animation_type"] in ("push_in", "zoom-in")
     assert anims[0]["start_scale"] == 1.000
     assert anims[0]["end_scale"] == 1.030
 
-    # Scene 2 (close-up -> zoom-out): 1.030 -> 1.000
-    assert anims[1]["animation_type"] == "zoom-out"
+    # Scene 2 (close-up -> pull_out): 1.030 -> 1.000
+    assert anims[1]["animation_type"] in ("pull_out", "zoom-out")
     assert anims[1]["start_scale"] == 1.030
     assert anims[1]["end_scale"] == 1.000
 

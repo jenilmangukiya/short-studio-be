@@ -17,11 +17,11 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session, object_session
 
-from app.animation import plan_scene_animation
 from app.llm import LLMError, get_llm
 from app.models import Video, VideoStep
 from app.steps.duration import resolve_video_target_duration
 from app.schemas import (
+    BeatMotionPlan,
     CameraDirection,
     CharacterState,
     EntityBindings,
@@ -188,85 +188,7 @@ PROMPT_FILE_PATH = Path(__file__).resolve().parent.parent / "prompts" / "storybo
 DEFAULT_STYLE_PATH = Path(__file__).resolve().parent.parent / "prompts" / "default_visual_style.txt"
 
 
-from app.pipeline import PipelineError
-
-
-class AnimationPlanInput(BaseModel):
-    """Camera animation metadata for a scene."""
-
-    animation_type: Literal[
-        "zoom-in",
-        "zoom-out",
-        "pan-left",
-        "pan-right",
-        "pan-up",
-        "pan-down",
-        "subtle-drift",
-        "static",
-    ] = Field(
-        default="zoom-in",
-        description="Type of camera movement: zoom-in, zoom-out, pan-left, pan-right, pan-up, pan-down, subtle-drift, static",
-    )
-    focal_point: str = Field(
-        default="",
-        description="Description of the focal point",
-    )
-    focal_x: float = Field(
-        default=0.5,
-        ge=0.0,
-        le=1.0,
-        description="Normalized horizontal focal coordinate (0.0=left, 1.0=right)",
-    )
-    focal_y: float = Field(
-        default=0.42,
-        ge=0.0,
-        le=1.0,
-        description="Normalized vertical focal coordinate (0.0=top, 1.0=bottom)",
-    )
-    start_scale: float = Field(
-        default=1.00,
-        ge=1.0,
-        le=1.15,
-        description="Starting zoom scale factor (1.00 to 1.15)",
-    )
-    end_scale: float = Field(
-        default=1.05,
-        ge=1.0,
-        le=1.15,
-        description="Ending zoom scale factor (1.00 to 1.15)",
-    )
-    start_x: float = Field(
-        default=0.5,
-        ge=0.0,
-        le=1.0,
-        description="Starting camera viewport center X (0.0 to 1.0)",
-    )
-    start_y: float = Field(
-        default=0.42,
-        ge=0.0,
-        le=1.0,
-        description="Starting camera viewport center Y (0.0 to 1.0)",
-    )
-    end_x: float = Field(
-        default=0.5,
-        ge=0.0,
-        le=1.0,
-        description="Ending camera viewport center X (0.0 to 1.0)",
-    )
-    end_y: float = Field(
-        default=0.42,
-        ge=0.0,
-        le=1.0,
-        description="Ending camera viewport center Y (0.0 to 1.0)",
-    )
-    intensity: str = Field(
-        default="subtle",
-        description="Movement intensity: 'subtle', 'moderate', or 'restrained'",
-    )
-    reasoning: str = Field(
-        default="",
-        description="Brief explanation of why this camera motion suits the scene composition and narration",
-    )
+from app.exceptions import PipelineError
 
 
 class VisualBeat(BaseModel):
@@ -331,6 +253,15 @@ class VisualBeat(BaseModel):
             if desc:
                 data["visual_description"] = desc
                 data["image_prompt"] = desc
+            if "motion" not in data and "camera" in data:
+                cam = data.get("camera")
+                if isinstance(cam, dict):
+                    data["motion"] = {
+                        "movement": cam.get("movement_type", cam.get("movement", "push_in")),
+                        "intensity": "subtle",
+                        "focal_x": 0.5,
+                        "focal_y": 0.42,
+                    }
         elif hasattr(data, "visual_description") or hasattr(data, "image_prompt"):
             desc = str(getattr(data, "visual_description", "") or getattr(data, "image_prompt", "") or "").strip()
             if desc and hasattr(data, "__dict__"):
@@ -372,9 +303,9 @@ class VisualBeat(BaseModel):
         default=None,
         description="Bound entity IDs from Video Bible",
     )
-    camera: CameraDirection | None = Field(
-        default=None,
-        description="Camera shot type, angle, and movement",
+    motion: BeatMotionPlan = Field(
+        default_factory=BeatMotionPlan,
+        description="Canonical camera motion plan for this visual beat",
     )
     character_state: CharacterState | None = Field(
         default=None,
@@ -436,10 +367,6 @@ class SceneInput(BaseModel):
         default=None,
         description="Bound entity IDs from Video Bible (character, environment, objects, concept)",
     )
-    camera: CameraDirection | None = Field(
-        default=None,
-        description="Camera shot type, angle, focal point, and movement",
-    )
     character_state: CharacterState | None = Field(
         default=None,
         description="Character pose, expression, and action in progress if character appears",
@@ -459,10 +386,6 @@ class SceneInput(BaseModel):
     foley_cues: list[FoleyCue] = Field(
         default_factory=list,
         description="Foley sound design cues for this scene",
-    )
-    animation: AnimationPlanInput | None = Field(
-        default=None,
-        description="Structured camera animation instructions for this scene",
     )
     visual_beats: list[VisualBeat] = Field(
         default_factory=list,
@@ -582,7 +505,7 @@ def normalize_scene_visual_beats(
                 image_strategy=b_strat,
                 source_image_id=b_source_id,
                 entity_bindings=b_dict.get("entity_bindings") or fallback_bindings,
-                camera=b_dict.get("camera") or fallback_camera,
+                motion=b_dict.get("motion") or BeatMotionPlan(),
                 character_state=b_dict.get("character_state") or fallback_char_state,
                 environment_state_override=b_dict.get("environment_state_override") or fallback_env_override,
                 transition_from_previous=b_dict.get("transition_from_previous") or fallback_transition or "same_scene_reframe",
@@ -1100,19 +1023,11 @@ MOCK_VISUAL_BEATS: tuple[dict[str, Any], ...] = (
         "focal_point": "subject soaring above cloudscape",
         "prompt": "Wide aerial establishing shot capturing the primary subject high above rolling sunset clouds",
         "uses_anchor": False,
-        "animation": {
-            "animation_type": "zoom-in",
-            "focal_point": "subject soaring above cloudscape",
+        "motion": {
+            "movement": "push_in",
+            "intensity": "subtle",
             "focal_x": 0.50,
             "focal_y": 0.40,
-            "start_scale": 1.00,
-            "end_scale": 1.05,
-            "start_x": 0.50,
-            "start_y": 0.40,
-            "end_x": 0.50,
-            "end_y": 0.40,
-            "intensity": "subtle",
-            "reasoning": "Slow push-in toward primary subject draws viewer attention naturally.",
         },
     },
     {
@@ -1123,19 +1038,11 @@ MOCK_VISUAL_BEATS: tuple[dict[str, Any], ...] = (
         "focal_point": "highlighted passenger window array",
         "prompt": "Exterior medium framing directing viewer focus towards the key component with focused illumination",
         "uses_anchor": True,
-        "animation": {
-            "animation_type": "zoom-in",
-            "focal_point": "highlighted passenger window array",
+        "motion": {
+            "movement": "push_in",
+            "intensity": "subtle",
             "focal_x": 0.50,
             "focal_y": 0.42,
-            "start_scale": 1.00,
-            "end_scale": 1.05,
-            "start_x": 0.50,
-            "start_y": 0.42,
-            "end_x": 0.50,
-            "end_y": 0.42,
-            "intensity": "subtle",
-            "reasoning": "Slow push-in toward passenger window directs viewer attention.",
         },
     },
     {
@@ -1146,19 +1053,11 @@ MOCK_VISUAL_BEATS: tuple[dict[str, Any], ...] = (
         "focal_point": "miniature bleed opening and texture",
         "prompt": "Macro extreme close-up revealing fine physical detail and miniature circular opening in clear material",
         "uses_anchor": True,
-        "animation": {
-            "animation_type": "zoom-out",
-            "focal_point": "miniature bleed opening and texture",
+        "motion": {
+            "movement": "pull_out",
+            "intensity": "moderate",
             "focal_x": 0.50,
             "focal_y": 0.45,
-            "start_scale": 1.05,
-            "end_scale": 1.00,
-            "start_x": 0.50,
-            "start_y": 0.45,
-            "end_x": 0.50,
-            "end_y": 0.45,
-            "intensity": "moderate",
-            "reasoning": "Gentle pull-out from tiny bleed hole reveals acrylic frame without cropping edges.",
         },
     },
     {
@@ -1169,19 +1068,11 @@ MOCK_VISUAL_BEATS: tuple[dict[str, Any], ...] = (
         "focal_point": "cabin frame looking outward",
         "prompt": "First-person passenger perspective from inside cabin looking past contoured bezel to distant sky",
         "uses_anchor": False,
-        "animation": {
-            "animation_type": "zoom-in",
-            "focal_point": "cabin frame looking outward",
+        "motion": {
+            "movement": "push_in",
+            "intensity": "subtle",
             "focal_x": 0.50,
             "focal_y": 0.42,
-            "start_scale": 1.00,
-            "end_scale": 1.05,
-            "start_x": 0.50,
-            "start_y": 0.42,
-            "end_x": 0.50,
-            "end_y": 0.42,
-            "intensity": "subtle",
-            "reasoning": "Slow push-in toward cabin window view conveys calm passenger perspective.",
         },
     },
     {
@@ -1192,19 +1083,11 @@ MOCK_VISUAL_BEATS: tuple[dict[str, Any], ...] = (
         "focal_point": "three distinct separated layer assembly",
         "prompt": "Exploded technical cutaway diagram illustrating the three distinct structural layers in separation",
         "uses_anchor": False,
-        "animation": {
-            "animation_type": "static",
-            "focal_point": "three distinct separated layer assembly",
+        "motion": {
+            "movement": "static",
+            "intensity": "subtle",
             "focal_x": 0.50,
             "focal_y": 0.42,
-            "start_scale": 1.00,
-            "end_scale": 1.00,
-            "start_x": 0.50,
-            "start_y": 0.42,
-            "end_x": 0.50,
-            "end_y": 0.42,
-            "intensity": "restrained",
-            "reasoning": "Static hold maintains crisp legibility of technical cutaway layers.",
         },
     },
     {
@@ -1215,19 +1098,11 @@ MOCK_VISUAL_BEATS: tuple[dict[str, Any], ...] = (
         "focal_point": "directional flow arrows balancing pressure",
         "prompt": "Cross-section schematic diagram illustrating dynamic pressure balance with directional flow arrows",
         "uses_anchor": False,
-        "animation": {
-            "animation_type": "static",
-            "focal_point": "directional flow arrows balancing pressure",
+        "motion": {
+            "movement": "static",
+            "intensity": "subtle",
             "focal_x": 0.50,
             "focal_y": 0.42,
-            "start_scale": 1.00,
-            "end_scale": 1.00,
-            "start_x": 0.50,
-            "start_y": 0.42,
-            "end_x": 0.50,
-            "end_y": 0.42,
-            "intensity": "restrained",
-            "reasoning": "Static hold ensures clear readability of schematic diagram labels and flow arrows.",
         },
     },
     {
@@ -1238,19 +1113,11 @@ MOCK_VISUAL_BEATS: tuple[dict[str, Any], ...] = (
         "focal_point": "crystal clear surface resisting frost",
         "prompt": "Detailed close-up demonstrating clear unblemished surface remaining free of frost in subzero air",
         "uses_anchor": True,
-        "animation": {
-            "animation_type": "zoom-in",
-            "focal_point": "crystal clear surface resisting frost",
+        "motion": {
+            "movement": "push_in",
+            "intensity": "subtle",
             "focal_x": 0.50,
             "focal_y": 0.42,
-            "start_scale": 1.00,
-            "end_scale": 1.05,
-            "start_x": 0.50,
-            "start_y": 0.42,
-            "end_x": 0.50,
-            "end_y": 0.42,
-            "intensity": "subtle",
-            "reasoning": "Gentle zoom-in showcases crystal clarity of the window pane.",
         },
     },
     {
@@ -1261,19 +1128,11 @@ MOCK_VISUAL_BEATS: tuple[dict[str, Any], ...] = (
         "focal_point": "peaceful horizon in twilight sunset",
         "prompt": "Cinematic wide composition with warm twilight rim lighting bringing elegant visual closure",
         "uses_anchor": False,
-        "animation": {
-            "animation_type": "zoom-in",
-            "focal_point": "peaceful horizon in twilight sunset",
+        "motion": {
+            "movement": "push_in",
+            "intensity": "subtle",
             "focal_x": 0.50,
             "focal_y": 0.40,
-            "start_scale": 1.00,
-            "end_scale": 1.05,
-            "start_x": 0.50,
-            "start_y": 0.40,
-            "end_x": 0.50,
-            "end_y": 0.40,
-            "intensity": "subtle",
-            "reasoning": "Gentle push-in toward twilight sunset brings warm, elegant closure.",
         },
     },
 )
@@ -1526,6 +1385,14 @@ def _generate_mock_visual_beats_for_scene(
         else:
             intent = "environmental_context"
 
+        chosen_shot = shot if shot in ALLOWED_SHOT_TYPES else "medium"
+        if chosen_shot in ("diagram", "cutaway", "cross-section"):
+            b_motion = BeatMotionPlan(movement="static", intensity="subtle", focal_x=0.5, focal_y=0.42)
+        elif chosen_shot in ("close-up", "extreme-close-up", "macro"):
+            b_motion = BeatMotionPlan(movement="pull_out", intensity="subtle", focal_x=0.5, focal_y=0.42)
+        else:
+            b_motion = BeatMotionPlan(movement="push_in", intensity="subtle", focal_x=0.5, focal_y=0.42)
+
         beats_out.append(
             VisualBeat(
                 id=f"beat_{scene_idx}_{b_idx}",
@@ -1535,12 +1402,13 @@ def _generate_mock_visual_beats_for_scene(
                 visual_description=prompt,
                 visual_intent=intent,
                 visual_purpose=purpose,
-                shot_type=shot if shot in ALLOWED_SHOT_TYPES else "medium",
+                shot_type=chosen_shot,
                 camera_angle=angle,
                 focal_point=focal,
                 visual_technique=tech,
                 image_strategy="new_image",
                 source_image_id=f"img_{scene_idx}_{b_idx}",
+                motion=b_motion,
             )
         )
 
@@ -1704,14 +1572,11 @@ def split_script_for_mock(
         scene_idx = i + 1
         beat = MOCK_VISUAL_BEATS[i % len(MOCK_VISUAL_BEATS)]
         uses_anchor = scene_idx not in (2, 5)
-        anim_data = beat.get("animation")
-        anim_obj = AnimationPlanInput(**anim_data) if anim_data else None
 
         mock_beats = _generate_mock_visual_beats_for_scene(chunk, scene_idx, beat)
 
-        # Entity and Camera binding
+        # Entity binding
         scene_bindings: EntityBindings | None = None
-        scene_cam: CameraDirection | None = None
         scene_char_state: CharacterState | None = None
         scene_trans: str = "establishing" if scene_idx == 1 else "same_scene_reframe"
         scene_tech: VisualTechniqueType = beat["technique"]
@@ -1726,12 +1591,6 @@ def split_script_for_mock(
                     object_ids=[],
                     concept_id=concept_id,
                 )
-                scene_cam = CameraDirection(
-                    shot_type="medium",
-                    camera_angle="eye_level",
-                    focal_point_description="Central schematic diagram flow",
-                    movement_type="static",
-                )
                 scene_char_state = None
                 scene_trans = "explanatory_cutaway"
             else:
@@ -1741,20 +1600,6 @@ def split_script_for_mock(
                     environment_id=env_id,
                     object_ids=bound_objs,
                     concept_id=None,
-                )
-                valid_shots = ("extreme_close_up", "close_up", "medium_close_up", "medium", "wide", "extreme_wide")
-                raw_shot = beat["shot_type"].replace("-", "_")
-                shot_for_cam = raw_shot if raw_shot in valid_shots else "medium"
-
-                valid_angles = ("eye_level", "low_angle", "high_angle", "top_down", "side_profile", "dutch_angle")
-                raw_angle = beat["camera_angle"].replace("-", "_")
-                angle_for_cam = raw_angle if raw_angle in valid_angles else "eye_level"
-
-                scene_cam = CameraDirection(
-                    shot_type=shot_for_cam,
-                    camera_angle=angle_for_cam,
-                    focal_point_description=beat["focal_point"],
-                    movement_type="push_in" if scene_idx % 2 == 1 else "static",
                 )
                 scene_char_state = (
                     CharacterState(
@@ -1776,11 +1621,11 @@ def split_script_for_mock(
 
             for mb in mock_beats:
                 mb.entity_bindings = scene_bindings
-                mb.camera = scene_cam
                 mb.character_state = scene_char_state
                 mb.transition_from_previous = scene_trans
                 if concept_id and scene_idx == 4:
                     mb.visual_technique = "diagram"
+                    mb.motion = BeatMotionPlan(movement="static", intensity="subtle")
 
         scenes.append(
             SceneInput(
@@ -1789,10 +1634,8 @@ def split_script_for_mock(
                 visual_purpose=mock_beats[0].visual_purpose or beat["purpose"],
                 environment=beat.get("environment", ""),
                 uses_anchor=uses_anchor,
-                animation=anim_obj,
                 visual_beats=mock_beats,
                 entity_bindings=scene_bindings,
-                camera=scene_cam,
                 character_state=scene_char_state,
                 transition_from_previous=scene_trans,
             )
@@ -2215,9 +2058,6 @@ def generate_storyboard_step(
         raw_eb = getattr(s, "entity_bindings", None)
         eb_dict = raw_eb.model_dump() if hasattr(raw_eb, "model_dump") else (dict(raw_eb) if isinstance(raw_eb, dict) else None)
 
-        raw_cam = getattr(s, "camera", None)
-        cam_dict = raw_cam.model_dump() if hasattr(raw_cam, "model_dump") else (dict(raw_cam) if isinstance(raw_cam, dict) else None)
-
         raw_cs = getattr(s, "character_state", None)
         cs_dict = raw_cs.model_dump() if hasattr(raw_cs, "model_dump") else (dict(raw_cs) if isinstance(raw_cs, dict) else None)
 
@@ -2239,7 +2079,6 @@ def generate_storyboard_step(
                 "visual_intent": b.visual_intent,
                 "uses_anchor": bool(s.uses_anchor),
                 "entity_bindings": b.entity_bindings or eb_dict,
-                "camera": b.camera or cam_dict,
                 "character_state": b.character_state or cs_dict,
                 "environment_state_override": b.environment_state_override or getattr(s, "environment_state_override", None),
                 "transition_from_previous": b.transition_from_previous or (getattr(s, "transition_from_previous", "establishing") if b_order == 1 else "same_scene_reframe"),
@@ -2260,28 +2099,6 @@ def generate_storyboard_step(
                 preset=active_preset,
             )
 
-        # Extract or resolve animation plan for this scene
-        anim_data = getattr(s, "animation", None)
-        if anim_data is not None:
-            if hasattr(anim_data, "model_dump"):
-                anim_plan = anim_data.model_dump()
-            elif hasattr(anim_data, "dict"):
-                anim_plan = anim_data.dict()
-            else:
-                anim_plan = dict(anim_data)
-        else:
-            anim_plan = plan_scene_animation(
-                scene_data={
-                    "shot_type": normalized_beats[0].shot_type,
-                    "focal_point": normalized_beats[0].focal_point,
-                    "camera_angle": normalized_beats[0].camera_angle,
-                    "visual_purpose": normalized_beats[0].visual_purpose or getattr(s, "visual_purpose", "") or "",
-                    "image_prompt": normalized_beats[0].visual_description or normalized_beats[0].image_prompt or "",
-                    "narration": s.narration,
-                },
-                duration_seconds=est_sec,
-            ).to_dict()
-
         raw_fc = getattr(s, "foley_cues", []) or []
         fc_list = [f.model_dump() if hasattr(f, "model_dump") else dict(f) for f in raw_fc]
 
@@ -2299,10 +2116,8 @@ def generate_storyboard_step(
                 "uses_anchor": bool(s.uses_anchor),
                 "final_prompt": normalized_beats[0].final_prompt or "",
                 "est_seconds": est_sec,
-                "animation": anim_plan,
                 "visual_beats": [b.model_dump() for b in normalized_beats],
                 "entity_bindings": eb_dict,
-                "camera": cam_dict,
                 "character_state": cs_dict,
                 "environment_state_override": getattr(s, "environment_state_override", None),
                 "transition_from_previous": getattr(s, "transition_from_previous", "establishing") or "establishing",
@@ -2319,20 +2134,8 @@ def generate_storyboard_step(
         for b in sc.get("visual_beats", []):
             eb_raw = b.get("entity_bindings") or sc.get("entity_bindings") or {}
             eb_obj = EntityBindings.model_validate(eb_raw) if eb_raw else EntityBindings()
-
-            valid_cam_shots = ("extreme_close_up", "close_up", "medium_close_up", "medium", "wide", "extreme_wide")
-            valid_cam_angles = ("eye_level", "low_angle", "high_angle", "top_down", "side_profile", "dutch_angle")
-            cam_raw = b.get("camera") or sc.get("camera") or {}
-            if cam_raw:
-                cam_obj = CameraDirection.model_validate(cam_raw)
-            else:
-                raw_st = str(sc.get("shot_type", "medium")).replace("-", "_")
-                raw_ca = str(sc.get("camera_angle", "eye_level")).replace("-", "_")
-                cam_obj = CameraDirection(
-                    shot_type=raw_st if raw_st in valid_cam_shots else "medium",
-                    camera_angle=raw_ca if raw_ca in valid_cam_angles else "eye_level",
-                    focal_point_description=str(sc.get("focal_point", "")),
-                )
+            motion_raw = b.get("motion")
+            motion_obj = BeatMotionPlan.model_validate(motion_raw) if motion_raw else BeatMotionPlan()
 
             cs_raw = b.get("character_state") or sc.get("character_state")
             cs_obj = CharacterState.model_validate(cs_raw) if cs_raw else None
@@ -2363,7 +2166,7 @@ def generate_storyboard_step(
                 entity_bindings=eb_obj,
                 transition_from_previous=trans_clean,
                 continuity_intent=b.get("continuity_intent") or sc.get("continuity_intent", ""),
-                camera=cam_obj,
+                motion=motion_obj,
                 character_state=cs_obj,
                 environment_state_override=b.get("environment_state_override") or sc.get("environment_state_override"),
                 foley_cues=[FoleyCue.model_validate(fc) for fc in b.get("foley_cues", [])],

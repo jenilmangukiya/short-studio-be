@@ -24,15 +24,10 @@ from sqlalchemy.orm import object_session
 from app.animation import (
     DEFAULT_SUBJECT_Y,
     build_ffmpeg_zoompan_filter,
-    plan_scene_animation,
+    resolve_beat_motion_plan,
 )
-from app.animation.crop import (
-    QUESTIONABLE_REUSE_MAX_SCALE,
-    SAFE_REUSE_MAX_SCALE,
-    calculate_portrait_crop,
-    evaluate_beat_crop_feasibility,
-    plan_beat_camera_motion,
-)
+from app.animation.crop import calculate_portrait_crop
+from app.schemas import BeatMotionPlan
 from app.config import settings
 from app.db import atomic_promote_file
 from app.models import Video, VideoStep
@@ -258,7 +253,7 @@ def _resolve_scene_beats(
     """
     raw_beats: list[Any] = audio_meta.get("visual_beats") or scene_meta.get("visual_beats") or []
     if not isinstance(raw_beats, list) or len(raw_beats) == 0:
-        return [], None
+        return [], "no_visual_beats"
 
     # Map storyboard beats by order or id to retrieve visual direction metadata
     sb_beats_by_order: dict[int, dict[str, Any]] = {}
@@ -289,6 +284,7 @@ def _resolve_scene_beats(
             "visual_technique",
             "image_strategy",
             "source_image_id",
+            "motion",
         ):
             if sb_meta.get(v_field) and not merged.get(v_field):
                 merged[v_field] = sb_meta[v_field]
@@ -899,290 +895,87 @@ def generate_render_step(
                 scene_end_time=scene_end_t,
             )
 
-            if usable_beats:
-                allocations = _calculate_beat_frame_allocations(
-                    beats=usable_beats,
-                    scene_start_frame=scene_start_frames[idx],
-                    scene_total_frames=scene_frames[idx],
-                    target_fps=target_fps,
+            if not usable_beats:
+                raise PipelineError(
+                    f"Cannot render scene {idx}: missing or unallocatable visual beats ({fallback_reason})"
                 )
-                if not allocations:
-                    usable_beats = []
-                    fallback_reason = "insufficient_frames"
 
-            if usable_beats:
-                # -------------------------------------------------------------
-                # Beat-level rendering path
-                # -------------------------------------------------------------
-                for alloc_idx, (beat, b_start_frame, b_frames, b_dur) in enumerate(allocations, start=1):
-                    b_order = int(beat.get("order") or alloc_idx)
-                    b_id = str(beat.get("id") or f"beat_{idx}_{b_order}")
-                    seg_path = temp_dir / f"scene_{idx:02d}_beat_{b_order:02d}.mp4"
+            allocations = _calculate_beat_frame_allocations(
+                beats=usable_beats,
+                scene_start_frame=scene_start_frames[idx],
+                scene_total_frames=scene_frames[idx],
+                target_fps=target_fps,
+            )
+            if not allocations:
+                raise PipelineError(f"Cannot render scene {idx}: insufficient frames for visual beats")
 
-                    b_img_abs, b_img_rel, is_distinct = _resolve_beat_image(
-                        beat=beat,
-                        scene_idx=idx,
-                        valid_images=valid_images,
-                        img_items=img_items,
-                        storage_root=storage_root,
-                    )
-                    if not b_img_abs.is_file():
-                        raise PipelineError(f"Image file for beat {b_id} does not exist: {b_img_abs}")
+            # -------------------------------------------------------------
+            # Canonical Beat-level rendering path
+            # -------------------------------------------------------------
+            for alloc_idx, (beat, b_start_frame, b_frames, b_dur) in enumerate(allocations, start=1):
+                b_order = int(beat.get("order") or alloc_idx)
+                b_id = str(beat.get("id") or f"beat_{idx}_{b_order}")
+                seg_path = temp_dir / f"scene_{idx:02d}_beat_{b_order:02d}.mp4"
 
-                    # Determine image dimensions
-                    try:
-                        from PIL import Image
-                        with Image.open(b_img_abs) as im:
-                            src_w, src_h = im.size
-                    except Exception:
-                        src_w, src_h = 1024, 1536
+                b_img_abs, b_img_rel, is_distinct = _resolve_beat_image(
+                    beat=beat,
+                    scene_idx=idx,
+                    valid_images=valid_images,
+                    img_items=img_items,
+                    storage_root=storage_root,
+                )
+                if not b_img_abs.is_file():
+                    raise PipelineError(f"Image file for beat {b_id} does not exist: {b_img_abs}")
 
-                    feasibility = evaluate_beat_crop_feasibility(
-                        beat=beat,
-                        parent_scene=sc_meta,
-                        source_width=src_w,
-                        source_height=src_h,
-                        image_path=b_img_abs,
-                    )
+                beat_shot_type = str(beat.get("shot_type") or sc_meta.get("shot_type") or "medium").lower().strip()
+                motion_raw = beat.get("motion")
+                if motion_raw:
+                    beat_motion = BeatMotionPlan.model_validate(motion_raw)
+                elif beat_shot_type in ("diagram", "schematic", "blueprint", "cutaway") or b_dur < 1.8:
+                    beat_motion = BeatMotionPlan(movement="static")
+                else:
+                    beat_motion = BeatMotionPlan(movement="push_in")
 
-                    status = feasibility.status
-                    warnings = list(feasibility.warnings)
-                    fallback_applied: str | None = None
-                    fallback_reason_item: str | None = None
-
-                    # Extract any explicit camera plan movement from the beat or parent scene
-                    explicit_anim = None
-                    cam_p = beat.get("camera_plan") if isinstance(beat, dict) else getattr(beat, "camera_plan", None)
-                    if isinstance(cam_p, dict) and cam_p.get("movement"):
-                        explicit_anim = str(cam_p["movement"]).lower().replace("_", "-").strip()
-                    elif isinstance(cam_p, str) and cam_p.strip():
-                        explicit_anim = cam_p.lower().replace("_", "-").strip()
-                    elif hasattr(cam_p, "movement") and getattr(cam_p, "movement"):
-                        explicit_anim = str(getattr(cam_p, "movement")).lower().replace("_", "-").strip()
-
-                    if status == "safe_reuse":
-                        crop_reg = feasibility.proposed_crop or calculate_portrait_crop(
-                            source_width=src_w,
-                            source_height=src_h,
-                            scale_factor=feasibility.scale_factor,
-                        )
-                        camera_plan = plan_beat_camera_motion(
-                            beat=beat,
-                            crop_region=crop_reg,
-                            source_width=src_w,
-                            source_height=src_h,
-                            focal_x=crop_reg.center_x,
-                            focal_y=crop_reg.center_y,
-                            duration_seconds=b_dur,
-                            preferred_animation=explicit_anim,
-                            prev_anim_type=prev_anim_type,
-                            motion_scale=motion_scale,
-                        )
-                        anim_plan = camera_plan.to_animation_plan(
-                            focal_desc=str(beat.get("focal_point") or ""),
-                            max_scale=QUESTIONABLE_REUSE_MAX_SCALE,
-                        )
-                    elif status == "questionable_reuse":
-                        conservative_scale = min(SAFE_REUSE_MAX_SCALE, feasibility.scale_factor)
-                        base_fx = feasibility.proposed_crop.center_x if feasibility.proposed_crop else 0.5
-                        base_fy = feasibility.proposed_crop.center_y if feasibility.proposed_crop else DEFAULT_SUBJECT_Y
-                        conservative_crop = calculate_portrait_crop(
-                            source_width=src_w,
-                            source_height=src_h,
-                            focal_x=base_fx,
-                            focal_y=base_fy,
-                            scale_factor=conservative_scale,
-                        )
-                        camera_plan = plan_beat_camera_motion(
-                            beat=beat,
-                            crop_region=conservative_crop,
-                            source_width=src_w,
-                            source_height=src_h,
-                            focal_x=conservative_crop.center_x,
-                            focal_y=conservative_crop.center_y,
-                            duration_seconds=b_dur,
-                            preferred_animation=explicit_anim,
-                            prev_anim_type=prev_anim_type,
-                            motion_scale=motion_scale,
-                        )
-                        anim_plan = camera_plan.to_animation_plan(
-                            focal_desc=str(beat.get("focal_point") or ""),
-                            max_scale=SAFE_REUSE_MAX_SCALE,
-                        )
-                        fallback_applied = "conservative_scale_clamp"
-                        fallback_reason_item = "Reframing scale clamped to 1.45x to maintain visual sharpness."
-                        warnings.append(fallback_reason_item)
-                    else:  # new_image_needed
-                        if is_distinct:
-                            distinct_crop = calculate_portrait_crop(
-                                source_width=src_w,
-                                source_height=src_h,
-                                scale_factor=1.00,
-                            )
-                            camera_plan = plan_beat_camera_motion(
-                                beat=beat,
-                                crop_region=distinct_crop,
-                                source_width=src_w,
-                                source_height=src_h,
-                                focal_x=0.5,
-                                focal_y=DEFAULT_SUBJECT_Y,
-                                duration_seconds=b_dur,
-                                preferred_animation=explicit_anim,
-                                prev_anim_type=prev_anim_type,
-                                motion_scale=motion_scale,
-                            )
-                            anim_plan = camera_plan.to_animation_plan(
-                                focal_desc=str(beat.get("focal_point") or ""),
-                                max_scale=QUESTIONABLE_REUSE_MAX_SCALE,
-                            )
-                        else:
-                            fallback_crop = calculate_portrait_crop(
-                                source_width=src_w,
-                                source_height=src_h,
-                                scale_factor=1.00,
-                            )
-                            camera_plan = plan_beat_camera_motion(
-                                beat=beat,
-                                crop_region=fallback_crop,
-                                source_width=src_w,
-                                source_height=src_h,
-                                focal_x=0.5,
-                                focal_y=DEFAULT_SUBJECT_Y,
-                                duration_seconds=b_dur,
-                                preferred_animation=explicit_anim,
-                                prev_anim_type=prev_anim_type,
-                                motion_scale=motion_scale,
-                            )
-                            anim_plan = camera_plan.to_animation_plan(
-                                focal_desc=str(beat.get("focal_point") or ""),
-                                max_scale=1.15,
-                            )
-                            fallback_applied = "conservative_parent_framing"
-                            fallback_reason_item = feasibility.reason
-                            warnings.append(
-                                f"Beat {b_id} requires new image ({feasibility.reason}); "
-                                "rendered with conservative full framing fallback as automatic image generation is not permitted."
-                            )
-
-                    beat_shot_type = str(beat.get("shot_type") or sc_meta.get("shot_type") or "medium").lower()
-                    z_expr, x_expr, y_expr, filter_chain, resolved_anim = build_ffmpeg_zoompan_filter(
-                        plan=anim_plan,
-                        scene_dur=b_dur,
-                        target_fps=target_fps,
-                        target_width=target_width,
-                        target_height=target_height,
-                        fallback_shot_type=beat_shot_type,
-                        fallback_scene_idx=idx,
-                    )
-                    prev_anim_type = resolved_anim.get("animation_type")
-                    rendered_animations.append(
-                        {
-                            "scene_index": idx,
-                            "beat_id": b_id,
-                            "beat_order": b_order,
-                            "render_mode": "visual_beat",
-                            "beat_fallback_reason": None,
-                            "feasibility_status": status,
-                            "image_file": b_img_rel,
-                            "fallback_applied": fallback_applied,
-                            "fallback_reason": fallback_reason_item,
-                            "warnings": warnings,
-                            **resolved_anim,
-                            "start_time": round(b_start_frame / float(target_fps), 3),
-                            "end_time": round((b_start_frame + b_frames) / float(target_fps), 3),
-                            "frames": b_frames,
-                        }
-                    )
-
-                    seg_cmd = [
-                        "ffmpeg",
-                        "-y",
-                        "-i", str(b_img_abs),
-                        "-filter_complex", f"[0:v]{filter_chain}[v]",
-                        "-map", "[v]",
-                        "-frames:v", str(b_frames),
-                        "-c:v", "libx264",
-                        "-preset", "fast",
-                        "-crf", "19",
-                        "-pix_fmt", "yuv420p",
-                        "-an",
-                        str(seg_path),
-                    ]
-
-                    try:
-                        subprocess.run(
-                            seg_cmd,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
-                            text=True,
-                            check=True,
-                            timeout=timeout_sec,
-                        )
-                    except subprocess.CalledProcessError as exc:
-                        err_tail = exc.stderr[-500:] if exc.stderr else "Unknown error"
-                        raise PipelineError(f"FFmpeg failed rendering beat {b_id} (scene {idx}): {err_tail.strip()}") from exc
-                    except subprocess.TimeoutExpired as exc:
-                        raise PipelineError(f"FFmpeg timed out rendering beat {b_id} (scene {idx}) after {timeout_sec}s") from exc
-
-                    if not seg_path.is_file() or seg_path.stat().st_size == 0:
-                        raise PipelineError(f"FFmpeg produced empty segment file for beat {b_id} (scene {idx})")
-
-                    segment_paths.append(seg_path)
-
-            else:
-                # -------------------------------------------------------------
-                # Legacy scene-level rendering path
-                # -------------------------------------------------------------
-                if fallback_reason is not None:
-                    logger.warning(
-                        "VisualBeats for scene %s bypassed (%s); falling back to legacy scene rendering",
-                        idx,
-                        fallback_reason,
-                    )
-
-                seg_path = temp_dir / f"scene_{idx:02d}.mp4"
-
-                # Resolve AI-directed animation plan tailored to this scene's composition
-                shot_type = str(sc_meta.get("shot_type") or "medium").lower()
-
-                anim_plan = plan_scene_animation(
-                    scene_data=sc_meta,
-                    image_path=img_abs,
-                    duration_seconds=scene_dur,
-                    prev_anim_type=prev_anim_type,
+                anim_plan = resolve_beat_motion_plan(
+                    motion=beat_motion,
+                    duration_seconds=b_dur,
                     motion_scale=motion_scale,
+                    focal_desc=str(beat.get("focal_point") or ""),
+                    default_shot_type=beat_shot_type,
                 )
 
                 z_expr, x_expr, y_expr, filter_chain, resolved_anim = build_ffmpeg_zoompan_filter(
                     plan=anim_plan,
-                    scene_dur=scene_dur,
+                    scene_dur=b_dur,
                     target_fps=target_fps,
                     target_width=target_width,
                     target_height=target_height,
-                    fallback_shot_type=shot_type,
+                    fallback_shot_type=beat_shot_type,
                     fallback_scene_idx=idx,
                 )
                 prev_anim_type = resolved_anim.get("animation_type")
                 rendered_animations.append(
                     {
                         "scene_index": idx,
-                        "render_mode": "scene",
-                        "beat_fallback_reason": fallback_reason,
+                        "beat_id": b_id,
+                        "beat_order": b_order,
+                        "render_mode": "visual_beat",
+                        "image_file": b_img_rel,
+                        "motion": beat_motion.model_dump(),
                         **resolved_anim,
-                        "start_time": round(scene_start_frames[idx] / float(target_fps), 3),
-                        "end_time": round((scene_start_frames[idx] + scene_frames[idx]) / float(target_fps), 3),
-                        "frames": scene_frames[idx],
+                        "start_time": round(b_start_frame / float(target_fps), 3),
+                        "end_time": round((b_start_frame + b_frames) / float(target_fps), 3),
+                        "frames": b_frames,
                     }
                 )
 
-                # Video-only segment (no audio stream encoded; continuous audio is muxed after concatenation)
                 seg_cmd = [
                     "ffmpeg",
                     "-y",
-                    "-i", str(img_abs),
+                    "-i", str(b_img_abs),
                     "-filter_complex", f"[0:v]{filter_chain}[v]",
                     "-map", "[v]",
-                    "-frames:v", str(scene_frames[idx]),
+                    "-frames:v", str(b_frames),
                     "-c:v", "libx264",
                     "-preset", "fast",
                     "-crf", "19",
@@ -1202,12 +995,12 @@ def generate_render_step(
                     )
                 except subprocess.CalledProcessError as exc:
                     err_tail = exc.stderr[-500:] if exc.stderr else "Unknown error"
-                    raise PipelineError(f"FFmpeg failed rendering scene {idx}: {err_tail.strip()}") from exc
+                    raise PipelineError(f"FFmpeg failed rendering beat {b_id} (scene {idx}): {err_tail.strip()}") from exc
                 except subprocess.TimeoutExpired as exc:
-                    raise PipelineError(f"FFmpeg timed out rendering scene {idx} after {timeout_sec}s") from exc
+                    raise PipelineError(f"FFmpeg timed out rendering beat {b_id} (scene {idx}) after {timeout_sec}s") from exc
 
                 if not seg_path.is_file() or seg_path.stat().st_size == 0:
-                    raise PipelineError(f"FFmpeg produced empty segment file for scene {idx}")
+                    raise PipelineError(f"FFmpeg produced empty segment file for beat {b_id} (scene {idx})")
 
                 segment_paths.append(seg_path)
 

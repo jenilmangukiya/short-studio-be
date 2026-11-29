@@ -466,6 +466,82 @@ class EntityBindings(BaseModel):
     concept_id: str | None = None
 
 
+MotionMovementType = Literal[
+    "push_in",
+    "pull_out",
+    "pan_left",
+    "pan_right",
+    "pan_up",
+    "pan_down",
+    "drift",
+    "static",
+]
+
+MotionIntensity = Literal[
+    "subtle",
+    "moderate",
+    "dramatic",
+]
+
+
+class BeatMotionPlan(BaseModel):
+    """Canonical camera motion plan attached directly to a VisualBeat."""
+
+    movement: MotionMovementType = Field(
+        default="push_in",
+        description="Camera movement direction or type: push_in, pull_out, pan_left, pan_right, pan_up, pan_down, drift, static",
+    )
+    intensity: MotionIntensity = Field(
+        default="subtle",
+        description="Movement magnitude: subtle, moderate, dramatic",
+    )
+    focal_x: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        description="Normalized horizontal focal coordinate (0.0=left, 0.5=center, 1.0=right)",
+    )
+    focal_y: float = Field(
+        default=0.42,
+        ge=0.0,
+        le=1.0,
+        description="Normalized vertical focal coordinate (0.0=top, 0.42=default subject anchor, 1.0=bottom)",
+    )
+
+    @property
+    def safe_focal_y(self) -> float:
+        """Clamped vertical coordinate respecting subtitle safety ceiling (y <= 0.68)."""
+        return min(0.68, max(0.0, self.focal_y))
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_motion_data(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            coords = data.get("focal_coords")
+            if isinstance(coords, (list, tuple)) and len(coords) >= 2:
+                try:
+                    data["focal_x"] = float(coords[0])
+                    data["focal_y"] = float(coords[1])
+                except (ValueError, TypeError):
+                    pass
+            raw_mv = data.get("movement") or data.get("movement_type") or data.get("animation_type")
+            if raw_mv:
+                norm_mv = str(raw_mv).lower().replace("-", "_").strip()
+                aliases = {
+                    "zoom_in": "push_in",
+                    "zoom": "push_in",
+                    "zoom_out": "pull_out",
+                    "subtle_drift": "drift",
+                    "hold": "static",
+                    "still": "static",
+                }
+                data["movement"] = aliases.get(norm_mv, norm_mv)
+            raw_int = data.get("intensity")
+            if raw_int:
+                data["intensity"] = str(raw_int).lower().strip()
+        return data
+
+
 class CameraDirection(BaseModel):
     shot_type: Literal[
         "extreme_close_up",
@@ -549,11 +625,27 @@ class StoryboardBeat(BaseModel):
         "resolution_return",
     ] = "establishing"
     continuity_intent: str = ""
-    camera: CameraDirection = Field(default_factory=CameraDirection)
+    motion: BeatMotionPlan = Field(
+        default_factory=BeatMotionPlan,
+        description="Canonical camera motion plan for this visual beat",
+    )
     character_state: CharacterState | None = None
     environment_state_override: str | None = None
     foley_cues: list[FoleyCue] = Field(default_factory=list)
     final_prompt: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_legacy_camera(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            if "motion" not in data and "camera" in data:
+                cam = data.get("camera")
+                if isinstance(cam, dict):
+                    mv = cam.get("movement_type") or cam.get("movement") or "push_in"
+                    data["motion"] = {"movement": mv}
+                elif hasattr(cam, "movement_type"):
+                    data["motion"] = {"movement": getattr(cam, "movement_type", "push_in")}
+        return data
 
 
 class StoryboardOutput(BaseModel):

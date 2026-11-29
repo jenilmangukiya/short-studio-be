@@ -272,6 +272,52 @@ The obsolete per-scene audio architecture has been completely removed from the b
 
 ---
 
+## Phase 2B: Canonical Motion Architecture & Legacy Cleanup
+
+### 1. Canonical Beat-Level Motion Schema (`app/schemas.py` & `app/animation/types.py`)
+
+Camera motion is configured exclusively at the granular `VisualBeat` level via `BeatMotionPlan`, completely removing legacy scene-level animation:
+
+```python
+class BeatMotionPlan(BaseModel):
+    movement: MotionMovementType = "push_in"      # push_in, pull_out, pan_left, pan_right, pan_up, pan_down, drift, static
+    intensity: MotionIntensity = "subtle"         # subtle, moderate, dramatic
+    focal_x: float = Field(default=0.50, ge=0.0, le=1.0)
+    focal_y: float = Field(default=0.42, ge=0.0, le=1.0)
+```
+
+- **Canonical Movements**:
+  - `push_in`: Smooth forward zoom toward focal anchor. Default for cinematic and narrative shots.
+  - `pull_out`: Smooth backward zoom revealing wider environment context.
+  - `pan_left`: Horizontal camera pan moving right-to-left across the frame with automatic overscan scaling.
+  - `pan_right`: Horizontal camera pan moving left-to-right across the frame with automatic overscan scaling.
+  - `pan_up`: Vertical tilt/pan moving bottom-to-top across the frame.
+  - `pan_down`: Vertical tilt/pan moving top-to-bottom across the frame.
+  - `drift`: Subtle diagonal camera movement with micro-zoom for organic atmospheric liveliness.
+  - `static`: Stationary hold locking zoom scale to `1.000` and fixing viewport center. Required for diagrams, blueprints, schematics, and cutaway graphics.
+- **Subtitle Safe Zone Enforcement (`safe_focal_y`)**:
+  - Property `safe_focal_y` and validation clamp vertical anchor $y \le 0.68$ (`SUBTITLE_SAFETY_MAX_Y`).
+  - Viewports never zoom into or center inside the lower 32% reserved for captions and subtitles.
+- **Motion Intensity Calibration**:
+  - Base zoom deltas: `subtle: 0.050`, `moderate: 0.070`, `dramatic: 0.120`.
+  - Base pan deltas: `subtle: 0.030`, `moderate: 0.050`, `dramatic: 0.080`.
+  - At `subtle` intensity and `motion_scale = 1.0`, end zoom is `1.050`, exactly matching the Mary Celeste Phase 1 Ken Burns benchmark.
+- **Style `motion_scale` Applied Exactly Once**:
+  - Multiplier from visual style render profile (e.g., `0.6` for stickman, `0.8` for stylized 2D, `1.0` for cinematic 3D) is applied during `resolve_beat_motion_plan`. Scales and coordinates are strictly clamped within `[1.00, 1.15]` to prevent blur or extreme distortion.
+
+### 2. Completed Legacy Cleanup
+
+The following obsolete components, dead branches, and brittle heuristics have been completely removed:
+1. **Scene-Level Animation**: Deleted `AnimationPlanInput`, `scene.animation`, `SceneInput.camera`, and `plan_scene_animation`.
+2. **Regex-Based Semantic Focal Point Heuristics**: Deleted string-matching heuristics (`_infer_semantic_focal_point`) that guessed coordinates from prompt keywords. Replaced by explicit beat motion coordinates.
+3. **Broken Camera Plan Lookups**: Deleted legacy `beat.get("camera_plan")` dictionary lookups. Replaced by `beat.motion: BeatMotionPlan`.
+4. **Virtual Crop Feasibility Engine**: Deleted obsolete parent-scene crop planning logic (`evaluate_beat_crop_feasibility`, `plan_beat_camera_motion`, `evaluate_scene_beats_crop_plan`, and associated constants). Retained purely mathematical `calculate_portrait_crop` and `CropRegion`.
+5. **Legacy Scene-Only Render Fallback**: Deleted legacy scene-only fallback rendering branches in `render.py`. Rendering fails closed with `PipelineError` if visual beats are missing or unallocatable.
+6. **Alternating Zoom Heuristics**: Removed artificial modulo/alternating zoom direction selection across scenes.
+7. **Unified Pipeline Exceptions (`app/exceptions.py`)**: Created centralized `PipelineError` in `app/exceptions.py`, re-exported via `app.pipeline`, eliminating circular import hazards across steps.
+
+---
+
 ## Frontend Cleanup Requirements (Separate Frontend Task)
 
 When updating the frontend repository to match this backend cleanup:
@@ -311,4 +357,9 @@ When updating the frontend repository to match this backend cleanup:
 9. **Phase 1E Contract Correction: Explicit Visual Beat Warnings**:
    - In `StoryboardStep.tsx` / `hasVisualBeats`:
      - Do not hide the visual beats panel when beats are empty. Display an explicit error banner indicating that visual beats are missing and require regeneration.
+10. **Phase 2B Canonical Motion Architecture Alignment**:
+    - In Storyboard interfaces (`types/video.ts`):
+      - Replace deprecated `scene.animation` and `beat.camera` with `beat.motion: BeatMotionPlan`.
+      - `BeatMotionPlan` fields: `movement: "push_in" | "pull_out" | "pan_left" | "pan_right" | "pan_up" | "pan_down" | "drift" | "static"`, `intensity: "subtle" | "moderate" | "dramatic"`, optional `focal_x: number`, `focal_y: number`.
+      - In Storyboard edit view: update camera motion controls to edit individual visual beats rather than entire scenes.
 

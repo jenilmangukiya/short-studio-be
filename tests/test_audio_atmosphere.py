@@ -362,7 +362,15 @@ def test_render_step_with_background_music_integration(tmp_path, monkeypatch):
     prev = {
         "storyboard": {
             "storyboard": {
-                "scenes": [{"index": 1, "shot_type": "medium"}]
+                "scenes": [
+                    {
+                        "index": 1,
+                        "shot_type": "medium",
+                        "visual_beats": [
+                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in"}}
+                        ],
+                    }
+                ]
             }
         },
         "images": {
@@ -373,7 +381,16 @@ def test_render_step_with_background_music_integration(tmp_path, monkeypatch):
         "voiceover": {
             "audio_file": narr_rel,
             "voiceover": {
-                "items": [{"index": 1, "status": "ok", "duration_seconds": 1.0}]
+                "items": [
+                    {
+                        "index": 1,
+                        "status": "ok",
+                        "duration_seconds": 1.0,
+                        "visual_beats": [
+                            {"id": "beat_1_1", "order": 1, "start_time": 0.0, "end_time": 1.0}
+                        ],
+                    }
+                ]
             },
         },
     }
