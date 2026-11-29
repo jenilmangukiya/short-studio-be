@@ -674,11 +674,12 @@ def generate_render_step(
     else:
         img_items = []
 
-    valid_images = {
-        it["index"]: it
-        for it in img_items
-        if isinstance(it, dict) and it.get("index") and it.get("status") == "ok" and it.get("file")
-    }
+    valid_images: dict[int, dict[str, Any]] = {}
+    for it in img_items:
+        if isinstance(it, dict) and it.get("index") and it.get("status") == "ok" and it.get("file"):
+            idx_int = int(it["index"])
+            if idx_int not in valid_images or int(it.get("order") or 1) == 1:
+                valid_images[idx_int] = it
     if not valid_images:
         raise PipelineError("Images step must be completed with valid generated images before rendering")
 

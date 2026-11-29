@@ -1459,6 +1459,8 @@ def compose_final_prompt(
         visual_purpose = str(scene.get("visual_purpose", "") or "").strip()
         narration = str(scene.get("narration", "") or "").strip()
         environment = str(scene.get("environment", "") or "").strip()
+        raw_beats = scene.get("visual_beats") or []
+        first_b = raw_beats[0] if raw_beats and isinstance(raw_beats, list) else None
     else:
         img_prompt = getattr(scene, "image_prompt", "")
         uses_anchor = bool(getattr(scene, "uses_anchor", False))
@@ -1469,6 +1471,21 @@ def compose_final_prompt(
         visual_purpose = str(getattr(scene, "visual_purpose", "") or "").strip()
         narration = str(getattr(scene, "narration", "") or "").strip()
         environment = str(getattr(scene, "environment", "") or "").strip()
+        raw_beats = getattr(scene, "visual_beats", None) or []
+        first_b = raw_beats[0] if raw_beats and isinstance(raw_beats, list) else None
+
+    if first_b:
+        fb_dict = first_b if isinstance(first_b, dict) else (first_b.model_dump() if hasattr(first_b, "model_dump") else {})
+        if not img_prompt:
+            img_prompt = str(fb_dict.get("visual_description") or fb_dict.get("image_prompt") or "")
+        if not shot_type:
+            shot_type = str(fb_dict.get("shot_type") or "").strip()
+        if not camera_angle:
+            camera_angle = str(fb_dict.get("camera_angle") or "").strip()
+        if not focal_point:
+            focal_point = str(fb_dict.get("focal_point") or "").strip()
+        if not visual_technique:
+            visual_technique = str(fb_dict.get("visual_technique") or "").strip()
 
     segments: list[str] = []
 

@@ -171,9 +171,15 @@ def test_feasibility_safe_reuse_same_or_slightly_tighter_shot():
     parent = SceneInput(
         visual_intent="environmental_context",
         narration="Here is the chip, powering modern computing.",
-        image_prompt="Cinematic view of a computer processor on a motherboard.",
-        shot_type="medium",
-        camera_angle="eye-level",
+        visual_beats=[
+            VisualBeat(
+                order=1,
+                visual_intent="environmental_context",
+                visual_description="Cinematic view of a computer processor on a motherboard.",
+                shot_type="medium",
+                camera_angle="eye-level",
+            )
+        ],
     )
 
     res = evaluate_beat_crop_feasibility(beat=beat, parent_scene=parent, source_width=1024, source_height=1536)
@@ -199,9 +205,15 @@ def test_feasibility_questionable_reuse_high_zoom():
     parent = SceneInput(
         visual_intent="establishing",
         narration="A wide view of the entire laboratory.",
-        image_prompt="Wide establishing shot of modern research facility.",
-        shot_type="wide",  # 1.00 -> 1.50 / 1.00 = 1.50x
-        camera_angle="eye-level",
+        visual_beats=[
+            VisualBeat(
+                order=1,
+                visual_intent="establishing",
+                visual_description="Wide establishing shot of modern research facility.",
+                shot_type="wide",  # 1.00 -> 1.50 / 1.00 = 1.50x
+                camera_angle="eye-level",
+            )
+        ],
     )
 
     res = evaluate_beat_crop_feasibility(beat=beat, parent_scene=parent)
@@ -226,9 +238,15 @@ def test_feasibility_new_image_needed_extreme_zoom():
     parent = SceneInput(
         visual_intent="establishing",
         narration="Wide landscape of the semiconductor fab.",
-        image_prompt="Panoramic wide landscape of the industrial complex.",
-        shot_type="wide",  # 1.00
-        camera_angle="eye-level",
+        visual_beats=[
+            VisualBeat(
+                order=1,
+                visual_intent="establishing",
+                visual_description="Panoramic wide landscape of the industrial complex.",
+                shot_type="wide",  # 1.00
+                camera_angle="eye-level",
+            )
+        ],
     )
 
     res = evaluate_beat_crop_feasibility(beat=beat, parent_scene=parent)
@@ -251,8 +269,14 @@ def test_feasibility_new_image_needed_widening_beyond_source():
     parent = SceneInput(
         visual_intent="detail_focus",
         narration="A tight view of the technician's hands.",
-        image_prompt="Close shot of hands working with delicate tweezers.",
-        shot_type="close-up",  # 1.50 -> 1.00 / 1.50 = 0.667 < 0.95
+        visual_beats=[
+            VisualBeat(
+                order=1,
+                visual_intent="detail_focus",
+                visual_description="Close shot of hands working with delicate tweezers.",
+                shot_type="close-up",  # 1.50 -> 1.00 / 1.50 = 0.667 < 0.95
+            )
+        ],
     )
 
     res = evaluate_beat_crop_feasibility(beat=beat, parent_scene=parent)
@@ -275,9 +299,15 @@ def test_feasibility_new_image_needed_angle_conflict():
     parent = SceneInput(
         visual_intent="environmental_context",
         narration="Eye-level view of the device on a desk.",
-        image_prompt="Eye-level perspective of a gadget on wooden desk.",
-        shot_type="medium",
-        camera_angle="eye-level",
+        visual_beats=[
+            VisualBeat(
+                order=1,
+                visual_intent="environmental_context",
+                visual_description="Eye-level perspective of a gadget on wooden desk.",
+                shot_type="medium",
+                camera_angle="eye-level",
+            )
+        ],
     )
 
     res = evaluate_beat_crop_feasibility(beat=beat, parent_scene=parent)
@@ -300,9 +330,15 @@ def test_feasibility_new_image_needed_technique_mismatch():
     parent = SceneInput(
         visual_intent="environmental_context",
         narration="Photo of the computer case exterior.",
-        image_prompt="Clean studio photo of a sleek aluminum computer chassis.",
-        shot_type="medium",
-        visual_technique="cinematic_illustration",
+        visual_beats=[
+            VisualBeat(
+                order=1,
+                visual_intent="environmental_context",
+                visual_description="Clean studio photo of a sleek aluminum computer chassis.",
+                shot_type="medium",
+                visual_technique="cinematic_illustration",
+            )
+        ],
     )
 
     res = evaluate_beat_crop_feasibility(beat=beat, parent_scene=parent)
@@ -324,8 +360,14 @@ def test_feasibility_explicit_image_strategy():
     parent = SceneInput(
         visual_intent="environmental_context",
         narration="Inside a quiet office room.",
-        image_prompt="Quiet modern office room with ambient warm lamps.",
-        shot_type="medium",
+        visual_beats=[
+            VisualBeat(
+                order=1,
+                visual_intent="environmental_context",
+                visual_description="Quiet modern office room with ambient warm lamps.",
+                shot_type="medium",
+            )
+        ],
     )
 
     res = evaluate_beat_crop_feasibility(beat=beat, parent_scene=parent)

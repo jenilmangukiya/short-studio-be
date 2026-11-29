@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session, object_session
 
 from app.animation import plan_scene_animation
@@ -188,8 +188,7 @@ PROMPT_FILE_PATH = Path(__file__).resolve().parent.parent / "prompts" / "storybo
 DEFAULT_STYLE_PATH = Path(__file__).resolve().parent.parent / "prompts" / "default_visual_style.txt"
 
 
-class PipelineError(Exception):
-    """Raised when pipeline preconditions or unrecoverable step errors occur."""
+from app.pipeline import PipelineError
 
 
 class AnimationPlanInput(BaseModel):
@@ -319,6 +318,25 @@ class VisualBeat(BaseModel):
     visual_description: str = Field(
         description="Clear description of what should be visually visible during this moment",
     )
+    image_prompt: str = Field(
+        default="",
+        description="Shot-specific visual description or image prompt",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _sync_visual_description(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            desc = str(data.get("visual_description") or data.get("image_prompt") or "").strip()
+            if desc:
+                data["visual_description"] = desc
+                data["image_prompt"] = desc
+        elif hasattr(data, "visual_description") or hasattr(data, "image_prompt"):
+            desc = str(getattr(data, "visual_description", "") or getattr(data, "image_prompt", "") or "").strip()
+            if desc and hasattr(data, "__dict__"):
+                data.__dict__["visual_description"] = desc
+                data.__dict__["image_prompt"] = desc
+        return data
     visual_intent: VisualIntentType = Field(
         description="Structured visual intent: establishing, action_event, environmental_context, mechanism_explanation, human_experience, detail_focus, abstract_visualization, narrative_resolution",
     )
@@ -392,40 +410,23 @@ class VisualBeat(BaseModel):
 
 
 class SceneInput(BaseModel):
-    """Raw scene produced by the LLM."""
+    """Raw scene produced by the LLM representing narrative context and narration grouping."""
+
+    model_config = ConfigDict(extra="ignore")
 
     narration: str = Field(
         description="The exact words spoken in this scene, reproducing a slice of the script verbatim"
     )
     visual_intent: VisualIntentType = Field(
-        description="The primary structured visual intent for this scene",
+        description="Structured visual intent: establishing, action_event, environmental_context, mechanism_explanation, human_experience, detail_focus, abstract_visualization, narrative_resolution",
     )
     visual_purpose: str = Field(
         default="",
         description="The visual story beat or viewer takeaway (e.g. establish subject, direct attention, reveal detail, interior perspective, structural cutaway, mechanism diagram, proof, closure)",
     )
-    shot_type: ShotType = Field(
-        description="The camera framing / shot type chosen for this scene from the allowed list"
-    )
-    camera_angle: str = Field(
-        default="eye-level",
-        description="Camera angle or perspective (e.g. wide aerial, passenger-perspective, extreme macro, 45-degree isometric, side cross-section)",
-    )
-    focal_point: str = Field(
-        default="",
-        description="The primary focal point of the image (e.g. passenger jet in clouds, highlighted window, tiny bleed hole, exploded 3-pane assembly)",
-    )
-    visual_technique: VisualTechniqueType = Field(
-        default="cinematic_illustration",
-        description="Canonical visual presentation technique",
-    )
     environment: str = Field(
         default="",
-        description="The specific environment or background setting for this shot (e.g. data center server hall, passenger cabin, outer space, minimal technical void)",
-    )
-    image_prompt: str = Field(
-        default="",
-        description="Rich visual description. Optional when Video Bible is active, as application code composes the final prompt.",
+        description="The specific environment or background setting for this shot/scene (e.g. data center server hall, passenger cabin, outer space, minimal technical void)",
     )
     uses_anchor: bool = Field(
         default=False,
@@ -465,7 +466,7 @@ class SceneInput(BaseModel):
     )
     visual_beats: list[VisualBeat] = Field(
         default_factory=list,
-        description="Ordered list of visual beats (visual moments) within this scene",
+        description="Ordered list of 1 or more explicitly generated visual beats (shots) within this scene",
     )
 
 
@@ -474,11 +475,13 @@ def normalize_scene_visual_beats(
     scene_index: int,
     fallback_scene: SceneInput | dict[str, Any] | None = None,
 ) -> list[VisualBeat]:
-    """Ensure a scene always has a valid, non-empty, sequentially ordered list of VisualBeats.
+    """Ensure a scene's explicitly provided VisualBeats are sanitized and sequentially ordered.
 
-    If raw_beats is empty or invalid, synthesizes a 1-to-1 default VisualBeat matching the parent scene.
-    If raw_beats has items, sanitizes and clamps fields, guaranteeing stable sequential order (1..N).
+    Returns an empty list if raw_beats is None or empty (no silent single-beat synthesis).
+    Guarantees stable sequential order (1..N) and normalized fields for valid beats.
     """
+    if not raw_beats:
+        return []
 
     def _extract_sc(field: str, default: Any = "") -> Any:
         if fallback_scene is None:
@@ -508,32 +511,6 @@ def normalize_scene_visual_beats(
     fallback_continuity = _extract_sc("continuity_intent", "")
     fallback_foley = _extract_sc("foley_cues", [])
 
-    if not raw_beats:
-        return [
-            VisualBeat(
-                id=f"beat_{scene_index}_1",
-                scene_id=str(scene_index),
-                order=1,
-                narration_text=fallback_narration,
-                visual_description=fallback_desc,
-                visual_intent=fallback_intent,
-                visual_purpose=fallback_purpose or "Establish scene visual beat",
-                shot_type=fallback_shot,
-                camera_angle=fallback_angle or "eye-level",
-                focal_point=fallback_focal,
-                visual_technique=fallback_tech or "cinematic_illustration",
-                image_strategy="new_image",
-                source_image_id=str(scene_index),
-                entity_bindings=fallback_bindings,
-                camera=fallback_camera,
-                character_state=fallback_char_state,
-                environment_state_override=fallback_env_override,
-                transition_from_previous=fallback_transition or "same_scene_reframe",
-                continuity_intent=fallback_continuity or "",
-                foley_cues=fallback_foley or [],
-            )
-        ]
-
     normalized: list[VisualBeat] = []
     for item in raw_beats:
         if isinstance(item, VisualBeat):
@@ -545,7 +522,7 @@ def normalize_scene_visual_beats(
 
         seq_order = len(normalized) + 1
         b_id = str(b_dict.get("id") or "").strip() or f"beat_{scene_index}_{seq_order}"
-        b_desc = str(b_dict.get("visual_description") or "").strip() or fallback_desc
+        b_desc = str(b_dict.get("visual_description") or b_dict.get("image_prompt") or "").strip() or fallback_desc
         b_intent_raw = b_dict.get("visual_intent")
         b_intent: VisualIntentType = b_intent_raw if b_intent_raw in ALLOWED_VISUAL_INTENTS else fallback_intent
         b_purpose = str(b_dict.get("visual_purpose") or "").strip() or fallback_purpose
@@ -595,6 +572,7 @@ def normalize_scene_visual_beats(
                 end_word_index=b_end_word,
                 timing_type=b_timing_type,
                 visual_description=b_desc,
+                image_prompt=b_desc,
                 visual_intent=b_intent,
                 visual_purpose=b_purpose,
                 shot_type=b_shot,
@@ -612,25 +590,6 @@ def normalize_scene_visual_beats(
                 foley_cues=b_dict.get("foley_cues") or fallback_foley or [],
             )
         )
-
-    if not normalized:
-        return [
-            VisualBeat(
-                id=f"beat_{scene_index}_1",
-                scene_id=str(scene_index),
-                order=1,
-                narration_text=fallback_narration,
-                visual_description=fallback_desc,
-                visual_intent=fallback_intent,
-                visual_purpose=fallback_purpose or "Establish scene visual beat",
-                shot_type=fallback_shot,
-                camera_angle=fallback_angle or "eye-level",
-                focal_point=fallback_focal,
-                visual_technique=fallback_tech or "cinematic_illustration",
-                image_strategy="new_image",
-                source_image_id=str(scene_index),
-            )
-        ]
 
     return normalized
 
@@ -724,6 +683,95 @@ def find_first_difference(str1: str, str2: str) -> str:
     return "No difference detected."
 
 
+def validate_storyboard_narrative_and_beats(
+    scenes: list[Any],
+    script_narration: str,
+) -> None:
+    """Strictly validate storyboard scenes and visual beats against authoritative script narration.
+
+    Enforces:
+    1. scenes must be a non-empty list of valid scenes.
+    2. Every scene must have non-empty narration (str) and non-empty visual_beats (list with >= 1 beat).
+    3. Every beat in visual_beats must be a valid dict or VisualBeat with a non-empty 'id'.
+    4. Combined scene narration must reproduce authoritative script_narration verbatim and in exact order.
+    5. If visual beats define narration_text fragments:
+       a. Combined beat narrations within each scene must reproduce that scene's narration verbatim.
+       b. Combined beat narrations across all scenes must reproduce authoritative script_narration verbatim and in order.
+
+    Raises:
+        PipelineError: If any condition is violated.
+    """
+    if not isinstance(scenes, list) or len(scenes) == 0:
+        raise PipelineError("Storyboard must contain a non-empty list of scenes.")
+
+    norm_script = normalize_for_comparison(script_narration)
+    if not norm_script:
+        raise PipelineError("Authoritative script narration is empty.")
+
+    scene_narrations: list[str] = []
+    all_beat_narrations: list[str] = []
+    has_any_beat_narration = False
+
+    for idx, raw_scene in enumerate(scenes, start=1):
+        if not isinstance(raw_scene, (dict, SceneInput)):
+            raise PipelineError(f"Scene {idx} is malformed (expected dict or SceneInput).")
+
+        sc_dict = raw_scene.model_dump() if hasattr(raw_scene, "model_dump") else raw_scene
+        sc_narration = str(sc_dict.get("narration") or "").strip()
+        if not sc_narration:
+            raise PipelineError(f"Scene {idx} has missing or empty narration.")
+        scene_narrations.append(sc_narration)
+
+        beats = sc_dict.get("visual_beats")
+        if not isinstance(beats, list) or len(beats) == 0:
+            raise PipelineError(f"Scene {idx} has missing or empty visual_beats array.")
+
+        scene_beat_narrations: list[str] = []
+        for b_idx, raw_beat in enumerate(beats, start=1):
+            if not isinstance(raw_beat, (dict, VisualBeat)):
+                raise PipelineError(f"Scene {idx} beat {b_idx} is malformed (expected dict or VisualBeat).")
+            b_dict = raw_beat.model_dump() if hasattr(raw_beat, "model_dump") else raw_beat
+            b_id = b_dict.get("id")
+            if not b_id or not str(b_id).strip():
+                raise PipelineError(f"Scene {idx} beat {b_idx} is missing required 'id'.")
+
+            b_narration = str(b_dict.get("narration_text") or "").strip()
+            if b_narration:
+                has_any_beat_narration = True
+                scene_beat_narrations.append(b_narration)
+                all_beat_narrations.append(b_narration)
+
+        # If this scene's beats define narration_text fragments, verify their combination matches scene narration
+        if scene_beat_narrations:
+            joined_sc_beats = " ".join(scene_beat_narrations)
+            norm_sc_beats = normalize_for_comparison(joined_sc_beats)
+            norm_sc = normalize_for_comparison(sc_narration)
+            if norm_sc_beats != norm_sc:
+                diff = find_first_difference(norm_sc_beats, norm_sc)
+                raise PipelineError(
+                    f"Scene {idx} beat narrations do not reproduce scene narration verbatim. {diff}"
+                )
+
+    # Validate combined scene narration against authoritative script
+    joined_scenes = " ".join(scene_narrations)
+    norm_scenes = normalize_for_comparison(joined_scenes)
+    if norm_scenes != norm_script:
+        diff = find_first_difference(norm_scenes, norm_script)
+        raise PipelineError(
+            f"Combined scene narrations do not reproduce authoritative script narration verbatim. {diff}"
+        )
+
+    # Validate combined beat narration against authoritative script
+    if has_any_beat_narration:
+        joined_beats = " ".join(all_beat_narrations)
+        norm_beats = normalize_for_comparison(joined_beats)
+        if norm_beats != norm_script:
+            diff = find_first_difference(norm_beats, norm_script)
+            raise PipelineError(
+                f"Combined beat narrations do not reproduce authoritative script narration verbatim. {diff}"
+            )
+
+
 def validate_storyboard_soft_checks(
     scenes: list[SceneInput | dict[str, Any]],
     script_narration: str,
@@ -748,28 +796,7 @@ def validate_storyboard_soft_checks(
             return scene.get(field, "")
         return getattr(scene, field, "")
 
-    # 1. Scene count check (dynamically scaled to duration; 2.5 - 7.0 seconds per scene)
-    scene_count = len(scenes)
-    if target_duration is not None and float(target_duration) > 0:
-        dur = float(target_duration)
-    else:
-        word_count = len(script_narration.split()) if script_narration else 100
-        dur = max(30.0, word_count / 2.3)
-
-    min_scenes = max(5, int(math.floor(dur / 7.5)))
-    max_scenes = max(min_scenes + 4, int(math.ceil(dur / 4.0)))
-
-    # For standard short-form videos (<= 65s), maintain conventional 8 to 12 scene target range
-    if dur <= 65.0:
-        min_scenes = min(min_scenes, 8)
-        max_scenes = min(max_scenes, 13)
-
-    if scene_count < min_scenes or scene_count > max_scenes:
-        warnings.append(
-            f"Scene count is {scene_count} (target: {min_scenes}-{max_scenes} scenes for video duration)."
-        )
-
-    # 2. Narration equality check: joined scene narrations must equal script narration
+    # 1. Narration equality check: joined scene narrations must equal script narration
     scene_narrations = [get_field(s, "narration") for s in scenes]
     joined_narration = " ".join(n.strip() for n in scene_narrations if n.strip())
     norm_joined = normalize_for_comparison(joined_narration)
@@ -829,29 +856,60 @@ def validate_storyboard_soft_checks(
 
     # 5. Overall storyboard shot diversity check
     if len(scenes) >= 8:
-        unique_shots = {get_field(s, "shot_type") for s in scenes}
+        unique_shots = set()
+        for s in scenes:
+            st = get_field(s, "shot_type")
+            if st:
+                unique_shots.add(st)
+            else:
+                s_beats = get_field(s, "visual_beats")
+                if s_beats and isinstance(s_beats, list) and len(s_beats) > 0:
+                    b0 = s_beats[0]
+                    b0_st = b0.get("shot_type") if isinstance(b0, dict) else getattr(b0, "shot_type", None)
+                    if b0_st:
+                        unique_shots.add(b0_st)
         if len(unique_shots) < 4:
             warnings.append(
-                f"Storyboard uses only {len(unique_shots)} distinct shot types across {len(scenes)} scenes "
+                f"[Advisory] Storyboard uses only {len(unique_shots)} distinct shot types across {len(scenes)} scenes "
                 f"(target: at least 4 distinct shot types for visual diversity)."
             )
 
     # 6. Per-scene duration, image_prompt, shot_type, diversity, and final_prompt checks
     prev_shot_type: str | None = None
     prev_scene: SceneInput | dict[str, Any] | None = None
+    prev_prompt_val: str | None = None
+    prev_fp_val: str | None = None
 
     for idx, s in enumerate(scenes, start=1):
         narr = get_field(s, "narration")
-        img_prompt = get_field(s, "image_prompt")
-        shot_type = get_field(s, "shot_type")
-        final_prompt = get_field(s, "final_prompt")
-        camera_angle = get_field(s, "camera_angle")
-        focal_point = get_field(s, "focal_point")
-        visual_technique = get_field(s, "visual_technique")
+        beats = get_field(s, "visual_beats")
+        first_b = beats[0] if isinstance(beats, list) and len(beats) > 0 else None
+        first_b_dict = first_b if isinstance(first_b, dict) else (first_b.model_dump() if hasattr(first_b, "model_dump") else {})
+
+        img_prompt = get_field(s, "image_prompt") or first_b_dict.get("visual_description") or first_b_dict.get("image_prompt", "")
+        shot_type = get_field(s, "shot_type") or first_b_dict.get("shot_type", "")
+        final_prompt = get_field(s, "final_prompt") or first_b_dict.get("final_prompt", "")
+        camera_angle = get_field(s, "camera_angle") or first_b_dict.get("camera_angle", "")
+        focal_point = get_field(s, "focal_point") or first_b_dict.get("focal_point", "")
+        visual_technique = get_field(s, "visual_technique") or first_b_dict.get("visual_technique", "")
+        sc_intent = get_field(s, "visual_intent") or first_b_dict.get("visual_intent", "")
         uses_anchor_flag = bool(get_field(s, "uses_anchor"))
 
+        # Image prompt checks (scene-level backwards compatibility)
+        if img_prompt is not None and str(img_prompt).strip() == "":
+            warnings.append(f"Scene {idx} image prompt is empty.")
+        elif img_prompt and len(str(img_prompt)) > MAX_IMAGE_PROMPT_LENGTH:
+            warnings.append(
+                f"Scene {idx} image prompt length is {len(str(img_prompt))} chars (target: at most {MAX_IMAGE_PROMPT_LENGTH} chars)."
+            )
+        if img_prompt:
+            forbidden = detect_forbidden_prompt_words(str(img_prompt))
+            if forbidden:
+                warnings.append(
+                    f"Scene {idx} image prompt contains forbidden whole words: {forbidden}."
+                )
+
         # Visual intent check: explicit and valid
-        sc_intent = get_field(s, "visual_intent")
         if not sc_intent or sc_intent not in ALLOWED_VISUAL_INTENTS:
             warnings.append(
                 f"Scene {idx} has missing or invalid visual_intent '{sc_intent}'. Must be one of: {ALLOWED_VISUAL_INTENTS}."
@@ -863,15 +921,8 @@ def validate_storyboard_soft_checks(
                 f"Scene {idx} has missing or invalid visual_technique '{visual_technique}'. Must be one of: {ALLOWED_VISUAL_TECHNIQUES}."
             )
 
-        # Duration check (2.0 - 7.0 seconds)
-        word_count = len(narr.split())
-        est_sec = round(word_count / WORDS_PER_SECOND, 1)
-        if est_sec < 2.0 or est_sec > 7.0:
-            warnings.append(
-                f"Scene {idx} estimated duration is {est_sec}s ({word_count} words; target: 2.0-7.0s)."
-            )
-
         # Natural grammatical boundary checks
+        word_count = len(narr.split())
         narr_str = str(narr).strip()
         if narr_str:
             if word_count < 3 and len(scenes) > 1:
@@ -889,31 +940,16 @@ def validate_storyboard_soft_checks(
                             f"Scene {idx} narration ends on dangling word '{last_w}'. Split narration at natural grammatical boundaries."
                         )
 
-        # Image prompt checks: non-empty, max MAX_IMAGE_PROMPT_LENGTH chars, no forbidden words
-        if not img_prompt or not str(img_prompt).strip():
-            warnings.append(f"Scene {idx} image prompt is empty.")
-        else:
-            if len(img_prompt) > MAX_IMAGE_PROMPT_LENGTH:
-                warnings.append(
-                    f"Scene {idx} image prompt length is {len(img_prompt)} chars (target: at most {MAX_IMAGE_PROMPT_LENGTH} chars)."
-                )
-
-            forbidden_matches = detect_forbidden_prompt_words(img_prompt)
-            if forbidden_matches:
-                warnings.append(
-                    f"Scene {idx} image prompt contains forbidden whole words: {forbidden_matches}."
-                )
-
-        # Shot type variety check: neighbouring scenes must not share identical shot_type
+        # Shot type variety check: neighbouring scenes advisory
         if prev_shot_type is not None and shot_type == prev_shot_type:
             warnings.append(
-                f"Scenes {idx-1} and {idx} have identical shot type '{shot_type}'."
+                f"[Advisory] Scenes {idx-1} and {idx} have identical shot type '{shot_type}'."
             )
         prev_shot_type = shot_type
 
-        # Visual diversity check: neighbouring scenes must not be suspiciously repetitive
+        # Visual diversity check: neighbouring scenes advisory
         if prev_scene is not None:
-            prev_prompt = str(get_field(prev_scene, "image_prompt") or "")
+            prev_prompt = str(prev_prompt_val or "")
             curr_prompt = str(img_prompt or "")
 
             prev_words = {
@@ -935,19 +971,21 @@ def validate_storyboard_soft_checks(
                 if len(common_words) >= 4 and jaccard >= 0.5:
                     sorted_common = sorted(list(common_words))
                     warnings.append(
-                        f"Scenes {idx-1} and {idx} have suspiciously repetitive visual subjects "
+                        f"[Advisory] Scenes {idx-1} and {idx} have suspiciously repetitive visual subjects "
                         f"({', '.join(sorted_common[:6])}). Vary the visual subject, perspective, or technique."
                     )
 
-            prev_fp = str(get_field(prev_scene, "focal_point") or "").strip().lower()
+            prev_fp = str(prev_fp_val or "").strip().lower()
             curr_fp = str(focal_point or "").strip().lower()
             if prev_fp and curr_fp and prev_fp == curr_fp:
                 warnings.append(
-                    f"Scenes {idx-1} and {idx} have identical visual focal point '{curr_fp}'. "
+                    f"[Advisory] Scenes {idx-1} and {idx} have identical visual focal point '{curr_fp}'. "
                     f"Advance the visual beat to a new subject or detail."
                 )
 
         prev_scene = s
+        prev_prompt_val = str(img_prompt or "")
+        prev_fp_val = str(focal_point or "")
 
         # Final prompt check: non-empty and sensible length limit (compose if missing)
         resolved_final_prompt = final_prompt
@@ -966,12 +1004,16 @@ def validate_storyboard_soft_checks(
                 f"Scene {idx} final prompt length is {len(str(resolved_final_prompt))} chars (target: at most {MAX_FINAL_PROMPT_LENGTH} chars)."
             )
 
-        # Visual beats checks (if present)
+        # Visual beats checks: mandatory and canonical
         beats = get_field(s, "visual_beats")
-        if isinstance(beats, list) and len(beats) > 0:
-            if len(beats) > 4:
+        if not beats or not isinstance(beats, list) or len(beats) == 0:
+            warnings.append(
+                f"Scene {idx} has missing or empty visual_beats array. Every scene must contain at least one visual beat."
+            )
+        else:
+            if len(beats) > 6:
                 warnings.append(
-                    f"Scene {idx} contains {len(beats)} visual beats (target: 1-3 beats per scene)."
+                    f"[Advisory] Scene {idx} contains {len(beats)} visual beats."
                 )
             for b_idx, b in enumerate(beats, start=1):
                 b_order = b.get("order") if isinstance(b, dict) else getattr(b, "order", b_idx)
@@ -979,9 +1021,13 @@ def validate_storyboard_soft_checks(
                     warnings.append(
                         f"Scene {idx} visual beat {b_idx} has non-sequential order {b_order} (expected {b_idx})."
                     )
-                b_desc = b.get("visual_description") if isinstance(b, dict) else getattr(b, "visual_description", "")
+                b_desc = b.get("visual_description") or b.get("image_prompt") if isinstance(b, dict) else (getattr(b, "visual_description", "") or getattr(b, "image_prompt", ""))
                 if not b_desc or not str(b_desc).strip():
                     warnings.append(f"Scene {idx} visual beat {b_idx} has an empty visual_description.")
+                elif len(str(b_desc)) > MAX_IMAGE_PROMPT_LENGTH:
+                    warnings.append(
+                        f"Scene {idx} visual beat {b_idx} description length is {len(str(b_desc))} chars (target: at most {MAX_IMAGE_PROMPT_LENGTH} chars)."
+                    )
                 b_intent = b.get("visual_intent") if isinstance(b, dict) else getattr(b, "visual_intent", None)
                 if not b_intent or b_intent not in ALLOWED_VISUAL_INTENTS:
                     warnings.append(
@@ -997,6 +1043,13 @@ def validate_storyboard_soft_checks(
                     warnings.append(
                         f"Scene {idx} visual beat {b_idx} has invalid image_strategy '{b_strat}'."
                     )
+                b_narr = b.get("narration_text") if isinstance(b, dict) else getattr(b, "narration_text", "")
+                if b_narr:
+                    b_wc = len(str(b_narr).split())
+                    if b_wc > 18:
+                        warnings.append(
+                            f"[Advisory] Scene {idx} visual beat {b_idx} narration has {b_wc} words (~{round(b_wc/WORDS_PER_SECOND, 1)}s hold); consider adding an additional visual beat."
+                        )
 
     # Cross-beat distinctness & uniqueness checks across consecutive visual beats
     all_storyboard_beats: list[tuple[int, int, Any]] = []
@@ -1030,7 +1083,7 @@ def validate_storyboard_soft_checks(
         desc2 = str(_b_get(b2, "visual_description", "")).strip().lower()
         if desc1 and desc2 and desc1 == desc2:
             warnings.append(
-                f"Consecutive visual beats (scene {s_idx_1} beat {b_idx_1} and scene {s_idx_2} beat {b_idx_2}) "
+                f"[Advisory] Consecutive visual beats (scene {s_idx_1} beat {b_idx_1} and scene {s_idx_2} beat {b_idx_2}) "
                 "have identical visual descriptions. Vary perspective, camera angle, composition, and action."
             )
 
@@ -1601,17 +1654,18 @@ def split_script_for_mock(
             # Cannot find any more natural grammatical splits with >= 4 words on each side
             break
 
-    # Step 3: If more than 12 chunks, merge adjacent shortest chunks
-    while len(chunks) > 12:
-        best_idx = 0
-        min_combined_wc = float("inf")
-        for idx in range(len(chunks) - 1):
-            combined_wc = len(chunks[idx].split()) + len(chunks[idx + 1].split())
-            if combined_wc < min_combined_wc:
-                min_combined_wc = combined_wc
-                best_idx = idx
-        merged = f"{chunks[best_idx]} {chunks[best_idx + 1]}"
-        chunks = chunks[:best_idx] + [merged] + chunks[best_idx + 2:]
+    # Step 3: Merge micro-chunks if any chunk has fewer than 4 words
+    merged_any = True
+    while merged_any and len(chunks) > 1:
+        merged_any = False
+        for idx in range(len(chunks)):
+            if len(chunks[idx].split()) < 4:
+                target_neighbor = idx + 1 if idx < len(chunks) - 1 else idx - 1
+                first_i, second_i = min(idx, target_neighbor), max(idx, target_neighbor)
+                merged = f"{chunks[first_i]} {chunks[second_i]}"
+                chunks = chunks[:first_i] + [merged] + chunks[second_i + 1:]
+                merged_any = True
+                break
 
     # Resolve Video Bible entities if available
     char_id = None
@@ -1733,12 +1787,7 @@ def split_script_for_mock(
                 narration=chunk,
                 visual_intent=mock_beats[0].visual_intent,
                 visual_purpose=mock_beats[0].visual_purpose or beat["purpose"],
-                shot_type=beat["shot_type"],
-                camera_angle=beat["camera_angle"],
-                focal_point=beat["focal_point"],
-                visual_technique=scene_tech,
                 environment=beat.get("environment", ""),
-                image_prompt=mock_beats[0].visual_description or beat["prompt"],
                 uses_anchor=uses_anchor,
                 animation=anim_obj,
                 visual_beats=mock_beats,
@@ -2020,6 +2069,7 @@ def generate_storyboard_step(
 
     total_in_tokens = 0
     total_out_tokens = 0
+    last_attempt_out_tokens = 0
     total_think_tokens: int | None = None
     total_latency = 0.0
     attempts = 1
@@ -2064,6 +2114,7 @@ def generate_storyboard_step(
         environment_anchor = getattr(output_obj, "environment_anchor", "") or ""
         total_in_tokens += result.input_tokens or 0
         total_out_tokens += result.output_tokens or 0
+        last_attempt_out_tokens = result.output_tokens or 0
         if result.thinking_tokens is not None:
             total_think_tokens = (total_think_tokens or 0) + result.thinking_tokens
         total_latency += result.latency_seconds
@@ -2119,6 +2170,7 @@ def generate_storyboard_step(
                 environment_anchor = getattr(output_obj, "environment_anchor", "") or environment_anchor
                 total_in_tokens += retry_result.input_tokens or 0
                 total_out_tokens += retry_result.output_tokens or 0
+                last_attempt_out_tokens = retry_result.output_tokens or 0
                 if retry_result.thinking_tokens is not None:
                     total_think_tokens = (total_think_tokens or 0) + retry_result.thinking_tokens
                 total_latency += retry_result.latency_seconds
@@ -2149,19 +2201,64 @@ def generate_storyboard_step(
         prev_s = raw_scenes[idx - 2] if idx > 1 else None
         next_s = raw_scenes[idx] if idx < len(raw_scenes) else None
 
-        final_prompt = compose_final_prompt(
-            scene=s,
-            subject_anchor=subject_anchor,
-            visual_style=visual_style,
-            environment_anchor=environment_anchor,
-            video_topic=getattr(video, "topic", None),
-            video_title=getattr(video, "title", None),
-            prev_scene=prev_s,
-            next_scene=next_s,
-            video_bible=vb_data,
-            creative_direction=cd_data,
-            preset=active_preset,
+        # Extract and normalize visual beats for this scene (canonical source of shots)
+        raw_beats = getattr(s, "visual_beats", None) or []
+        normalized_beats = normalize_scene_visual_beats(
+            raw_beats=raw_beats,
+            scene_index=idx,
+            fallback_scene=s,
         )
+        if not normalized_beats:
+            raise PipelineError(f"Scene {idx} has missing or empty visual_beats array.")
+
+        # Extract directorial intent fields from scene context
+        raw_eb = getattr(s, "entity_bindings", None)
+        eb_dict = raw_eb.model_dump() if hasattr(raw_eb, "model_dump") else (dict(raw_eb) if isinstance(raw_eb, dict) else None)
+
+        raw_cam = getattr(s, "camera", None)
+        cam_dict = raw_cam.model_dump() if hasattr(raw_cam, "model_dump") else (dict(raw_cam) if isinstance(raw_cam, dict) else None)
+
+        raw_cs = getattr(s, "character_state", None)
+        cs_dict = raw_cs.model_dump() if hasattr(raw_cs, "model_dump") else (dict(raw_cs) if isinstance(raw_cs, dict) else None)
+
+        # Process every visual beat uniformly through canonical prompt composition
+        for b_order, b in enumerate(normalized_beats, start=1):
+            b_ctx = {
+                "index": idx,
+                "scene_index": idx,
+                "order": b.order or b_order,
+                "id": b.id or f"beat_{idx}_{b_order}",
+                "narration": b.narration_text or s.narration,
+                "visual_description": b.visual_description or b.image_prompt or "",
+                "visual_purpose": b.visual_purpose or getattr(s, "visual_purpose", "") or "",
+                "shot_type": b.shot_type,
+                "camera_angle": b.camera_angle or getattr(s, "camera_angle", "eye-level") or "eye-level",
+                "focal_point": b.focal_point or getattr(s, "focal_point", "") or "",
+                "visual_technique": b.visual_technique or getattr(s, "visual_technique", "cinematic_illustration") or "cinematic_illustration",
+                "image_prompt": b.visual_description or b.image_prompt or "",
+                "visual_intent": b.visual_intent,
+                "uses_anchor": bool(s.uses_anchor),
+                "entity_bindings": b.entity_bindings or eb_dict,
+                "camera": b.camera or cam_dict,
+                "character_state": b.character_state or cs_dict,
+                "environment_state_override": b.environment_state_override or getattr(s, "environment_state_override", None),
+                "transition_from_previous": b.transition_from_previous or (getattr(s, "transition_from_previous", "establishing") if b_order == 1 else "same_scene_reframe"),
+                "continuity_intent": b.continuity_intent or getattr(s, "continuity_intent", ""),
+                "environment": getattr(s, "environment", "") or "",
+            }
+            b.final_prompt = compose_final_prompt(
+                scene=b_ctx,
+                subject_anchor=subject_anchor,
+                visual_style=visual_style,
+                environment_anchor=environment_anchor,
+                video_topic=getattr(video, "topic", None),
+                video_title=getattr(video, "title", None),
+                prev_scene=prev_s,
+                next_scene=next_s,
+                video_bible=vb_data,
+                creative_direction=cd_data,
+                preset=active_preset,
+            )
 
         # Extract or resolve animation plan for this scene
         anim_data = getattr(s, "animation", None)
@@ -2175,81 +2272,15 @@ def generate_storyboard_step(
         else:
             anim_plan = plan_scene_animation(
                 scene_data={
-                    "shot_type": s.shot_type,
-                    "focal_point": getattr(s, "focal_point", "") or "",
-                    "camera_angle": getattr(s, "camera_angle", "eye-level") or "eye-level",
-                    "visual_purpose": getattr(s, "visual_purpose", "") or "",
-                    "image_prompt": s.image_prompt,
+                    "shot_type": normalized_beats[0].shot_type,
+                    "focal_point": normalized_beats[0].focal_point,
+                    "camera_angle": normalized_beats[0].camera_angle,
+                    "visual_purpose": normalized_beats[0].visual_purpose or getattr(s, "visual_purpose", "") or "",
+                    "image_prompt": normalized_beats[0].visual_description or normalized_beats[0].image_prompt or "",
                     "narration": s.narration,
                 },
                 duration_seconds=est_sec,
             ).to_dict()
-
-        # Extract and normalize visual beats for this scene
-        raw_beats = getattr(s, "visual_beats", None) or []
-        normalized_beats = normalize_scene_visual_beats(
-            raw_beats=raw_beats,
-            scene_index=idx,
-            fallback_scene=s,
-        )
-
-        # Extract directorial intent fields
-        raw_eb = getattr(s, "entity_bindings", None)
-        eb_dict = raw_eb.model_dump() if hasattr(raw_eb, "model_dump") else (dict(raw_eb) if isinstance(raw_eb, dict) else None)
-
-        raw_cam = getattr(s, "camera", None)
-        cam_dict = raw_cam.model_dump() if hasattr(raw_cam, "model_dump") else (dict(raw_cam) if isinstance(raw_cam, dict) else None)
-
-        raw_cs = getattr(s, "character_state", None)
-        cs_dict = raw_cs.model_dump() if hasattr(raw_cs, "model_dump") else (dict(raw_cs) if isinstance(raw_cs, dict) else None)
-
-        # Ensure every visual beat that has its own visual direction receives its own final_prompt
-        for b_order, b in enumerate(normalized_beats, start=1):
-            has_own_direction = (
-                len(normalized_beats) > 1
-                or bool(b.visual_description and b.visual_description != getattr(s, "visual_purpose", ""))
-                or bool(b.character_state or b.camera or b.entity_bindings or b.environment_state_override)
-            )
-
-            if has_own_direction:
-                b_ctx = {
-                    "index": idx,
-                    "scene_index": idx,
-                    "order": b.order or b_order,
-                    "id": b.id or f"beat_{idx}_{b_order}",
-                    "narration": b.narration_text or s.narration,
-                    "visual_description": b.visual_description or getattr(s, "image_prompt", "") or "",
-                    "visual_purpose": b.visual_purpose or getattr(s, "visual_purpose", "") or "",
-                    "shot_type": b.shot_type or s.shot_type,
-                    "camera_angle": b.camera_angle or getattr(s, "camera_angle", "eye-level"),
-                    "focal_point": b.focal_point or getattr(s, "focal_point", ""),
-                    "visual_technique": b.visual_technique or getattr(s, "visual_technique", "cinematic_illustration") or "cinematic_illustration",
-                    "image_prompt": b.visual_description or getattr(s, "image_prompt", ""),
-                    "uses_anchor": bool(s.uses_anchor),
-                    "entity_bindings": b.entity_bindings or eb_dict,
-                    "camera": b.camera or cam_dict,
-                    "character_state": b.character_state or cs_dict,
-                    "environment_state_override": b.environment_state_override or getattr(s, "environment_state_override", None),
-                    "transition_from_previous": b.transition_from_previous or getattr(s, "transition_from_previous", "same_scene_reframe"),
-                    "continuity_intent": b.continuity_intent or getattr(s, "continuity_intent", ""),
-                    "environment": getattr(s, "environment", "") or "",
-                }
-                b.final_prompt = compose_final_prompt(
-                    scene=b_ctx,
-                    subject_anchor=subject_anchor,
-                    visual_style=visual_style,
-                    environment_anchor=environment_anchor,
-                    video_topic=getattr(video, "topic", None),
-                    video_title=getattr(video, "title", None),
-                    prev_scene=prev_s,
-                    next_scene=next_s,
-                    video_bible=vb_data,
-                    creative_direction=cd_data,
-                    preset=active_preset,
-                )
-            else:
-                # Beats without separate visual direction reuse the scene-level prompt
-                b.final_prompt = final_prompt
 
         raw_fc = getattr(s, "foley_cues", []) or []
         fc_list = [f.model_dump() if hasattr(f, "model_dump") else dict(f) for f in raw_fc]
@@ -2258,15 +2289,15 @@ def generate_storyboard_step(
             {
                 "index": idx,
                 "narration": s.narration,
-                "visual_purpose": getattr(s, "visual_purpose", "") or "",
-                "shot_type": s.shot_type,
-                "camera_angle": getattr(s, "camera_angle", "eye-level") or "eye-level",
-                "focal_point": getattr(s, "focal_point", "") or "",
-                "visual_technique": getattr(s, "visual_technique", "cinematic_illustration") or "cinematic_illustration",
+                "visual_purpose": getattr(s, "visual_purpose", "") or normalized_beats[0].visual_purpose,
+                "shot_type": normalized_beats[0].shot_type,
+                "camera_angle": normalized_beats[0].camera_angle,
+                "focal_point": normalized_beats[0].focal_point,
+                "visual_technique": normalized_beats[0].visual_technique,
                 "environment": getattr(s, "environment", "") or "",
-                "image_prompt": getattr(s, "image_prompt", "") or final_prompt,
+                "image_prompt": normalized_beats[0].visual_description or normalized_beats[0].image_prompt or "",
                 "uses_anchor": bool(s.uses_anchor),
-                "final_prompt": final_prompt,
+                "final_prompt": normalized_beats[0].final_prompt or "",
                 "est_seconds": est_sec,
                 "animation": anim_plan,
                 "visual_beats": [b.model_dump() for b in normalized_beats],
@@ -2350,6 +2381,8 @@ def generate_storyboard_step(
         warnings.extend(continuity_warnings)
 
     # 9. Return structured payload
+    validate_storyboard_narrative_and_beats(final_scenes, script_narration)
+
     output_storyboard: dict[str, Any] = {
         "visual_style": visual_style,
         "style_source": style_source,
@@ -2379,6 +2412,7 @@ def generate_storyboard_step(
             "task": "storyboard",
             "input_tokens": total_in_tokens,
             "output_tokens": total_out_tokens,
+            "last_attempt_output_tokens": last_attempt_out_tokens,
             "reasoning_tokens": total_think_tokens,
             "latency_seconds": round(total_latency, 4),
             "attempts": attempts,

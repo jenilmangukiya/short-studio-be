@@ -135,7 +135,8 @@ def test_missing_optional_beat_fields_apply_defaults():
 
 
 def test_empty_or_missing_beat_lists_in_scene():
-    """4. Empty or missing beat lists in SceneInput."""
+    """4. Empty or missing beat lists in SceneInput default to empty and are rejected by validation."""
+    from app.steps.storyboard import validate_storyboard_soft_checks
     # When visual_beats is omitted completely:
     scene_omitted = SceneInput(
         visual_intent="environmental_context",
@@ -155,6 +156,11 @@ def test_empty_or_missing_beat_lists_in_scene():
     )
     assert scene_empty.visual_beats == []
 
+    # Both are rejected by validate_storyboard_soft_checks
+    issues = validate_storyboard_soft_checks([scene_omitted, scene_empty], "First sentence of the narration. Second sentence of the narration.")
+    assert any("Scene 1 has missing or empty visual_beats array" in i for i in issues)
+    assert any("Scene 2 has missing or empty visual_beats array" in i for i in issues)
+
 
 def test_malformed_beat_data_and_safe_fallback_behavior():
     """5. Malformed beat data and safe fallback behavior."""
@@ -167,16 +173,9 @@ def test_malformed_beat_data_and_safe_fallback_behavior():
         "visual_technique": "technical-illustration",
     }
 
-    # Case A: Empty list falls back to 1 synthesized beat from parent scene
+    # Case A: Empty list returns empty list (no silent fallback synthesis)
     beats_empty = normalize_scene_visual_beats([], scene_index=3, fallback_scene=fallback_scene)
-    assert len(beats_empty) == 1
-    assert beats_empty[0].id == "beat_3_1"
-    assert beats_empty[0].scene_id == "3"
-    assert beats_empty[0].order == 1
-    assert beats_empty[0].shot_type == "diagram"
-    assert beats_empty[0].focal_point == "compressor fan blades"
-    assert beats_empty[0].image_strategy == "new_image"
-    assert beats_empty[0].source_image_id == "3"
+    assert len(beats_empty) == 0
 
     # Case B: Malformed elements (invalid shot_type, invalid strategy, empty descriptions)
     malformed_input = [
@@ -215,7 +214,7 @@ def test_malformed_beat_data_and_safe_fallback_behavior():
 
 
 def test_loading_and_serializing_legacy_storyboards_without_visual_beats():
-    """6. Loading and serializing legacy storyboards without VisualBeats."""
+    """6. Loading legacy storyboards without VisualBeats defaults to empty and does not synthesize fallback."""
     legacy_json = """
     {
         "visual_intent": "detail_focus",
@@ -231,22 +230,18 @@ def test_loading_and_serializing_legacy_storyboards_without_visual_beats():
     }
     """
     raw_data = json.loads(legacy_json)
-    # Must parse without validation errors
     scene = SceneInput(**raw_data)
     assert scene.narration == "Commercial jets rely on these tiny ports for passenger safety."
     assert scene.visual_beats == []
 
-    # Normalization synthesizes default beat
+    # Normalization does NOT synthesize default beat (returns empty list)
     normalized = normalize_scene_visual_beats(scene.visual_beats, scene_index=1, fallback_scene=scene)
-    assert len(normalized) == 1
-    assert normalized[0].order == 1
-    assert normalized[0].shot_type == "macro"
-    assert normalized[0].image_strategy == "new_image"
+    assert len(normalized) == 0
 
-    # Serialization roundtrip preserves original fields
+    # Serialization drops deprecated scene-level shot fields
     dumped = scene.model_dump()
     assert dumped["narration"] == raw_data["narration"]
-    assert dumped["image_prompt"] == raw_data["image_prompt"]
+    assert "image_prompt" not in dumped
     assert "visual_beats" in dumped
 
 
@@ -256,12 +251,7 @@ def test_preserving_existing_scene_narration_and_metadata():
         visual_intent="mechanism_explanation",
         narration="Aircraft windows consist of three separate acrylic panes.",
         visual_purpose="Reveal layered pane construction",
-        shot_type="cutaway",
-        camera_angle="isometric-cutaway",
-        focal_point="separated 3-pane assembly",
-        visual_technique="cutaway",
         environment="technical schematic space",
-        image_prompt="Exploded technical cutaway showing outer, middle, and inner acrylic panes",
         uses_anchor=False,
         visual_beats=[
             VisualBeat(
@@ -280,6 +270,7 @@ def test_preserving_existing_scene_narration_and_metadata():
                 visual_intent="mechanism_explanation",
                 visual_description="Exploded view separating all 3 panes",
                 shot_type="cutaway",
+                focal_point="separated 3-pane assembly",
                 image_strategy="reuse_scene_image",
             ),
         ],
@@ -288,10 +279,10 @@ def test_preserving_existing_scene_narration_and_metadata():
     data = scene.model_dump()
     assert data["narration"] == "Aircraft windows consist of three separate acrylic panes."
     assert data["visual_purpose"] == "Reveal layered pane construction"
-    assert data["shot_type"] == "cutaway"
-    assert data["focal_point"] == "separated 3-pane assembly"
     assert data["environment"] == "technical schematic space"
     assert len(data["visual_beats"]) == 2
+    assert data["visual_beats"][1]["shot_type"] == "cutaway"
+    assert data["visual_beats"][1]["focal_point"] == "separated 3-pane assembly"
 
 
 def test_storyboard_response_parsing_with_new_structure():

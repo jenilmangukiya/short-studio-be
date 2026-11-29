@@ -596,6 +596,7 @@ def test_storyboard_beat_schemas_require_visual_intent():
         narration="Test narration",
         visual_intent="mechanism_explanation",
         shot_type="medium",
+        visual_beats=[valid_v_beat],
     )
     assert valid_scene.visual_intent == "mechanism_explanation"
 

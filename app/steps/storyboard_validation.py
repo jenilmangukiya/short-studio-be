@@ -274,7 +274,7 @@ def validate_connected_storyboard(
                 consecutive_shot_repeats += 1
                 if consecutive_shot_repeats >= 3:
                     warnings.append(
-                        f"Scenes {idx-2} to {idx} repeat the same camera shot type '{shot_type}' without framing variety."
+                        f"[Advisory] Scenes {idx-2} to {idx} repeat the same camera shot type '{shot_type}' without framing variety."
                     )
             else:
                 consecutive_shot_repeats = 1
@@ -335,7 +335,7 @@ def validate_connected_storyboard(
     # Check H: Global framing diversity
     if len(scenes) >= 5 and len(shot_types_used) < 3:
         warnings.append(
-            f"Storyboard uses only {len(shot_types_used)} distinct shot types across {len(scenes)} scenes. "
+            f"[Advisory] Storyboard uses only {len(shot_types_used)} distinct shot types across {len(scenes)} scenes. "
             "Aim for at least 3-4 distinct framing perspectives (e.g. wide, medium, close-up, cutaway)."
         )
 

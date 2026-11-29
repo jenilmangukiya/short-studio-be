@@ -16,7 +16,7 @@ Follow the storytelling blueprint established in Creative Direction:
 2. **Developing the Stakes & Atmosphere**: Deepen curiosity and sensory immersion. Make the viewer feel the puzzle, the physical danger, the confusion, or the human consequence so they care about *why* it happened. Narrative progression is achieved across the overall scene progression—atmospheric, descriptive, and sensory sentences are encouraged to build texture and tension.
 3. **Progressive Unfolding (Middle Beats)**: Unpack the underlying cause, historical catalyst, or physical mechanism step by step. Connect thoughts naturally so each beat flows logically from the preceding context.
 4. **The Core Revelation**: Reveal the hidden force, planetary catalyst, or ingenious design that answers the central mystery.
-5. **Natural Payoff & Resonant Ending**: Deliver a satisfying resolution that brings the opening curiosity full circle.
+5. **Natural Payoff & Resonant Ending**: Deliver a satisfying conclusion that brings the opening curiosity full circle. If the definitive answer is known, state it clearly; if the answer remains unknown or unresolved, explicitly acknowledge the mystery and frame what is still unexplained rather than ending abruptly.
 
 ## 2. Opening & Hook Rules
 - **Objective**: Create immediate curiosity or emotional investment. Make the listener think: *"Wait—what is happening here? Why did that happen? I need to know how this ends."*
@@ -65,9 +65,12 @@ Follow the storytelling blueprint established in Creative Direction:
   - Total `narration` word count should comfortably adhere to the target word budget provided in project details. Treat word counts as an approximate storytelling budget.
 
 ## 5. Ending Rules
-- Conclude with a natural resolution that answers the opening curiosity.
-- Endings can be simple, surprising, emotional, historical, or intellectual, depending on the topic (e.g., bringing the opening curiosity full circle, revealing a lasting real-world consequence, or delivering a crisp, satisfying conclusion for everyday explainers).
-- Simple topics do not require artificial tension, manufactured conflict, or forced philosophical conclusions. Direct, straightforward endings are fully valid.
+- Conclude with a natural resolution that brings the opening curiosity full circle so the video feels like the finished conclusion of a story rather than an abrupt factual stop.
+- **Handling Known vs. Unresolved Topics**:
+  - **Known mechanisms / resolved events**: Deliver the clear answer or lasting consequence directly and satisfyingly.
+  - **Unresolved mysteries / open scientific puzzles**: Explicitly acknowledge that the mystery remains unsolved. Ground the conclusion by contrasting what evidence is known against what remains unanswered, framing the leading competing explanations, or naturally inviting the viewer to contemplate the central question. Never invent unsupported answers or pretend a mystery was solved.
+- **Closing Questions**: An open question to the viewer is welcome when it naturally strengthens the mystery or intellectual takeaway, but is never mandatory. Keep it organic to the story (e.g., pondering an enduring riddle) and never turn it into engagement bait.
+- Endings can be simple, surprising, emotional, historical, or intellectual, depending on the topic. Simple topics do not require artificial tension, manufactured conflict, or forced philosophical conclusions. Direct, straightforward endings are fully valid.
 - **Strictly Avoid**:
   - Generic summary platitudes or moralizing (*"So next time you look at..."*, *"We must all remember..."*).
   - Artificially rhyming slogans.

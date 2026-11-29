@@ -270,6 +270,24 @@ def approve_step(db: Session, video: Video, step_name: str) -> VideoStep:
     if step.status != "awaiting_approval":
         raise PipelineError(f"Step '{step_name}' is not awaiting approval (status: {step.status})")
 
+    # Strict validation of Storyboard before approval
+    if step.name == "storyboard":
+        from .steps.storyboard import validate_storyboard_narrative_and_beats
+        script_step = next((s for s in (video.steps or []) if s.name == "script"), None)
+        script_data = script_step.output.get("script", {}) if (script_step and isinstance(script_step.output, dict)) else {}
+        script_narration = script_data.get("narration", "")
+        if script_narration and step.output and isinstance(step.output, dict):
+            sb_content = step.output.get("storyboard") if isinstance(step.output.get("storyboard"), dict) else step.output
+            scenes = sb_content.get("scenes") if isinstance(sb_content, dict) else None
+            if scenes is None and isinstance(step.output.get("scenes"), list):
+                scenes = step.output.get("scenes")
+            if scenes is None or not isinstance(scenes, list) or len(scenes) == 0:
+                raise PipelineError("Cannot approve storyboard: missing or empty 'scenes'.")
+            try:
+                validate_storyboard_narrative_and_beats(scenes, script_narration)
+            except Exception as e:
+                raise PipelineError(f"Cannot approve storyboard: {e}") from e
+
     step.status = "done"
     all_done = all(s.status == "done" for s in video.steps)
     video.status = "completed" if all_done else "in_progress"
@@ -397,6 +415,24 @@ def update_step_content(
             new_output[k] = {**new_output[k], **v}
         else:
             new_output[k] = v
+
+    # Strict validation of Storyboard updates: preserve authoritative narration and valid visual beats
+    if target.name == "storyboard":
+        from .steps.storyboard import validate_storyboard_narrative_and_beats
+        script_step = next((s for s in (video.steps or []) if s.name == "script"), None)
+        script_data = script_step.output.get("script", {}) if (script_step and isinstance(script_step.output, dict)) else {}
+        script_narration = script_data.get("narration", "")
+        if script_narration:
+            sb_content = new_output.get("storyboard") if isinstance(new_output.get("storyboard"), dict) else new_output
+            scenes = sb_content.get("scenes") if isinstance(sb_content, dict) else None
+            if scenes is None and isinstance(new_output.get("scenes"), list):
+                scenes = new_output.get("scenes")
+            if scenes is None or not isinstance(scenes, list) or len(scenes) == 0:
+                raise PipelineError("Cannot update storyboard: missing or empty 'scenes'.")
+            try:
+                validate_storyboard_narrative_and_beats(scenes, script_narration)
+            except Exception as e:
+                raise PipelineError(f"Cannot update storyboard: {e}") from e
 
     if target.name in ("subtitles", "subtitle"):
         new_output["captioned_video_path"] = None

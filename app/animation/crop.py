@@ -389,22 +389,29 @@ def evaluate_beat_crop_feasibility(
         beat_desc = str(getattr(beat, "visual_description", "") or "").strip()
         beat_focal = str(getattr(beat, "focal_point", "") or "").strip()
 
-    # 2. Extract parent scene attributes
+    # 2. Extract parent scene attributes (deriving from primary beat 1 if parent has visual_beats)
     parent_shot_type = "medium"
     parent_angle = "eye-level"
     parent_tech = "cinematic-photo"
     parent_focal = ""
     if parent_scene is not None:
-        if isinstance(parent_scene, dict):
-            parent_shot_type = str(parent_scene.get("shot_type") or "medium").lower().strip()
-            parent_angle = str(parent_scene.get("camera_angle") or "eye-level").lower().strip()
-            parent_tech = str(parent_scene.get("visual_technique") or "cinematic-photo").lower().strip()
-            parent_focal = str(parent_scene.get("focal_point") or "").strip()
+        p_beats = parent_scene.get("visual_beats") if isinstance(parent_scene, dict) else getattr(parent_scene, "visual_beats", None)
+        p_b0 = p_beats[0] if (p_beats and len(p_beats) > 0) else None
+        if p_b0 is not None:
+            p_b0_dict = p_b0 if isinstance(p_b0, dict) else (p_b0.model_dump() if hasattr(p_b0, "model_dump") else getattr(p_b0, "__dict__", {}))
         else:
-            parent_shot_type = str(getattr(parent_scene, "shot_type", "medium") or "medium").lower().strip()
-            parent_angle = str(getattr(parent_scene, "camera_angle", "eye-level") or "eye-level").lower().strip()
-            parent_tech = str(getattr(parent_scene, "visual_technique", "cinematic-photo") or "cinematic-photo").lower().strip()
-            parent_focal = str(getattr(parent_scene, "focal_point", "") or "").strip()
+            p_b0_dict = {}
+
+        if isinstance(parent_scene, dict):
+            parent_shot_type = str(p_b0_dict.get("shot_type") or parent_scene.get("shot_type") or "medium").lower().strip()
+            parent_angle = str(p_b0_dict.get("camera_angle") or parent_scene.get("camera_angle") or "eye-level").lower().strip()
+            parent_tech = str(p_b0_dict.get("visual_technique") or parent_scene.get("visual_technique") or "cinematic-photo").lower().strip()
+            parent_focal = str(p_b0_dict.get("focal_point") or parent_scene.get("focal_point") or "").strip()
+        else:
+            parent_shot_type = str(p_b0_dict.get("shot_type") or getattr(parent_scene, "shot_type", "medium") or "medium").lower().strip()
+            parent_angle = str(p_b0_dict.get("camera_angle") or getattr(parent_scene, "camera_angle", "eye-level") or "eye-level").lower().strip()
+            parent_tech = str(p_b0_dict.get("visual_technique") or getattr(parent_scene, "visual_technique", "cinematic-photo") or "cinematic-photo").lower().strip()
+            parent_focal = str(p_b0_dict.get("focal_point") or getattr(parent_scene, "focal_point", "") or "").strip()
 
     # 3. Check explicit image strategy
     if beat_strategy == "new_image" and has_explicit_strategy:

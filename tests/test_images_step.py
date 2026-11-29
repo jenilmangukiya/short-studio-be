@@ -55,6 +55,16 @@ def _make_storyboard_prev(scene_count: int = 3, visual_style: str = "Clean 3D re
                 "shot_type": "close-up",
                 "uses_anchor": (i == 1),
                 "est_seconds": 2.5,
+                "visual_beats": [
+                    {
+                        "id": f"beat_{i}_1",
+                        "order": 1,
+                        "image_prompt": f"Airplane window showing angle {i}",
+                        "shot_type": "close-up",
+                        "visual_description": f"Airplane window showing angle {i}",
+                        "image_strategy": "new_image",
+                    }
+                ],
             }
         )
     return {
@@ -447,6 +457,16 @@ def test_old_shape_storyboard_compatibility(tmp_path, monkeypatch):
                     "narration": "Old style narration.",
                     "image_prompt": "Old airplane photo",
                     "shot_type": "wide",
+                    "visual_beats": [
+                        {
+                            "id": "beat_1_1",
+                            "order": 1,
+                            "image_prompt": "Old airplane photo",
+                            "visual_description": "Old airplane photo",
+                            "shot_type": "wide",
+                            "image_strategy": "new_image",
+                        }
+                    ],
                 }
             ]
         }
@@ -799,6 +819,14 @@ def test_legacy_storyboard_uses_compatibility_path(tmp_path, monkeypatch):
                         "index": 1,
                         "narration": "Narration text",
                         "image_prompt": "A close up of the chair in morning light",
+                        "visual_beats": [
+                            {
+                                "id": "beat_1_1",
+                                "order": 1,
+                                "image_prompt": "A close up of the chair in morning light",
+                                "visual_description": "A close up of the chair in morning light",
+                            }
+                        ],
                         # No final_prompt stored (legacy)
                     }
                 ]

@@ -724,25 +724,32 @@ def generate_images_step(
     items: list[dict[str, Any]] = []
 
     # 8. Pre-flight budget check: verify estimated cost against configurable budget
+    script_step = prev.get("script")
+    script_data = script_step.get("script") if isinstance(script_step, dict) else None
+    script_narration = script_data.get("narration") if isinstance(script_data, dict) else None
+    if script_narration:
+        from app.steps.storyboard import validate_storyboard_narrative_and_beats
+        validate_storyboard_narrative_and_beats(scenes, script_narration)
+
     unique_image_keys: set[str] = set()
     for sc in scenes:
         sc_idx = str(sc.get("index", ""))
         beats = sc.get("visual_beats") or []
-        if beats:
-            for b in beats:
-                b_strat = b.get("image_strategy", "new_image")
-                b_source = b.get("source_image_id")
-                if b_strat == "new_image" or not b_source:
-                    beat_key = b.get("id") or f"beat_{sc_idx}_{b.get('order', 1)}"
-                    unique_image_keys.add(str(beat_key))
-                else:
-                    unique_image_keys.add(str(b_source).strip())
-        else:
-            sid = sc.get("source_image_id")
-            if not sid or str(sid).strip() == sc_idx:
-                unique_image_keys.add(sc_idx)
+        if not beats or not isinstance(beats, list):
+            raise PipelineError(f"Scene {sc_idx} has missing or empty visual_beats array.")
+        for b_idx, b in enumerate(beats, start=1):
+            if not isinstance(b, dict):
+                raise PipelineError(f"Scene {sc_idx} beat {b_idx} is malformed (expected dict).")
+            b_id = str(b.get("id") or "").strip()
+            if not b_id:
+                raise PipelineError(f"Scene {sc_idx} beat {b_idx} is missing required 'id'.")
+            b_strat = b.get("image_strategy", "new_image")
+            b_source = b.get("source_image_id")
+            if b_strat == "new_image" or not b_source:
+                beat_key = b_id or f"beat_{sc_idx}_{b.get('order', 1)}"
+                unique_image_keys.add(str(beat_key))
             else:
-                unique_image_keys.add(str(sid).strip())
+                unique_image_keys.add(str(b_source).strip())
 
     unit_cost = (
         provider.est_cost_usd
@@ -825,346 +832,33 @@ def generate_images_step(
             raise PipelineError(f"Step '{step.name}' became stale due to concurrent visual style change.")
         raise PipelineError(f"Step '{step.name}' execution was superseded or lease expired.")
 
-    # 9. Sequential generation loop
+    # 9. Sequential generation loop across scenes and visual beats
     for idx, scene in enumerate(scenes):
-        scene_idx = int(scene.get("index", len(items) + 1))
+        scene_idx = int(scene.get("index", idx + 1))
         prev_scene = scenes[idx - 1] if idx > 0 else None
         next_scene = scenes[idx + 1] if idx + 1 < len(scenes) else None
         beats = scene.get("visual_beats") or []
-        primary_beat = beats[0] if beats else None
-        primary_beat_id = primary_beat.get("id", f"beat_{scene_idx}_1") if primary_beat else f"scene_{scene_idx}"
+        if not beats:
+            raise PipelineError(f"Scene {scene_idx} has missing or empty visual_beats array.")
 
-        # Consume precomposed final_prompt: beat final_prompt -> scene final_prompt -> legacy fallback
-        prompt_text = (
-            (primary_beat.get("final_prompt") if isinstance(primary_beat, dict) else getattr(primary_beat, "final_prompt", None))
-            or scene.get("final_prompt")
-        )
+        for b_idx, beat in enumerate(beats, start=1):
+            b_id = str(beat.get("id") or f"beat_{scene_idx}_{b_idx}")
+            b_strat = beat.get("image_strategy", "new_image")
+            b_source = beat.get("source_image_id") or (scene.get("source_image_id") if b_idx == 1 else None)
 
-        if not prompt_text or not str(prompt_text).strip():
-            if is_connected_storyboard:
-                raise PipelineError(
-                    f"Missing required final_prompt for scene {scene_idx} (beat '{primary_beat_id}') in connected storyboard."
-                )
-            # Legacy fallback for older 6-step videos without precomposed prompts
-            prompt_text = compose_final_prompt(
-                scene=scene,
-                subject_anchor=subject_anchor,
-                visual_style=visual_style,
-                environment_anchor=environment_anchor,
-                video_topic=video_topic,
-                video_title=video_title,
-                prev_scene=prev_scene,
-                next_scene=next_scene,
-            )
-
-        # Select references for this scene BEFORE computing cache key
-        ref_bytes, ref_diag, ref_paths = _select_and_load_references(scene)
-
-        # Full SHA256 image cache key over all 9 canonical dimensions
-        full_hash = compute_image_cache_key(
-            prompt=prompt_text,
-            provider_name=provider.provider_name,
-            model=provider.model,
-            size=size,
-            quality=quality,
-            visual_style_id=initial_style_id,
-            visual_style_version=initial_style_version,
-            visual_style_snapshot=initial_snapshot_dict,
-            reference_images=ref_bytes,
-        )
-        hash8 = full_hash[:8]
-
-        gen_filename = f"scene_{scene_idx:02d}_{hash8}_{execution_id[:8]}_{uuid.uuid4().hex[:8]}.png"
-        gen_rel_path = f"{video.id}/images/generations/{gen_filename}"
-        gen_abs_path = storage_root / gen_rel_path
-
-        # Check explicit cross-scene image reuse criteria (no automatic inference from beats)
-        source_id = scene.get("source_image_id")
-
-        if source_id and str(source_id).strip() != str(scene_idx):
-            sid_str = str(source_id).strip()
-            ref_item = next(
-                (it for it in items if str(it.get("index")) == sid_str and it.get("status") == "ok" and it.get("file")),
-                None,
-            )
-            if ref_item:
-                items.append(
-                    {
-                        "index": scene_idx,
-                        "id": primary_beat_id,
-                        "beat_id": primary_beat_id,
-                        "status": "ok",
-                        "file": ref_item["file"],
-                        "prompt": ref_item["prompt"],
-                        "prompt_hash": ref_item["prompt_hash"],
-                        "reused": True,
-                        "source_image_id": sid_str,
-                        "model": ref_item.get("model", provider.model),
-                        "size": ref_item.get("size", size),
-                        "quality": ref_item.get("quality", quality),
-                        "latency_seconds": 0.0,
-                        "est_cost_usd": 0.0,
-                        "input_tokens": 0,
-                        "output_tokens": 0,
-                        "total_tokens": 0,
-                        "error": None,
-                    }
-                )
-                _persist(complete=False)
-                continue
-            else:
-                raise PipelineError(f"Explicitly referenced source_image_id '{sid_str}' for scene {scene_idx} was not found.")
-
-        # Check reuse criteria: previous item for same scene, status ok, prompt_hash matches, authoritative file exists
-        prev_item = existing_by_scene.get(scene_idx)
-        prev_file_exists = False
-        prev_file_path = None
-        if prev_item and prev_item.get("file"):
-            if (storage_root / prev_item["file"]).is_file():
-                prev_file_exists = True
-                prev_file_path = prev_item["file"]
-
-        if (
-            prev_item
-            and prev_item.get("status") == "ok"
-            and prev_item.get("prompt_hash") == full_hash
-            and prev_file_exists
-        ):
-            items.append(
-                {
-                    "index": scene_idx,
-                    "id": primary_beat_id,
-                    "beat_id": primary_beat_id,
-                    "status": "ok",
-                    "file": prev_file_path,
-                    "prompt": prompt_text,
-                    "prompt_hash": full_hash,
-                    "reused": True,
-                    "model": prev_item.get("model", provider.model),
-                    "size": prev_item.get("size", size),
-                    "quality": prev_item.get("quality", quality),
-                    "latency_seconds": float(prev_item.get("latency_seconds", 0.0)),
-                    "est_cost_usd": prev_item.get("est_cost_usd"),
-                    "input_tokens": prev_item.get("input_tokens"),
-                    "output_tokens": prev_item.get("output_tokens"),
-                    "total_tokens": prev_item.get("total_tokens"),
-                    "error": None,
-                }
-            )
-            # Persist progress
-            _persist(complete=False)
-        else:
-            # Generate new image for primary scene / beat 1
-            generation_attempts += 1
-            if generation_attempts > max_attempts:
-                _persist(complete=False)
-                raise PipelineError(
-                    f"Image generation exceeded maximum attempt safety limit ({max_attempts}). Aborted to prevent infinite loops."
-                )
-            try:
-                result = provider.generate(
-                    prompt=prompt_text,
-                    size=size,
-                    quality=quality,
-                    reference_images=ref_bytes if ref_bytes else None,
-                )
-                promoted = _promote_image_bytes(
-                    dest_path=gen_abs_path,
-                    image_bytes=result.image_bytes,
-                    step=step,
-                    initial_snapshot_hash=initial_snapshot_hash,
-                    initial_style_id=initial_style_id,
-                    execution_id=execution_id,
-                    job_id=job_id,
-                    lease_token=lease_token,
-                    _pre_promote_hook=getattr(step, "_pre_promote_hook", None),
-                )
-                if not promoted:
-                    return _make_payload(complete=False)
-
-                items.append(
-                    {
-                        "index": scene_idx,
-                        "id": primary_beat_id,
-                        "beat_id": primary_beat_id,
-                        "status": "ok",
-                        "file": gen_rel_path,
-                        "prompt": prompt_text,
-                        "prompt_hash": full_hash,
-                        "reused": False,
-                        "model": provider.model,
-                        "size": size,
-                        "quality": quality,
-                        "latency_seconds": result.latency_seconds,
-                        "est_cost_usd": result.est_cost_usd,
-                        "input_tokens": result.input_tokens,
-                        "output_tokens": result.output_tokens,
-                        "total_tokens": result.total_tokens,
-                        "reference_images": ref_paths,
-                        "reference_selection": ref_diag,
-                        "error": None,
-                    }
-                )
-                _persist(complete=False)
-            except ImageConfigError as exc:
-                _persist(complete=False)
-                raise PipelineError(str(exc)) from exc
-            except ImageRateLimitError as exc:
-                _persist(complete=False)
-                raise PipelineError(f"Image generation rate limit exceeded: {exc}") from exc
-            except ImageContentBlockedError as exc:
-                items.append(
-                    {
-                        "index": scene_idx,
-                        "id": primary_beat_id,
-                        "beat_id": primary_beat_id,
-                        "status": "failed",
-                        "file": None,
-                        "prompt": prompt_text,
-                        "prompt_hash": full_hash,
-                        "reused": False,
-                        "model": provider.model,
-                        "size": size,
-                        "quality": quality,
-                        "latency_seconds": 0.0,
-                        "est_cost_usd": None,
-                        "input_tokens": None,
-                        "output_tokens": None,
-                        "total_tokens": None,
-                        "error": str(exc),
-                    }
-                )
-            except Exception as exc:
-                items.append(
-                    {
-                        "index": scene_idx,
-                        "id": primary_beat_id,
-                        "beat_id": primary_beat_id,
-                        "status": "failed",
-                        "file": None,
-                        "prompt": prompt_text,
-                        "prompt_hash": full_hash,
-                        "reused": False,
-                        "model": provider.model,
-                        "size": size,
-                        "quality": quality,
-                        "latency_seconds": 0.0,
-                        "est_cost_usd": None,
-                        "input_tokens": None,
-                        "output_tokens": None,
-                        "total_tokens": None,
-                        "error": str(exc),
-                    }
-                )
-
-            _persist(complete=False)
-
-        # Generate unique images for any additional visual beats in this scene
-        if len(beats) > 1:
-            for b_idx, beat in enumerate(beats[1:], start=2):
-                b_id = str(beat.get("id") or f"beat_{scene_idx}_{b_idx}")
-                b_strat = beat.get("image_strategy", "new_image")
-                b_source = beat.get("source_image_id")
-
-                if b_strat != "new_image" and b_source and str(b_source).strip() != str(scene_idx):
-                    ref_sid = str(b_source).strip()
-                    ref_it = next(
-                        (it for it in items if (str(it.get("index")) == ref_sid or str(it.get("id")) == ref_sid) and it.get("status") == "ok" and it.get("file")),
-                        None,
-                    )
-                    if ref_it:
-                        items.append(
-                            {
-                                "index": scene_idx,
-                                "id": b_id,
-                                "beat_id": b_id,
-                                "order": b_idx,
-                                "status": "ok",
-                                "file": ref_it["file"],
-                                "prompt": ref_it["prompt"],
-                                "prompt_hash": ref_it["prompt_hash"],
-                                "reused": True,
-                                "source_image_id": ref_sid,
-                                "model": ref_it.get("model", provider.model),
-                                "size": ref_it.get("size", size),
-                                "quality": ref_it.get("quality", quality),
-                                "latency_seconds": 0.0,
-                                "est_cost_usd": 0.0,
-                                "input_tokens": 0,
-                                "output_tokens": 0,
-                                "total_tokens": 0,
-                                "error": None,
-                            }
-                        )
-                        _persist(complete=False)
-                        continue
-                    else:
-                        raise PipelineError(f"Image reference '{ref_sid}' for beat '{b_id}' not found.")
-
-                # Consume precomposed final_prompt: beat final_prompt -> scene final_prompt -> legacy fallback
-                b_prompt = (
-                    beat.get("final_prompt")
-                    or scene.get("final_prompt")
-                )
-                if not b_prompt or not str(b_prompt).strip():
-                    if is_connected_storyboard:
-                        raise PipelineError(
-                            f"Missing required final_prompt for beat '{b_id}' in connected storyboard."
-                        )
-                    # Legacy fallback for older 6-step videos without precomposed beat prompts
-                    beat_ctx = {
-                        **scene,
-                        "image_prompt": beat.get("visual_description") or scene.get("image_prompt"),
-                        "shot_type": beat.get("shot_type") or scene.get("shot_type"),
-                        "camera_angle": beat.get("camera_angle") or scene.get("camera_angle"),
-                        "focal_point": beat.get("focal_point") or scene.get("focal_point"),
-                        "visual_technique": beat.get("visual_technique") or scene.get("visual_technique"),
-                        "visual_purpose": beat.get("visual_purpose") or scene.get("visual_purpose"),
-                    }
-                    b_prompt = compose_final_prompt(
-                        scene=beat_ctx,
-                        subject_anchor=subject_anchor,
-                        visual_style=visual_style,
-                        environment_anchor=environment_anchor,
-                        video_topic=video_topic,
-                        video_title=video_title,
-                    )
-
-                # Select references for this beat BEFORE computing cache key
-                b_ref_bytes, b_ref_diag, b_ref_paths = _select_and_load_references(beat)
-
-                # Full SHA256 image cache key over all 9 canonical dimensions
-                b_full_hash = compute_image_cache_key(
-                    prompt=b_prompt,
-                    provider_name=provider.provider_name,
-                    model=provider.model,
-                    size=size,
-                    quality=quality,
-                    visual_style_id=initial_style_id,
-                    visual_style_version=initial_style_version,
-                    visual_style_snapshot=initial_snapshot_dict,
-                    reference_images=b_ref_bytes,
-                )
-                b_hash8 = b_full_hash[:8]
-
-                b_gen_filename = f"scene_{scene_idx:02d}_beat_{b_idx:02d}_{b_hash8}_{execution_id[:8]}_{uuid.uuid4().hex[:8]}.png"
-                b_gen_rel_path = f"{video.id}/images/generations/{b_gen_filename}"
-                b_gen_abs_path = storage_root / b_gen_rel_path
-
-                # Check SHA256 reuse for this beat: authoritative file must exist on disk
-                prev_beat_it = next(
+            # Check explicit cross-scene / cross-beat image reuse criteria
+            if b_strat != "new_image" and b_source and str(b_source).strip() != str(scene_idx) and str(b_source).strip() != b_id:
+                sid_str = str(b_source).strip()
+                ref_item = next(
                     (
-                        it
-                        for it in existing_items
-                        if it.get("id") == b_id
-                        and it.get("prompt_hash") == b_full_hash
+                        it for it in items
+                        if (str(it.get("index")) == sid_str or str(it.get("id")) == sid_str or str(it.get("beat_id")) == sid_str)
+                        and it.get("status") == "ok"
                         and it.get("file")
-                        and (storage_root / it["file"]).is_file()
                     ),
                     None,
                 )
-                if prev_beat_it:
-                    reused_beat_file = prev_beat_it["file"]
+                if ref_item:
                     items.append(
                         {
                             "index": scene_idx,
@@ -1172,100 +866,227 @@ def generate_images_step(
                             "beat_id": b_id,
                             "order": b_idx,
                             "status": "ok",
-                            "file": reused_beat_file,
-                            "prompt": b_prompt,
-                            "prompt_hash": b_full_hash,
+                            "file": ref_item["file"],
+                            "prompt": ref_item["prompt"],
+                            "prompt_hash": ref_item["prompt_hash"],
                             "reused": True,
-                            "model": prev_beat_it.get("model", provider.model),
-                            "size": prev_beat_it.get("size", size),
-                            "quality": prev_beat_it.get("quality", quality),
-                            "latency_seconds": float(prev_beat_it.get("latency_seconds", 0.0)),
-                            "est_cost_usd": prev_beat_it.get("est_cost_usd"),
-                            "input_tokens": prev_beat_it.get("input_tokens"),
-                            "output_tokens": prev_beat_it.get("output_tokens"),
-                            "total_tokens": prev_beat_it.get("total_tokens"),
+                            "source_image_id": sid_str,
+                            "model": ref_item.get("model", provider.model),
+                            "size": ref_item.get("size", size),
+                            "quality": ref_item.get("quality", quality),
+                            "latency_seconds": 0.0,
+                            "est_cost_usd": 0.0,
+                            "input_tokens": 0,
+                            "output_tokens": 0,
+                            "total_tokens": 0,
                             "error": None,
                         }
                     )
+                    _persist(complete=False)
+                    continue
                 else:
-                    generation_attempts += 1
-                    if generation_attempts > max_attempts:
-                        _persist(complete=False)
-                        raise PipelineError(
-                            f"Image generation exceeded maximum attempt safety limit ({max_attempts}). Aborted to prevent infinite loops."
-                        )
-                    try:
-                        b_result = provider.generate(
-                            prompt=b_prompt,
-                            size=size,
-                            quality=quality,
-                            reference_images=b_ref_bytes if b_ref_bytes else None,
-                        )
-                        b_promoted = _promote_image_bytes(
-                            dest_path=b_gen_abs_path,
-                            image_bytes=b_result.image_bytes,
-                            step=step,
-                            initial_snapshot_hash=initial_snapshot_hash,
-                            initial_style_id=initial_style_id,
-                            execution_id=execution_id,
-                            job_id=job_id,
-                            lease_token=lease_token,
-                            _pre_promote_hook=getattr(step, "_pre_promote_hook", None),
-                        )
-                        if not b_promoted:
-                            return _make_payload(complete=False)
-                        items.append(
-                            {
-                                "index": scene_idx,
-                                "id": b_id,
-                                "beat_id": b_id,
-                                "order": b_idx,
-                                "status": "ok",
-                                "file": b_gen_rel_path,
-                                "prompt": b_prompt,
-                                "prompt_hash": b_full_hash,
-                                "reused": False,
-                                "model": provider.model,
-                                "size": size,
-                                "quality": quality,
-                                "latency_seconds": b_result.latency_seconds,
-                                "est_cost_usd": b_result.est_cost_usd,
-                                "input_tokens": b_result.input_tokens,
-                                "output_tokens": b_result.output_tokens,
-                                "total_tokens": b_result.total_tokens,
-                                "reference_images": b_ref_paths,
-                                "reference_selection": b_ref_diag,
-                                "error": None,
-                            }
-                        )
-                        _persist(complete=False)
-                    except (ImageConfigError, ImageRateLimitError):
-                        raise
-                    except Exception as exc:
-                        items.append(
-                            {
-                                "index": scene_idx,
-                                "id": b_id,
-                                "beat_id": b_id,
-                                "order": b_idx,
-                                "status": "failed",
-                                "file": None,
-                                "prompt": b_prompt,
-                                "prompt_hash": b_full_hash,
-                                "reused": False,
-                                "model": provider.model,
-                                "size": size,
-                                "quality": quality,
-                                "latency_seconds": 0.0,
-                                "est_cost_usd": None,
-                                "input_tokens": None,
-                                "output_tokens": None,
-                                "total_tokens": None,
-                                "error": str(exc),
-                            }
-                        )
+                    raise PipelineError(f"Explicitly referenced image '{sid_str}' for beat '{b_id}' was not found.")
 
+            # Consume precomposed final_prompt: beat final_prompt -> scene final_prompt -> legacy fallback
+            prompt_text = (
+                beat.get("final_prompt")
+                or (scene.get("final_prompt") if b_idx == 1 else None)
+            )
+
+            if not prompt_text or not str(prompt_text).strip():
+                if is_connected_storyboard:
+                    raise PipelineError(
+                        f"Missing required final_prompt for beat '{b_id}' in connected storyboard."
+                    )
+                # Legacy fallback for older 6-step videos without precomposed prompts
+                beat_ctx = {
+                    **scene,
+                    "image_prompt": beat.get("visual_description") or beat.get("image_prompt") or scene.get("image_prompt", ""),
+                    "shot_type": beat.get("shot_type") or scene.get("shot_type"),
+                    "camera_angle": beat.get("camera_angle") or scene.get("camera_angle"),
+                    "focal_point": beat.get("focal_point") or scene.get("focal_point"),
+                    "visual_technique": beat.get("visual_technique") or scene.get("visual_technique"),
+                    "visual_intent": beat.get("visual_intent") or scene.get("visual_intent"),
+                }
+                prompt_text = compose_final_prompt(
+                    scene=beat_ctx,
+                    subject_anchor=subject_anchor,
+                    visual_style=visual_style,
+                    environment_anchor=environment_anchor,
+                    video_topic=video_topic,
+                    video_title=video_title,
+                    prev_scene=prev_scene if b_idx == 1 else None,
+                    next_scene=next_scene if b_idx == len(beats) else None,
+                )
+
+            # Select references for this beat BEFORE computing cache key
+            ref_bytes, ref_diag, ref_paths = _select_and_load_references(beat)
+
+            # Full SHA256 image cache key over all 9 canonical dimensions
+            full_hash = compute_image_cache_key(
+                prompt=prompt_text,
+                provider_name=provider.provider_name,
+                model=provider.model,
+                size=size,
+                quality=quality,
+                visual_style_id=initial_style_id,
+                visual_style_version=initial_style_version,
+                visual_style_snapshot=initial_snapshot_dict,
+                reference_images=ref_bytes,
+            )
+            hash8 = full_hash[:8]
+
+            gen_filename = f"scene_{scene_idx:02d}_beat_{b_idx:02d}_{hash8}_{execution_id[:8]}_{uuid.uuid4().hex[:8]}.png"
+            gen_rel_path = f"{video.id}/images/generations/{gen_filename}"
+            gen_abs_path = storage_root / gen_rel_path
+
+            # Check SHA256 reuse for this beat: authoritative file must exist on disk
+            prev_it = next(
+                (
+                    it
+                    for it in existing_items
+                    if (
+                        it.get("id") == b_id
+                        or it.get("beat_id") == b_id
+                        or (b_idx == 1 and it.get("index") == scene_idx and it.get("order", 1) == 1)
+                    )
+                    and it.get("prompt_hash") == full_hash
+                    and it.get("file")
+                    and (storage_root / it["file"]).is_file()
+                ),
+                None,
+            )
+
+            if prev_it:
+                items.append(
+                    {
+                        "index": scene_idx,
+                        "id": b_id,
+                        "beat_id": b_id,
+                        "order": b_idx,
+                        "status": "ok",
+                        "file": prev_it["file"],
+                        "prompt": prompt_text,
+                        "prompt_hash": full_hash,
+                        "reused": True,
+                        "model": prev_it.get("model", provider.model),
+                        "size": prev_it.get("size", size),
+                        "quality": prev_it.get("quality", quality),
+                        "latency_seconds": float(prev_it.get("latency_seconds", 0.0)),
+                        "est_cost_usd": prev_it.get("est_cost_usd"),
+                        "input_tokens": prev_it.get("input_tokens"),
+                        "output_tokens": prev_it.get("output_tokens"),
+                        "total_tokens": prev_it.get("total_tokens"),
+                        "error": None,
+                    }
+                )
                 _persist(complete=False)
+            else:
+                generation_attempts += 1
+                if generation_attempts > max_attempts:
+                    _persist(complete=False)
+                    raise PipelineError(
+                        f"Image generation exceeded maximum attempt safety limit ({max_attempts}). Aborted to prevent infinite loops."
+                    )
+                try:
+                    result = provider.generate(
+                        prompt=prompt_text,
+                        size=size,
+                        quality=quality,
+                        reference_images=ref_bytes if ref_bytes else None,
+                    )
+                    promoted = _promote_image_bytes(
+                        dest_path=gen_abs_path,
+                        image_bytes=result.image_bytes,
+                        step=step,
+                        initial_snapshot_hash=initial_snapshot_hash,
+                        initial_style_id=initial_style_id,
+                        execution_id=execution_id,
+                        job_id=job_id,
+                        lease_token=lease_token,
+                        _pre_promote_hook=getattr(step, "_pre_promote_hook", None),
+                    )
+                    if not promoted:
+                        return _make_payload(complete=False)
+                    items.append(
+                        {
+                            "index": scene_idx,
+                            "id": b_id,
+                            "beat_id": b_id,
+                            "order": b_idx,
+                            "status": "ok",
+                            "file": gen_rel_path,
+                            "prompt": prompt_text,
+                            "prompt_hash": full_hash,
+                            "reused": False,
+                            "model": provider.model,
+                            "size": size,
+                            "quality": quality,
+                            "latency_seconds": result.latency_seconds,
+                            "est_cost_usd": result.est_cost_usd,
+                            "input_tokens": result.input_tokens,
+                            "output_tokens": result.output_tokens,
+                            "total_tokens": result.total_tokens,
+                            "reference_images": ref_paths,
+                            "reference_selection": ref_diag,
+                            "error": None,
+                        }
+                    )
+                    _persist(complete=False)
+                except ImageConfigError as exc:
+                    _persist(complete=False)
+                    raise PipelineError(str(exc)) from exc
+                except ImageRateLimitError as exc:
+                    _persist(complete=False)
+                    raise PipelineError(f"Image generation rate limit exceeded: {exc}") from exc
+                except ImageContentBlockedError as exc:
+                    items.append(
+                        {
+                            "index": scene_idx,
+                            "id": b_id,
+                            "beat_id": b_id,
+                            "order": b_idx,
+                            "status": "failed",
+                            "file": None,
+                            "prompt": prompt_text,
+                            "prompt_hash": full_hash,
+                            "reused": False,
+                            "model": provider.model,
+                            "size": size,
+                            "quality": quality,
+                            "latency_seconds": 0.0,
+                            "est_cost_usd": None,
+                            "input_tokens": None,
+                            "output_tokens": None,
+                            "total_tokens": None,
+                            "error": str(exc),
+                        }
+                    )
+                    _persist(complete=False)
+                except Exception as exc:
+                    items.append(
+                        {
+                            "index": scene_idx,
+                            "id": b_id,
+                            "beat_id": b_id,
+                            "order": b_idx,
+                            "status": "failed",
+                            "file": None,
+                            "prompt": prompt_text,
+                            "prompt_hash": full_hash,
+                            "reused": False,
+                            "model": provider.model,
+                            "size": size,
+                            "quality": quality,
+                            "latency_seconds": 0.0,
+                            "est_cost_usd": None,
+                            "input_tokens": None,
+                            "output_tokens": None,
+                            "total_tokens": None,
+                            "error": str(exc),
+                        }
+                    )
+                    _persist(complete=False)
 
     # 9. Verify if any scene failed
     failed_scenes = [it["index"] for it in items if it.get("status") == "failed"]

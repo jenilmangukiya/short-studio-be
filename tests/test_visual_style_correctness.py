@@ -104,6 +104,15 @@ SAMPLE_STORYBOARD_DATA = {
                 "final_prompt": "A swirling interstellar nebula in deep space",
                 "shot_type": "wide",
                 "visual_purpose": "establishing",
+                "visual_beats": [
+                    {
+                        "id": "beat_1_1",
+                        "order": 1,
+                        "visual_description": "A swirling interstellar nebula in deep space",
+                        "final_prompt": "A swirling interstellar nebula in deep space",
+                        "image_strategy": "new_image",
+                    }
+                ],
             }
         ]
     }

@@ -1026,6 +1026,15 @@ def test_pipeline_images_step_records_reference_diagnostics(tmp_path, monkeypatc
                         "narration": "Air flowing over an aircraft wing.",
                         "final_prompt": "Clean 2D stickman pilot inspecting the wing.",
                         "entity_bindings": {"character_id": "c1"},
+                        "visual_beats": [
+                            {
+                                "id": "beat_1_1",
+                                "order": 1,
+                                "final_prompt": "Clean 2D stickman pilot inspecting the wing.",
+                                "entity_bindings": {"character_id": "c1"},
+                                "image_strategy": "new_image",
+                            }
+                        ],
                     }
                 ],
             }

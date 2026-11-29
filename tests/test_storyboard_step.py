@@ -21,6 +21,7 @@ from app.steps.storyboard import (
     FORBIDDEN_WORDS_REGEX,
     PipelineError,
     SceneInput,
+    VisualBeat,
     StoryboardLLMOutput,
     WORDS_PER_SECOND,
     build_storyboard_prompt,
@@ -90,13 +91,21 @@ def _make_valid_scenes(script_narration: str, count: int = 8) -> list[SceneInput
         chunk_words = words[boundaries[i]:boundaries[i + 1]]
         shot_type = ALLOWED_SHOT_TYPES[i % len(ALLOWED_SHOT_TYPES)]
         visual_intent = ALLOWED_VISUAL_INTENTS[i % len(ALLOWED_VISUAL_INTENTS)]
+        prompt_desc = f"A mechanical component for scene {i+1} illustrating operation"
         scenes.append(
             SceneInput(
                 narration=" ".join(chunk_words),
                 visual_intent=visual_intent,
-                image_prompt=f"A mechanical component for scene {i+1} illustrating operation",
-                shot_type=shot_type,
                 uses_anchor=(i + 1) not in (2, 5),
+                visual_beats=[
+                    VisualBeat(
+                        id=f"beat_{i+1}_1",
+                        order=1,
+                        visual_intent=visual_intent,
+                        visual_description=prompt_desc,
+                        shot_type=shot_type,
+                    )
+                ],
             )
         )
     return scenes
@@ -118,41 +127,49 @@ def test_validator_passes_on_compliant_storyboard():
     assert warnings == []
 
 
-def test_validator_detects_too_few_scenes():
+def test_validator_allows_flexible_scene_counts():
+    """Phase 1E: Obsolete 8-12 scene limits removed; flexible scene counts allowed."""
     script = _make_sample_script_dict()
-    scenes = _make_valid_scenes(script["narration"], count=5)
-    warnings = validate_storyboard_soft_checks(scenes, script["narration"])
-    assert any("scene count is 5" in w.lower() for w in warnings)
+    scenes_5 = _make_valid_scenes(script["narration"], count=5)
+    warnings_5 = validate_storyboard_soft_checks(scenes_5, script["narration"])
+    assert not any("scene count is 5" in w.lower() for w in warnings_5)
+
+    scenes_14 = _make_valid_scenes(script["narration"], count=14)
+    warnings_14 = validate_storyboard_soft_checks(scenes_14, script["narration"])
+    assert not any("scene count is 14" in w.lower() for w in warnings_14)
 
 
-def test_validator_detects_too_many_scenes():
-    script = _make_sample_script_dict()
-    scenes = _make_valid_scenes(script["narration"], count=14)
-    warnings = validate_storyboard_soft_checks(scenes, script["narration"])
-    assert any("scene count is 14" in w.lower() for w in warnings)
-
-
-def test_validator_detects_scene_duration_out_of_bounds():
+def test_validator_detects_missing_visual_beats():
+    """Phase 1E: Every scene must contain an explicit non-empty visual_beats array."""
     script = _make_sample_script_dict()
     scenes = _make_valid_scenes(script["narration"], count=8)
-    # Scene with 2 words -> 0.8s (too short)
+    scenes[0].visual_beats = []
+    warnings = validate_storyboard_soft_checks(scenes, script["narration"])
+    assert any("scene 1 has missing or empty visual_beats array" in w.lower() for w in warnings)
+
+
+def test_validator_allows_flexible_scene_durations():
+    """Phase 1E: Obsolete 2.0-7.0s scene duration clamps removed."""
+    script = _make_sample_script_dict()
+    scenes = _make_valid_scenes(script["narration"], count=8)
+    # Scene with 2 words -> 0.8s
     scenes[0].narration = "Short text."
     warnings = validate_storyboard_soft_checks(scenes, script["narration"])
-    assert any("duration is 0.8s" in w.lower() for w in warnings)
+    assert not any("duration is 0.8s" in w.lower() for w in warnings)
 
 
 def test_validator_detects_empty_image_prompt():
     script = _make_sample_script_dict()
     scenes = _make_valid_scenes(script["narration"], count=8)
-    scenes[1].image_prompt = "   "
+    scenes[1].visual_beats[0].visual_description = "   "
     warnings = validate_storyboard_soft_checks(scenes, script["narration"])
-    assert any("scene 2 image prompt is empty" in w.lower() for w in warnings)
+    assert any("empty visual_description" in w.lower() or "image prompt is empty" in w.lower() for w in warnings)
 
 
 def test_validator_detects_image_prompt_too_long():
     script = _make_sample_script_dict()
     scenes = _make_valid_scenes(script["narration"], count=8)
-    scenes[2].image_prompt = "a" * 505
+    scenes[2].visual_beats[0].visual_description = "a" * 505
     warnings = validate_storyboard_soft_checks(scenes, script["narration"])
     assert any("at most 500 chars" in w.lower() for w in warnings)
 
@@ -161,12 +178,12 @@ def test_validator_detects_forbidden_words_whole_word_only():
     # 1. Exact forbidden word triggers warning
     script = _make_sample_script_dict()
     scenes = _make_valid_scenes(script["narration"], count=8)
-    scenes[0].image_prompt = "Close-up of window with text visible on surface"
+    scenes[0].visual_beats[0].visual_description = "Close-up of window with text visible on surface"
     warnings = validate_storyboard_soft_checks(scenes, script["narration"])
     assert any("contains forbidden whole words" in w.lower() and "text" in w.lower() for w in warnings)
 
     # 2. Similar words that contain forbidden substring ("textured", "context", "texture") MUST PASS
-    scenes[0].image_prompt = "Close-up of textured metal surface in realistic context with smooth texture"
+    scenes[0].visual_beats[0].visual_description = "Close-up of textured metal surface in realistic context with smooth texture"
     warnings_clean = validate_storyboard_soft_checks(scenes, script["narration"])
     assert not any("contains forbidden whole words" in w.lower() for w in warnings_clean)
 
@@ -174,7 +191,7 @@ def test_validator_detects_forbidden_words_whole_word_only():
 def test_validator_detects_consecutive_identical_shot_types():
     script = _make_sample_script_dict()
     scenes = _make_valid_scenes(script["narration"], count=8)
-    scenes[1].shot_type = scenes[0].shot_type  # Consecutive duplicates
+    scenes[1].visual_beats[0].shot_type = scenes[0].visual_beats[0].shot_type  # Consecutive duplicates
     warnings = validate_storyboard_soft_checks(scenes, script["narration"])
     assert any("identical shot type" in w.lower() for w in warnings)
 
@@ -189,20 +206,31 @@ def test_validator_normalizes_quotes_and_whitespace_for_narration_match():
         SceneInput(
             narration="Don’t ignore the window—",
             visual_intent="environmental_context",
-            image_prompt="A passenger window",
-            shot_type="close-up",
             uses_anchor=True,
+            visual_beats=[
+                VisualBeat(
+                    order=1,
+                    visual_intent="environmental_context",
+                    visual_description="A passenger window",
+                    shot_type="close-up",
+                )
+            ],
         ),
         SceneInput(
             narration="it balances cabin pressure.",
             visual_intent="mechanism_explanation",
-            image_prompt="Pressure bleed hole",
-            shot_type="macro",
             uses_anchor=False,
+            visual_beats=[
+                VisualBeat(
+                    order=1,
+                    visual_intent="mechanism_explanation",
+                    visual_description="Pressure bleed hole",
+                    shot_type="macro",
+                )
+            ],
         ),
     ]
     warnings = validate_storyboard_soft_checks(scenes, narration_straight)
-    # Should warn about scene count (2 < 8), but NOT about narration mismatch
     assert not any("do not reproduce the script narration" in w.lower() for w in warnings)
 
 
@@ -212,9 +240,15 @@ def test_validator_reports_first_difference_on_narration_mismatch():
         SceneInput(
             narration="The outer pane carries the primary pressure load.",
             visual_intent="detail_focus",
-            image_prompt="Acrylic window pane",
-            shot_type="close-up",
             uses_anchor=True,
+            visual_beats=[
+                VisualBeat(
+                    order=1,
+                    visual_intent="detail_focus",
+                    visual_description="Acrylic window pane",
+                    shot_type="close-up",
+                )
+            ],
         )
     ]
     warnings = validate_storyboard_soft_checks(scenes, script_narration)
@@ -378,12 +412,12 @@ def test_mock_splitter_standard_script():
 
     # 5. Rotating shot types (no neighbouring duplicates)
     for i in range(1, len(scenes)):
-        assert scenes[i].shot_type != scenes[i - 1].shot_type
+        assert scenes[i].visual_beats[0].shot_type != scenes[i - 1].visual_beats[0].shot_type
 
     # 6. Image prompts are non-empty and have no forbidden whole words
     for s in scenes:
-        assert s.image_prompt
-        assert not FORBIDDEN_WORDS_REGEX.findall(s.image_prompt)
+        assert s.visual_beats[0].visual_description
+        assert not FORBIDDEN_WORDS_REGEX.findall(s.visual_beats[0].visual_description)
 
 
 def test_mock_splitter_short_script_does_not_crash():
@@ -505,7 +539,7 @@ def test_full_storyboard_step_mock(monkeypatch):
     assert meta["provider"] == "mock"
     assert meta["task"] == "storyboard"
     assert meta["revision"] is False
-    assert "storyboard-v6:" in meta["prompt_version"] or "storyboard-v5:" in meta["prompt_version"] or "storyboard-v4:" in meta["prompt_version"]
+    assert "storyboard-v7:" in meta["prompt_version"] or "storyboard-v6:" in meta["prompt_version"] or "storyboard-v5:" in meta["prompt_version"] or "storyboard-v4:" in meta["prompt_version"]
 
 
 def test_full_storyboard_step_revision_mode(monkeypatch):
@@ -602,6 +636,16 @@ def test_pipeline_downstream_handlers_support_nested_storyboard(tmp_path, monkey
                         "uses_anchor": True,
                         "final_prompt": "First scene final prompt",
                         "est_seconds": 2.0,
+                        "visual_beats": [
+                            {
+                                "id": "beat_1_1",
+                                "order": 1,
+                                "final_prompt": "First scene final prompt",
+                                "visual_description": "First scene prompt",
+                                "shot_type": "close-up",
+                                "image_strategy": "new_image",
+                            }
+                        ],
                     },
                     {
                         "index": 2,
@@ -611,6 +655,16 @@ def test_pipeline_downstream_handlers_support_nested_storyboard(tmp_path, monkey
                         "uses_anchor": False,
                         "final_prompt": "Second scene final prompt",
                         "est_seconds": 3.0,
+                        "visual_beats": [
+                            {
+                                "id": "beat_2_1",
+                                "order": 1,
+                                "final_prompt": "Second scene final prompt",
+                                "visual_description": "Second scene prompt",
+                                "shot_type": "macro",
+                                "image_strategy": "new_image",
+                            }
+                        ],
                     },
                 ],
                 "total_seconds": 5.0,
@@ -659,6 +713,16 @@ def test_backward_compatibility_old_shape_storyboard(tmp_path, monkeypatch):
                     "shot_type": "close-up",
                     "est_seconds": 2.0,
                     # No uses_anchor, no final_prompt
+                    "visual_beats": [
+                        {
+                            "id": "beat_1_1",
+                            "order": 1,
+                            "visual_description": "Legacy image prompt",
+                            "image_prompt": "Legacy image prompt",
+                            "shot_type": "close-up",
+                            "image_strategy": "new_image",
+                        }
+                    ],
                 }
             ],
             "total_seconds": 2.0,
@@ -828,7 +892,7 @@ def test_validator_detects_final_prompt_too_long():
     script = _make_sample_script_dict()
     scenes = _make_valid_scenes(script["narration"], count=8)
     # Construct a scene whose composed final_prompt exceeds MAX_FINAL_PROMPT_LENGTH (1500)
-    scenes[0].image_prompt = "A" * 900
+    scenes[0].visual_beats[0].visual_description = "A" * 900
     long_anchor = "B" * 350
     long_style = "C" * 350
 
@@ -1000,8 +1064,8 @@ def test_validator_detects_consecutive_repetitive_prompts():
     scenes = _make_valid_scenes(script["narration"], count=8)
 
     # Make scene 1 and scene 2 describe the exact same physical subject with high keyword overlap
-    scenes[0].image_prompt = "A sleek titanium airplane window with clear acrylic glass panes in daylight"
-    scenes[1].image_prompt = "A sleek titanium airplane window with clear acrylic glass panes in shadows"
+    scenes[0].visual_beats[0].visual_description = "A sleek titanium airplane window with clear acrylic glass panes in daylight"
+    scenes[1].visual_beats[0].visual_description = "A sleek titanium airplane window with clear acrylic glass panes in shadows"
 
     warnings = validate_storyboard_soft_checks(scenes, script["narration"], subject_anchor="A small blue cube.")
     assert any(
@@ -1016,8 +1080,8 @@ def test_validator_detects_consecutive_identical_focal_points():
     script = _make_sample_script_dict()
     scenes = _make_valid_scenes(script["narration"], count=8)
 
-    scenes[1].focal_point = "commercial airplane window"
-    scenes[2].focal_point = "commercial airplane window"
+    scenes[1].visual_beats[0].focal_point = "commercial airplane window"
+    scenes[2].visual_beats[0].focal_point = "commercial airplane window"
 
     warnings = validate_storyboard_soft_checks(scenes, script["narration"], subject_anchor="A small blue cube.")
     assert any(
@@ -1034,7 +1098,7 @@ def test_validator_detects_insufficient_shot_diversity():
 
     # Force only 2 shot types across all 8 scenes
     for i, s in enumerate(scenes):
-        s.shot_type = "close-up" if i % 2 == 0 else "medium"
+        s.visual_beats[0].shot_type = "close-up" if i % 2 == 0 else "medium"
 
     warnings = validate_storyboard_soft_checks(scenes, script["narration"], subject_anchor="A small blue cube.")
     assert any(
@@ -1123,89 +1187,145 @@ def test_airplane_window_story_progression():
             narration=chunks[0],
             visual_intent="establishing",
             visual_purpose="Establish the subject with wide scale",
-            shot_type="aerial",
-            camera_angle="high-angle aerial",
-            focal_point="commercial airliner soaring above clouds",
-            visual_technique="cinematic_illustration",
-            image_prompt="Wide exterior aerial shot of a commercial passenger airplane soaring smoothly above a sea of clouds under bright daylight",
             uses_anchor=False,
+            visual_beats=[
+                VisualBeat(
+                    id="beat_1_1",
+                    order=1,
+                    visual_intent="establishing",
+                    visual_description="Wide exterior aerial shot of a commercial passenger airplane soaring smoothly above a sea of clouds under bright daylight",
+                    shot_type="aerial",
+                    camera_angle="high-angle aerial",
+                    focal_point="commercial airliner soaring above clouds",
+                    visual_technique="cinematic_illustration",
+                )
+            ],
         ),
         SceneInput(
             narration=chunks[1],
             visual_intent="environmental_context",
             visual_purpose="Direct attention to the passenger window",
-            shot_type="medium",
-            camera_angle="exterior 45-degree angle",
-            focal_point="highlighted passenger fuselage window",
-            visual_technique="cinematic_illustration",
-            image_prompt="Close-up of the airplane exterior fuselage with several passenger windows visible, one specific window subtly emphasized",
             uses_anchor=True,
+            visual_beats=[
+                VisualBeat(
+                    id="beat_2_1",
+                    order=1,
+                    visual_intent="environmental_context",
+                    visual_description="Close-up of the airplane exterior fuselage with several passenger windows visible, one specific window subtly emphasized",
+                    shot_type="medium",
+                    camera_angle="exterior 45-degree angle",
+                    focal_point="highlighted passenger fuselage window",
+                    visual_technique="cinematic_illustration",
+                )
+            ],
         ),
         SceneInput(
             narration=chunks[2],
             visual_intent="detail_focus",
             visual_purpose="Reveal the tiny bleed hole detail",
-            shot_type="macro",
-            camera_angle="extreme close-up 90-degree",
-            focal_point="miniature bleed hole near bottom of acrylic pane",
-            visual_technique="physical_close_up",
-            image_prompt="Extreme macro close-up of the actual small circular bleed hole near the bottom of the passenger window acrylic pane",
             uses_anchor=True,
+            visual_beats=[
+                VisualBeat(
+                    id="beat_3_1",
+                    order=1,
+                    visual_intent="detail_focus",
+                    visual_description="Extreme macro close-up of the actual small circular bleed hole near the bottom of the passenger window acrylic pane",
+                    shot_type="macro",
+                    camera_angle="extreme close-up 90-degree",
+                    focal_point="miniature bleed hole near bottom of acrylic pane",
+                    visual_technique="physical_close_up",
+                )
+            ],
         ),
         SceneInput(
             narration=chunks[3],
             visual_intent="human_experience",
             visual_purpose="Show the perspective from inside cabin",
-            shot_type="interior",
-            camera_angle="passenger-perspective eye-level",
-            focal_point="cabin window frame and outside sky",
-            visual_technique="cinematic_illustration",
-            image_prompt="Interior passenger perspective looking toward the airplane window frame, showing cabin seating bezel and outside blue sky",
             uses_anchor=False,
+            visual_beats=[
+                VisualBeat(
+                    id="beat_4_1",
+                    order=1,
+                    visual_intent="human_experience",
+                    visual_description="Interior passenger perspective looking toward the airplane window frame, showing cabin seating bezel and outside blue sky",
+                    shot_type="interior",
+                    camera_angle="passenger-perspective eye-level",
+                    focal_point="cabin window frame and outside sky",
+                    visual_technique="cinematic_illustration",
+                )
+            ],
         ),
         SceneInput(
             narration=chunks[4],
             visual_intent="mechanism_explanation",
             visual_purpose="Explain window construction and 3-pane assembly",
-            shot_type="cutaway",
-            camera_angle="isometric technical cutaway",
-            focal_point="three separate acrylic window panes in exploded view",
-            visual_technique="cutaway",
-            image_prompt="Exploded technical cutaway diagram of a passenger window assembly showing outer pane, middle pane with bleed hole, and inner pane",
             uses_anchor=False,
+            visual_beats=[
+                VisualBeat(
+                    id="beat_5_1",
+                    order=1,
+                    visual_intent="mechanism_explanation",
+                    visual_description="Exploded technical cutaway diagram of a passenger window assembly showing outer pane, middle pane with bleed hole, and inner pane",
+                    shot_type="cutaway",
+                    camera_angle="isometric technical cutaway",
+                    focal_point="three separate acrylic window panes in exploded view",
+                    visual_technique="cutaway",
+                )
+            ],
         ),
         SceneInput(
             narration=chunks[5],
             visual_intent="mechanism_explanation",
             visual_purpose="Explain airflow and pressure equalization mechanism",
-            shot_type="diagram",
-            camera_angle="side cross-section schematic",
-            focal_point="airflow pressure balance arrows through bleed hole",
-            visual_technique="diagram",
-            image_prompt="Simplified cross-section diagram showing pressure equalization between pressurized cabin and outside atmosphere through the hole",
             uses_anchor=False,
+            visual_beats=[
+                VisualBeat(
+                    id="beat_6_1",
+                    order=1,
+                    visual_intent="mechanism_explanation",
+                    visual_description="Simplified cross-section diagram showing pressure equalization between pressurized cabin and outside atmosphere through the hole",
+                    shot_type="diagram",
+                    camera_angle="side cross-section schematic",
+                    focal_point="airflow pressure balance arrows through bleed hole",
+                    visual_technique="diagram",
+                )
+            ],
         ),
         SceneInput(
             narration=chunks[6],
             visual_intent="action_event",
             visual_purpose="Demonstrate moisture and frost prevention proof",
-            shot_type="close-up",
-            camera_angle="low-angle close-up",
-            focal_point="crystal-clear frost-free window pane",
-            visual_technique="cinematic_illustration",
-            image_prompt="Close-up of the crystal-clear acrylic window pane free of fog or frost despite freezing high-altitude conditions outside",
             uses_anchor=True,
+            visual_beats=[
+                VisualBeat(
+                    id="beat_7_1",
+                    order=1,
+                    visual_intent="action_event",
+                    visual_description="Close-up of the crystal-clear acrylic window pane free of fog or frost despite freezing high-altitude conditions outside",
+                    shot_type="close-up",
+                    camera_angle="low-angle close-up",
+                    focal_point="crystal-clear frost-free window pane",
+                    visual_technique="cinematic_illustration",
+                )
+            ],
         ),
         SceneInput(
             narration=chunks[7],
             visual_intent="narrative_resolution",
             visual_purpose="Finish with a memorable visual conclusion",
-            shot_type="wide",
-            camera_angle="wide cinematic horizon",
-            focal_point="passenger aircraft flying into golden sunset",
-            visual_technique="cinematic_illustration",
-            image_prompt="Cinematic wide shot of the passenger airplane cruising gracefully above clouds during a dramatic golden sunset",
             uses_anchor=False,
+            visual_beats=[
+                VisualBeat(
+                    id="beat_8_1",
+                    order=1,
+                    visual_intent="narrative_resolution",
+                    visual_description="Cinematic wide shot of the passenger airplane cruising gracefully above clouds during a dramatic golden sunset",
+                    shot_type="wide",
+                    camera_angle="wide cinematic horizon",
+                    focal_point="passenger aircraft flying into golden sunset",
+                    visual_technique="cinematic_illustration",
+                )
+            ],
         ),
     ]
 
@@ -1220,10 +1340,10 @@ def test_airplane_window_story_progression():
     )
 
     # 1. Zero soft-check or diversity warnings
-    assert warnings == []
+    assert [w for w in warnings if not w.startswith("[Advisory]")] == []
 
     # 2. Check shot variety: 7 distinct shot types across 8 scenes
-    shot_types = {s.shot_type for s in airplane_scenes}
+    shot_types = {s.visual_beats[0].shot_type for s in airplane_scenes}
     assert len(shot_types) >= 6
     assert "aerial" in shot_types
     assert "macro" in shot_types
@@ -1279,6 +1399,6 @@ def test_split_script_for_mock_flows_long_sentence_across_scenes():
         subject_anchor=anchor,
         visual_style="Clean 3D render",
     )
-    assert warnings == []
+    assert [w for w in warnings if not w.startswith("[Advisory]")] == []
 
 

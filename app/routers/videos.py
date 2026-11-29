@@ -478,6 +478,91 @@ def download(
         raise HTTPException(404, "Original uncaptioned video not available yet")
 
 
+@router.get("/videos/{video_id}/images/beats/{beat_id}")
+def get_beat_image(beat_id: str, video: Video = Depends(get_owned_video)):
+    """Serve a specific visual beat image by exact beat identifier (e.g. 'beat_1_1', 'beat_1_2').
+
+    Resolves:
+    - Multiple distinct images within the same scene.
+    - Explicit image reuse (via source_image_id or reused item).
+    - Rejects missing, malformed, failed, or stale images without falling back to sibling beats.
+    - Enforces user channel ownership, storage boundary checks, and cache headers.
+    """
+    clean_beat_id = beat_id.strip()
+    if not clean_beat_id:
+        raise HTTPException(400, "Beat ID cannot be empty")
+
+    step = next((s for s in (video.steps or []) if s.name == "images"), None)
+    if not step or not step.output or not isinstance(step.output, dict):
+        raise HTTPException(404, f"No images found for video {video.id}")
+    if step.status == "stale":
+        raise HTTPException(409, "Images output is stale. Please regenerate the images step.")
+
+    items = step.output.get("images", {}).get("items", [])
+    # 1. Direct match by exact beat_id or id in image items
+    target = next(
+        (it for it in items if (it.get("beat_id") == clean_beat_id or it.get("id") == clean_beat_id)),
+        None,
+    )
+
+    # 2. If not directly found in image items, inspect Storyboard step for explicit reuse reference
+    if not target:
+        sb_step = next((s for s in (video.steps or []) if s.name == "storyboard"), None)
+        if sb_step and sb_step.output and isinstance(sb_step.output, dict):
+            sb_data = sb_step.output.get("storyboard") if isinstance(sb_step.output.get("storyboard"), dict) else sb_step.output
+            sb_scenes = sb_data.get("scenes", []) if isinstance(sb_data, dict) else []
+            for sc in sb_scenes:
+                for b in sc.get("visual_beats", []):
+                    if b.get("id") == clean_beat_id:
+                        src_id = b.get("source_image_id")
+                        if src_id:
+                            sid_str = str(src_id).strip()
+                            target = next(
+                                (
+                                    it
+                                    for it in items
+                                    if (
+                                        str(it.get("id")) == sid_str
+                                        or str(it.get("beat_id")) == sid_str
+                                        or str(it.get("index")) == sid_str
+                                    )
+                                ),
+                                None,
+                            )
+                        break
+                if target:
+                    break
+
+    if not target:
+        raise HTTPException(404, f"No generated image available for beat '{clean_beat_id}'")
+
+    if target.get("status") == "failed":
+        raise HTTPException(404, f"Image generation failed for beat '{clean_beat_id}'")
+
+    if target.get("status") != "ok" or not target.get("file"):
+        raise HTTPException(404, f"No generated image available for beat '{clean_beat_id}'")
+
+    storage_root = Path(settings.storage_dir).resolve()
+    file_rel = target["file"]
+    abs_path = (storage_root / file_rel).resolve()
+
+    # Security check: Ensure the resolved path resides strictly within the storage directory
+    try:
+        abs_path.relative_to(storage_root)
+    except ValueError:
+        raise HTTPException(403, "Access to requested file path is forbidden")
+
+    if not abs_path.is_file():
+        raise HTTPException(404, f"Image file for beat '{clean_beat_id}' does not exist on disk")
+
+    prompt_hash = target.get("prompt_hash", "")
+    headers = {
+        "ETag": f'"{prompt_hash}"',
+        "Cache-Control": "private, no-cache",
+    }
+    return FileResponse(path=str(abs_path), media_type="image/png", headers=headers)
+
+
 @router.get("/videos/{video_id}/images/{index}")
 def get_scene_image(index: int, video: Video = Depends(get_owned_video)):
     """Serve a scene image by integer index if it has status 'ok', regardless of overall step status."""
@@ -486,7 +571,13 @@ def get_scene_image(index: int, video: Video = Depends(get_owned_video)):
         raise HTTPException(404, f"No images found for video {video.id}")
 
     items = step.output.get("images", {}).get("items", [])
-    target = next((it for it in items if it.get("index") == index and it.get("status") == "ok"), None)
+    # When multiple beats exist in a scene, prioritize Beat 1 (scene anchor)
+    target = next(
+        (it for it in items if it.get("index") == index and int(it.get("order") or 1) == 1 and it.get("status") == "ok"),
+        None,
+    )
+    if not target:
+        target = next((it for it in items if it.get("index") == index and it.get("status") == "ok"), None)
     if not target or not target.get("file"):
         raise HTTPException(404, f"No generated image available for scene {index}")
 

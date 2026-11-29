@@ -14,7 +14,8 @@ class Settings(BaseSettings):
     # LLM global settings
     llm_provider: str = "mock"
     llm_timeout_seconds: float = 30.0
-    llm_max_output_tokens: int = 4096
+    llm_max_output_tokens: int = 16384
+    llm_max_output_tokens_storyboard: int = 32768
     llm_temperature: float = 0.7
 
     # Script generation settings
@@ -53,9 +54,9 @@ class Settings(BaseSettings):
     openai_image_quality: str = "low"
     openai_image_est_cost_usd: float | None = None
     image_budget_usd: float = 0.50
-    image_max_per_video: int = 50
-    image_max_unique_per_video: int = 50
-    image_max_generation_attempts: int = 75
+    image_max_per_video: int = 75
+    image_max_unique_per_video: int = 75
+    image_max_generation_attempts: int = 100
     image_timeout_seconds: float = 120.0
 
     # Voiceover generation settings

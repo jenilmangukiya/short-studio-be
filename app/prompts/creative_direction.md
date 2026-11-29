@@ -36,8 +36,8 @@ Construct a `narrative_plan` defining:
 2. `opening_situation`: The cold open scene, sensory mystery, or relatable context that hooks immediate curiosity without prematurely dumping the full explanation.
 3. `information_revelation_strategy`: How key facts and underlying causes are revealed to maximize dramatic and intellectual engagement (e.g., `delayed_catalyst`, `mystery_first_then_science`, `experiential_crisis_then_origin`, `progressive_breadcrumbs`).
 4. `story_progression`: An ordered sequence of flexible storytelling stages that transition smoothly from setup through tension, revelation, consequence, and payoff.
-5. `audience_takeaway`: The core perspective shift, emotional resonance, or intellectual insight the viewer will walk away with.
-6. `resolution_payoff`: How the story naturally resolves the opening curiosity, delivering a satisfying conclusion rather than a generic summary.
+5. `audience_takeaway`: The core perspective shift, emotional resonance, or intellectual insight the viewer will walk away with (e.g., an understanding of a hidden mechanism, the scale of a historical event, or reflection on an enduring question).
+6. `resolution_payoff`: How the story naturally resolves the central curiosity established in the opening, delivering a satisfying conclusion rather than an abrupt stop or generic summary. When the definitive answer or mechanism is known, define how it is clearly resolved. When the topic is an unresolved mystery or ongoing dilemma, explicitly plan narrative closure: acknowledge the enduring puzzle, frame the primary competing theories or evidentiary limits, or leave the viewer with a resonant unanswered question.
 
 ## 3. Duration Strategy & Budgeting (30s to 180s)
 Shorts Studio supports adaptive storytelling durations between 30 and 180 seconds.

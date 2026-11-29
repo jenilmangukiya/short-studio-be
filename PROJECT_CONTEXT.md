@@ -35,6 +35,16 @@ script → storyboard → images → voiceover → render → subtitles
 - **Scenes as Visual Moments Over One Narrative**: The storyboard step treats the script as a single continuous spoken narrative and places 8–12 visual camera cuts (`scenes`) along that stream (`2.0–7.0s` / `5–17 words` per scene) while reproducing the script narration **verbatim**.
 - **Cross-Scene Sentence Flow**: Scenes are not forced to start with a mini-introduction or end with a standalone thought. Multi-clause sentences (>17 words or covering two visual beats such as setup -> payoff) flow naturally across consecutive scenes at clean clause/phrase boundaries (`, and`, `, but`, `, while`, `, because`, participial clauses) without ever splitting mid-noun-phrase, mid-verb-phrase, or on dangling prepositions/conjunctions/articles.
 
+### 3. Narrative Ending Refinement & Mystery Closure (`app/prompts/creative_direction.md` & `app/prompts/script.md`)
+
+- **Central Curiosity Payoff**:
+  - The script ending must fulfill the central curiosity established by the opening, concluding like the finished resolution of a story rather than an abrupt factual stop.
+  - Reuses existing `NarrativePlan.audience_takeaway` and `NarrativePlan.resolution_payoff` schema fields.
+- **Handling Known vs. Unresolved Topics**:
+  - **Known mechanisms / resolved events**: Deliver the clear answer or lasting consequence directly and satisfyingly.
+  - **Unresolved mysteries / open scientific puzzles**: Explicitly acknowledge that the mystery remains unsolved. Ground the conclusion by contrasting what evidence is known against what remains unanswered, framing leading competing explanations, or naturally inviting the viewer to contemplate the central question. Unsupported answers or fake resolutions are strictly prohibited.
+- **Organic Viewer Reflection**: An open ending question to the viewer is welcome when it naturally strengthens the mystery or intellectual takeaway, but is never mandatory and must never degrade into engagement bait.
+
 ---
 
 ## Canonical Continuous Narration Architecture
@@ -209,6 +219,57 @@ The obsolete per-scene audio architecture has been completely removed from the b
   - Subtitle burning (`app/steps/subtitles.py`): `max(300.0, continuous_duration * 2.0 + 60.0)` seconds.
   - Acoustic alignment (`app/subtitles/acoustic.py`): timeout scaled to 120.0s for long continuous audio.
 
+### 5. Phase 1E: Adaptive Visual Pacing & Canonical Beat Architecture (`app/prompts/storyboard.md`, `app/steps/storyboard.py`, `app/steps/images.py`, `app/steps/render.py`)
+
+- **Separation of Narrative Scenes and Visual Beats**:
+  - **Narrative Scenes (`SceneInput`)**: Represent narrative context, thematic grouping, and spoken narration slices. Scene-level shot-specific fields (`shot_type`, `camera_angle`, `focal_point`, `visual_technique`, `image_prompt`) have been completely removed (`model_config = ConfigDict(extra="ignore")`). `visual_intent` represents the scene's overarching narrative intent.
+  - **Visual Beats (`visual_beats: list[VisualBeat] = Field(default_factory=list)`)**: The canonical and sole source of shot-specific visual planning, framing (`shot_type`), perspective (`camera_angle`), focal points, visual techniques, and image generation prompts (`image_prompt` / `visual_description`).
+  - Every scene must contain an explicit, non-empty `visual_beats` array in production execution. Empty or missing `visual_beats` arrays strictly raise `PipelineError` in downstream image generation and fail soft validation with actionable errors.
+  - Removed silent 1:1 fallback synthesis in `normalize_scene_visual_beats` and `images.py`.
+- **Adaptive Visual Storytelling & Prompt Rewrite (`storyboard-v7`)**:
+  - Removed fixed 8–12 scene clamps, fixed 2.0–7.0s scene duration limits, and any implied 4.5s atmospheric hold ceiling.
+  - Instructs the LLM to plan dynamic visual pacing (~2.5–3.5s exploratory pacing per shot), allowing shorter reveals for quick cues and longer holds when appropriate.
+  - Encourages multiple visual beats per scene/sentence to advance visual narrative alongside narration (e.g., action followed by consequence, character reaction, evidentiary objects, scale shifts, physical mechanisms, environmental progression).
+  - Preserves visual style authority, 8 canonical visual intents, 5 canonical techniques, and Video Bible entity bindings.
+- **Unified Beat Generation & Exact Beat Identity (`app/steps/images.py`, `app/steps/render.py`)**:
+  - Eliminated duplicate generation loops: all beats (Beat 1 to Beat N) iterate through a single unified sequential loop.
+  - **Render Beat Image Resolution**: Fixed scene-index overwrite bug in `render.py` where `valid_images[scene_idx]` was overwritten by later beats; Beat 1 remains the scene anchor while `_resolve_beat_image` accurately matches exact beat identity by `id`, `beat_id`, or `(scene_idx, beat_order)`, properly detecting distinct images and supporting cross-scene image reuse via `source_image_id`.
+  - Contiguous frame allocation with zero gaps, zero overlaps, and exact timeline muxing verified across multi-beat scene compositions.
+- **Validation & Retry Simplification**:
+  - Obsolete scene-count checks and scene-duration clamps removed.
+  - Cinematic hold warnings (>4.0s holds on a single beat), camera repetitions, and visual keyword repetitions are marked `[Advisory]` (informational, non-regenerating).
+  - Objective validation (empty/missing `visual_beats`, invalid techniques/intents, verbatim narration mismatch) remains strictly actionable and triggers LLM retry.
+- **Resource Safety & Long Video Scaling**:
+  - Increased `image_max_unique_per_video: int = 75`.
+  - Increased `image_max_per_video: int = 75`.
+  - Increased `image_max_generation_attempts: int = 100`.
+  - Pre-flight budget check verifies planned unique images before any provider call is made.
+
+### 6. Phase 1E: Production Contract Corrections & Authoritative Invariants (`app/routers/videos.py`, `app/steps/storyboard.py`, `app/pipeline.py`, `app/config.py`)
+
+- **Exact Beat Image Retrieval (`GET /videos/{video_id}/images/beats/{beat_id}`)**:
+  - Uniquely serves visual beat images by exact beat identity (e.g., `beat_1_1`, `beat_1_2`), supporting multiple distinct visual shots within the same scene.
+  - Supports explicit image reuse: if a beat specifies `source_image_id`, the endpoint inspects the storyboard and serves the referenced source beat image.
+  - Strict security & error handling:
+    - Never returns a sibling beat's image when the requested beat image is missing or failed.
+    - Returns `404` for missing/failed beats or unknown beat IDs.
+    - Returns `409 Conflict` if the `images` step is stale.
+    - Enforces user channel ownership (`404` for non-owned videos) and path traversal protection (`403 Forbidden` if file resolves outside `STORAGE_DIR`).
+  - Backward compatibility: `GET /videos/{video_id}/images/{index}` is preserved and serves the scene anchor image (prioritizing Beat 1, `order == 1`).
+- **Authoritative Narration Protection (`validate_storyboard_narrative_and_beats`)**:
+  - Storyboard edit (`update_step_content`) and approval (`approve_step`) strictly validate that combined scene narrations match authoritative `script.narration` verbatim and in exact order.
+  - When beats define `narration_text`, beat narrations within each scene must concatenate verbatim to reproduce the scene's narration, and across all scenes reproduce `script.narration`.
+  - Manual edits or tampered payloads altering narration text are rejected with actionable `PipelineError`. Narration cannot be altered downstream to corrupt Kokoro continuous voiceover audio synthesis.
+- **Invalid Storyboard Rejection & Zero Fallback Synthesis**:
+  - Every scene must contain a non-empty `visual_beats` array containing valid beat objects with a non-empty `id`.
+  - Storyboard generation, manual editing, approval, and image generation (`generate_images_step`) strictly reject missing, empty, or malformed visual beats.
+  - Zero fallback beat synthesis exists anywhere in production or testing paths.
+- **Storyboard Token Budget Architecture**:
+  - Configured `llm_max_output_tokens_storyboard: int = 32768` (and base `llm_max_output_tokens: int = 16384`) in `app/config.py`.
+  - Router (`app/llm/router.py`) resolves task-specific max output tokens (`llm_max_output_tokens_{task}`).
+  - Resolves token truncation risk for long storyboards (30s, 90s, 120s, 180s) requiring up to ~28,000 output tokens.
+  - Added `last_attempt_output_tokens` in storyboard metadata to clearly disambiguate single-attempt output sizes from cumulative multi-attempt tokens.
+
 ---
 
 ## Frontend Cleanup Requirements (Separate Frontend Task)
@@ -235,4 +296,19 @@ When updating the frontend repository to match this backend cleanup:
    - In Script interfaces:
      - Remove `angle` and `hashtags` (no longer emitted by backend).
      - Treat `claims_to_verify` as optional array.
+6. **Phase 1E Storyboard & Beat Architecture Alignment**:
+   - In Storyboard interfaces (`types/video.ts`):
+     - Expect shot-specific visual direction (`shot_type`, `camera_angle`, `focal_point`, `visual_technique`, `visual_intent`, `image_prompt` / `visual_description`) exclusively on `visual_beats: VisualBeat[]`.
+     - `SceneInput` represents narrative context and narration grouping only; deprecated shot-specific fields on the scene root are no longer emitted.
+     - UI timeline and scene display components should render multiple visual beat cards/frames per scene where applicable.
+7. **Phase 1E Contract Correction: Exact Beat Image Retrieval**:
+   - In `AuthenticatedImage.tsx` and Storyboard view components:
+     - Request `/api/videos/${videoId}/images/beats/${beat.id}` instead of `/api/videos/${videoId}/images/${sceneIndex}` when rendering visual beat images.
+     - For scenes with multiple beats, each beat card displays its own exact image.
+8. **Phase 1E Contract Correction: Synchronized Narration Edits**:
+   - In `StoryboardStep.tsx` / `updateBeatInScene`:
+     - When editing `beat.narration_text`, ensure `scene.narration` is updated to exactly match the concatenated beat texts, and the overall script narration remains intact. Backend rejects non-verbatim updates with `400/500 PipelineError`.
+9. **Phase 1E Contract Correction: Explicit Visual Beat Warnings**:
+   - In `StoryboardStep.tsx` / `hasVisualBeats`:
+     - Do not hide the visual beats panel when beats are empty. Display an explicit error banner indicating that visual beats are missing and require regeneration.
 
