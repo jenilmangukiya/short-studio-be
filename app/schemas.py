@@ -488,30 +488,30 @@ class BeatMotionPlan(BaseModel):
     """Canonical camera motion plan attached directly to a VisualBeat."""
 
     movement: MotionMovementType = Field(
-        default="push_in",
         description="Camera movement direction or type: push_in, pull_out, pan_left, pan_right, pan_up, pan_down, drift, static",
     )
     intensity: MotionIntensity = Field(
-        default="subtle",
         description="Movement magnitude: subtle, moderate, dramatic",
     )
-    focal_x: float = Field(
-        default=0.5,
+    focal_x: float | None = Field(
+        default=None,
         ge=0.0,
         le=1.0,
-        description="Normalized horizontal focal coordinate (0.0=left, 0.5=center, 1.0=right)",
+        description="Optional planned normalized horizontal focal coordinate (0.0=left, 0.5=center, 1.0=right)",
     )
-    focal_y: float = Field(
-        default=0.42,
+    focal_y: float | None = Field(
+        default=None,
         ge=0.0,
         le=1.0,
-        description="Normalized vertical focal coordinate (0.0=top, 0.42=default subject anchor, 1.0=bottom)",
+        description="Optional planned normalized vertical focal coordinate (0.0=top, 1.0=bottom)",
     )
 
     @property
-    def safe_focal_y(self) -> float:
-        """Clamped vertical coordinate respecting subtitle safety ceiling (y <= 0.68)."""
-        return min(0.68, max(0.0, self.focal_y))
+    def safe_focal_y(self) -> float | None:
+        """Clamped vertical coordinate respecting operational bounds (0.05 <= y <= 0.95) when provided."""
+        if self.focal_y is None:
+            return None
+        return round(max(0.05, min(0.95, float(self.focal_y))), 3)
 
     @model_validator(mode="before")
     @classmethod
@@ -625,8 +625,8 @@ class StoryboardBeat(BaseModel):
         "resolution_return",
     ] = "establishing"
     continuity_intent: str = ""
-    motion: BeatMotionPlan = Field(
-        default_factory=BeatMotionPlan,
+    motion: BeatMotionPlan | None = Field(
+        default=None,
         description="Canonical camera motion plan for this visual beat",
     )
     character_state: CharacterState | None = None
@@ -642,9 +642,12 @@ class StoryboardBeat(BaseModel):
                 cam = data.get("camera")
                 if isinstance(cam, dict):
                     mv = cam.get("movement_type") or cam.get("movement") or "push_in"
-                    data["motion"] = {"movement": mv}
+                    intensity = cam.get("intensity") or "subtle"
+                    data["motion"] = {"movement": mv, "intensity": intensity}
                 elif hasattr(cam, "movement_type"):
-                    data["motion"] = {"movement": getattr(cam, "movement_type", "push_in")}
+                    mv = getattr(cam, "movement_type", "push_in")
+                    intensity = getattr(cam, "intensity", "subtle")
+                    data["motion"] = {"movement": mv, "intensity": intensity}
         return data
 
 

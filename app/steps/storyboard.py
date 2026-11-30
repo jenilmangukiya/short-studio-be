@@ -253,15 +253,6 @@ class VisualBeat(BaseModel):
             if desc:
                 data["visual_description"] = desc
                 data["image_prompt"] = desc
-            if "motion" not in data and "camera" in data:
-                cam = data.get("camera")
-                if isinstance(cam, dict):
-                    data["motion"] = {
-                        "movement": cam.get("movement_type", cam.get("movement", "push_in")),
-                        "intensity": "subtle",
-                        "focal_x": 0.5,
-                        "focal_y": 0.42,
-                    }
         elif hasattr(data, "visual_description") or hasattr(data, "image_prompt"):
             desc = str(getattr(data, "visual_description", "") or getattr(data, "image_prompt", "") or "").strip()
             if desc and hasattr(data, "__dict__"):
@@ -303,8 +294,8 @@ class VisualBeat(BaseModel):
         default=None,
         description="Bound entity IDs from Video Bible",
     )
-    motion: BeatMotionPlan = Field(
-        default_factory=BeatMotionPlan,
+    motion: BeatMotionPlan | None = Field(
+        default=None,
         description="Canonical camera motion plan for this visual beat",
     )
     character_state: CharacterState | None = Field(
@@ -397,11 +388,14 @@ def normalize_scene_visual_beats(
     raw_beats: list[VisualBeat | dict[str, Any]] | None,
     scene_index: int,
     fallback_scene: SceneInput | dict[str, Any] | None = None,
+    require_motion: bool = False,
 ) -> list[VisualBeat]:
     """Ensure a scene's explicitly provided VisualBeats are sanitized and sequentially ordered.
 
     Returns an empty list if raw_beats is None or empty (no silent single-beat synthesis).
     Guarantees stable sequential order (1..N) and normalized fields for valid beats.
+    Silent default motion synthesis has been completely removed; missing motion yields None
+    or raises PipelineError when require_motion=True.
     """
     if not raw_beats:
         return []
@@ -482,6 +476,28 @@ def normalize_scene_visual_beats(
             # Do not automatically infer or carry-forward previous scene or beat's image
             b_source_id = None
 
+        raw_motion = b_dict.get("motion")
+        if raw_motion is None:
+            if require_motion:
+                raise PipelineError(
+                    f"Scene {scene_index} beat {seq_order} is missing required 'motion' plan. "
+                    "Every visual beat must explicitly specify movement and intensity."
+                )
+            b_motion_val = None
+        elif isinstance(raw_motion, BeatMotionPlan):
+            b_motion_val = raw_motion
+        elif isinstance(raw_motion, dict):
+            try:
+                b_motion_val = BeatMotionPlan.model_validate(raw_motion)
+            except Exception as e:
+                raise PipelineError(
+                    f"Scene {scene_index} beat {seq_order} has invalid motion plan: {e}"
+                ) from e
+        else:
+            raise PipelineError(
+                f"Scene {scene_index} beat {seq_order} motion plan is malformed (expected dict or BeatMotionPlan)."
+            )
+
         normalized.append(
             VisualBeat(
                 id=b_id,
@@ -505,7 +521,7 @@ def normalize_scene_visual_beats(
                 image_strategy=b_strat,
                 source_image_id=b_source_id,
                 entity_bindings=b_dict.get("entity_bindings") or fallback_bindings,
-                motion=b_dict.get("motion") or BeatMotionPlan(),
+                motion=b_motion_val,
                 character_state=b_dict.get("character_state") or fallback_char_state,
                 environment_state_override=b_dict.get("environment_state_override") or fallback_env_override,
                 transition_from_previous=b_dict.get("transition_from_previous") or fallback_transition or "same_scene_reframe",
@@ -609,6 +625,7 @@ def find_first_difference(str1: str, str2: str) -> str:
 def validate_storyboard_narrative_and_beats(
     scenes: list[Any],
     script_narration: str,
+    require_motion: bool = False,
 ) -> None:
     """Strictly validate storyboard scenes and visual beats against authoritative script narration.
 
@@ -693,6 +710,151 @@ def validate_storyboard_narrative_and_beats(
             raise PipelineError(
                 f"Combined beat narrations do not reproduce authoritative script narration verbatim. {diff}"
             )
+
+    # Validate motion plans across all beats
+    for idx, raw_scene in enumerate(scenes, start=1):
+        sc_dict = raw_scene.model_dump() if hasattr(raw_scene, "model_dump") else raw_scene
+        beats = sc_dict.get("visual_beats") or []
+        for b_idx, raw_beat in enumerate(beats, start=1):
+            b_dict = raw_beat.model_dump() if hasattr(raw_beat, "model_dump") else raw_beat
+            raw_motion = b_dict.get("motion")
+            if require_motion and raw_motion is None:
+                raise PipelineError(
+                    f"Scene {idx} beat {b_idx} is missing required 'motion' plan. "
+                    "Every visual beat must explicitly specify movement and intensity."
+                )
+            if raw_motion is not None:
+                if not isinstance(raw_motion, (dict, BeatMotionPlan)):
+                    raise PipelineError(
+                        f"Scene {idx} beat {b_idx} has invalid motion plan (expected dict or BeatMotionPlan)."
+                    )
+                try:
+                    BeatMotionPlan.model_validate(raw_motion)
+                except Exception as e:
+                    raise PipelineError(
+                        f"Scene {idx} beat {b_idx} has invalid motion plan: {e}"
+                    ) from e
+
+
+def classify_storyboard_changes(
+    old_output: dict[str, Any] | None,
+    new_output: dict[str, Any] | None,
+) -> Literal["no_op", "motion_only", "non_motion"]:
+    """Classify the scope of changes between two storyboard output payloads.
+
+    Returns:
+        - "no_op": Outputs are semantically identical; no changes detected.
+        - "motion_only": The ONLY modifications across all scenes and visual beats
+          are within VisualBeat.motion (e.g. movement, intensity, focal coordinates, motion scale).
+          Images, voiceover, scripts, timings, visual descriptions, and prompt hashes remain completely valid.
+        - "non_motion": Changes affect non-motion content such as narration, prompts,
+          framing shot types, angles, timing, scene count, beat count, or visual style presets,
+          which require downstream image/voiceover regeneration.
+    """
+    if old_output is None and new_output is None:
+        return "no_op"
+    if old_output is None or new_output is None:
+        return "non_motion"
+
+    def _extract_scenes(output: dict[str, Any]) -> list[dict[str, Any]] | None:
+        if not isinstance(output, dict):
+            return None
+        sb = output.get("storyboard")
+        if isinstance(sb, dict) and "scenes" in sb and isinstance(sb["scenes"], list):
+            return sb["scenes"]
+        if "scenes" in output and isinstance(output["scenes"], list):
+            return output["scenes"]
+        return None
+
+    def _extract_style_info(output: dict[str, Any]) -> tuple[Any, Any]:
+        if not isinstance(output, dict):
+            return None, None
+        sb = output.get("storyboard")
+        if isinstance(sb, dict):
+            return sb.get("visual_style_id"), sb.get("visual_style_snapshot")
+        return output.get("visual_style_id"), output.get("visual_style_snapshot")
+
+    # If visual style changed, images must regenerate
+    old_style_id, old_style_snap = _extract_style_info(old_output)
+    new_style_id, new_style_snap = _extract_style_info(new_output)
+    if (new_style_id is not None or new_style_snap is not None) and (
+        old_style_id != new_style_id or old_style_snap != new_style_snap
+    ):
+        return "non_motion"
+
+    old_scenes = _extract_scenes(old_output)
+    new_scenes = _extract_scenes(new_output)
+
+    if old_scenes is None and new_scenes is None:
+        return "no_op" if old_output == new_output else "non_motion"
+    if old_scenes is None or new_scenes is None:
+        return "non_motion"
+    if len(old_scenes) != len(new_scenes):
+        return "non_motion"
+
+    def _normalize_motion(m: Any) -> dict[str, Any] | None:
+        if m is None:
+            return None
+        if isinstance(m, BeatMotionPlan):
+            return m.model_dump()
+        if isinstance(m, dict):
+            try:
+                return BeatMotionPlan.model_validate(m).model_dump()
+            except Exception:
+                return m
+        return None
+
+    has_motion_change = False
+
+    for s_idx, (s_old, s_new) in enumerate(zip(old_scenes, new_scenes)):
+        if not isinstance(s_old, (dict, SceneInput)) or not isinstance(s_new, (dict, SceneInput)):
+            return "non_motion"
+        so = s_old.model_dump() if hasattr(s_old, "model_dump") else dict(s_old)
+        sn = s_new.model_dump() if hasattr(s_new, "model_dump") else dict(s_new)
+
+        # Compare scene-level non-beat fields
+        ignored_scene_keys = {"visual_beats", "beats", "total_visual_beats"}
+        all_scene_keys = (set(so.keys()) | set(sn.keys())) - ignored_scene_keys
+        for k in all_scene_keys:
+            if so.get(k) != sn.get(k):
+                return "non_motion"
+
+        # Compare visual beats within the scene
+        beats_old = so.get("visual_beats") or so.get("beats") or []
+        beats_new = sn.get("visual_beats") or sn.get("beats") or []
+        if not isinstance(beats_old, list) or not isinstance(beats_new, list):
+            return "non_motion"
+        if len(beats_old) != len(beats_new):
+            return "non_motion"
+
+        for b_idx, (b_old, b_new) in enumerate(zip(beats_old, beats_new)):
+            if not isinstance(b_old, (dict, VisualBeat)) or not isinstance(b_new, (dict, VisualBeat)):
+                return "non_motion"
+            bo = b_old.model_dump() if hasattr(b_old, "model_dump") else dict(b_old)
+            bn = b_new.model_dump() if hasattr(b_new, "model_dump") else dict(b_new)
+
+            # Compare non-motion fields of the beat
+            ignored_beat_keys = {"motion", "camera"}
+            all_beat_keys = (set(bo.keys()) | set(bn.keys())) - ignored_beat_keys
+            for k in all_beat_keys:
+                val_old = bo.get(k)
+                val_new = bn.get(k)
+                # If final_prompt is omitted in bn but visual_description is identical, treat as unchanged
+                if k == "final_prompt" and val_new is None and val_old is not None:
+                    if bo.get("visual_description") == bn.get("visual_description"):
+                        continue
+                if val_old != val_new:
+                    return "non_motion"
+
+            # Compare motion
+            m_old = _normalize_motion(bo.get("motion"))
+            m_new = _normalize_motion(bn.get("motion"))
+            if m_old != m_new:
+                has_motion_change = True
+
+    if has_motion_change:
+        return "motion_only"
+    return "no_op"
 
 
 def validate_storyboard_soft_checks(
@@ -972,6 +1134,23 @@ def validate_storyboard_soft_checks(
                     if b_wc > 18:
                         warnings.append(
                             f"[Advisory] Scene {idx} visual beat {b_idx} narration has {b_wc} words (~{round(b_wc/WORDS_PER_SECOND, 1)}s hold); consider adding an additional visual beat."
+                        )
+
+                # Objective structured-output motion verification
+                b_motion = b.get("motion") if isinstance(b, dict) else getattr(b, "motion", None)
+                if b_motion is None:
+                    warnings.append(
+                        f"Scene {idx} visual beat {b_idx} is missing explicit camera motion plan. Must specify canonical motion with movement and intensity."
+                    )
+                elif isinstance(b_motion, dict):
+                    if not b_motion.get("movement") or not b_motion.get("intensity"):
+                        warnings.append(
+                            f"Scene {idx} visual beat {b_idx} motion plan is missing required movement or intensity."
+                        )
+                elif isinstance(b_motion, BeatMotionPlan):
+                    if not b_motion.movement or not b_motion.intensity:
+                        warnings.append(
+                            f"Scene {idx} visual beat {b_idx} motion plan is missing required movement or intensity."
                         )
 
     # Cross-beat distinctness & uniqueness checks across consecutive visual beats
@@ -2050,6 +2229,7 @@ def generate_storyboard_step(
             raw_beats=raw_beats,
             scene_index=idx,
             fallback_scene=s,
+            require_motion=True,
         )
         if not normalized_beats:
             raise PipelineError(f"Scene {idx} has missing or empty visual_beats array.")
@@ -2135,7 +2315,9 @@ def generate_storyboard_step(
             eb_raw = b.get("entity_bindings") or sc.get("entity_bindings") or {}
             eb_obj = EntityBindings.model_validate(eb_raw) if eb_raw else EntityBindings()
             motion_raw = b.get("motion")
-            motion_obj = BeatMotionPlan.model_validate(motion_raw) if motion_raw else BeatMotionPlan()
+            if not motion_raw:
+                raise PipelineError(f"Beat {b.get('id')} is missing required motion plan.")
+            motion_obj = BeatMotionPlan.model_validate(motion_raw)
 
             cs_raw = b.get("character_state") or sc.get("character_state")
             cs_obj = CharacterState.model_validate(cs_raw) if cs_raw else None

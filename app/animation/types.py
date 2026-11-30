@@ -86,6 +86,7 @@ class AnimationPlan:
         self,
         max_scale: float = 1.15,
         allow_static_scale: bool = False,
+        enforce_subtitle_safety: bool = True,
     ) -> AnimationPlan:
         """Sanitize and clamp all parameters to safe operational bounds.
 
@@ -122,16 +123,16 @@ class AnimationPlan:
                 s_start = 1.00
                 s_end = 1.00
 
-        # Clamp normalized coordinates to [0.0, 1.0]
+        # Clamp normalized coordinates to safe framing bounds
+        limit_y = SUBTITLE_SAFETY_MAX_Y if enforce_subtitle_safety else 0.95
         fx = max(0.05, min(0.95, float(self.focal_x)))
-        # Respect subtitle safety zone on vertical axis
-        fy = max(0.10, min(SUBTITLE_SAFETY_MAX_Y, float(self.focal_y)))
+        fy = max(0.05, min(limit_y, float(self.focal_y)))
 
         sx = max(0.05, min(0.95, float(self.start_x)))
-        sy = max(0.10, min(SUBTITLE_SAFETY_MAX_Y, float(self.start_y)))
+        sy = max(0.05, min(limit_y, float(self.start_y)))
 
         ex = max(0.05, min(0.95, float(self.end_x)))
-        ey = max(0.10, min(SUBTITLE_SAFETY_MAX_Y, float(self.end_y)))
+        ey = max(0.05, min(limit_y, float(self.end_y)))
 
         # Clean reasoning
         reasoning_clean = str(self.reasoning or "").strip()

@@ -43,21 +43,26 @@ Every visual beat must specify a canonical visual technique:
 - `diagram`: Dedicated schematic or technical flow visualization.
 
 ## 6. Canonical Beat Motion Rules
-Every visual beat specifies its own canonical camera movement plan (`motion`):
-- **Canonical Movement Types**:
-  - `push_in`: Slow, smooth push toward the focal subject ($1.00 \to 1.05$). The primary motion for establishing and medium shots, drawing viewer focus naturally.
-  - `pull_out`: Gentle pull away from subject ($1.06 \to 1.00$). Ideal for close-up and macro photography, revealing surrounding context without cropping fine edges.
-  - `pan_left` / `pan_right`: Smooth horizontal camera tracking across wide horizons, landscapes, or panoramic environments.
-  - `pan_up` / `pan_down`: Vertical camera tracking tracing tall structures, vertical layers, cross-sections, or depth.
-  - `drift`: Gentle floating diagonal movement. Ideal for atmospheric, diffuse, or contemplative moments.
-  - `static`: Stationary hold ($1.00$). Mandatory for complex technical schematics, cutaways, blueprints, or diagrams where stillness is needed for legibility.
-- **Motion Intensity (`intensity`)**:
-  - `subtle`: Restrained, gentle movement (recommended default).
-  - `moderate`: Noticeable camera translation or zoom.
-  - `dramatic`: Strong cinematic sweep for climactic reveals or impact moments.
-- **Focal Coordinates & Subtitle Safety**:
-  - `focal_x`: Normalized horizontal focal coordinate ($0.0 \to 1.0$, default $0.5$).
-  - `focal_y`: Normalized vertical focal coordinate ($0.0 \to 1.0$, default $0.42$). Must remain $\le 0.68$ to keep the lower third clear for subtitles.
+Camera movement is a vital directorial choice that enhances narration, visual composition, emotion, and storytelling purpose. Every visual beat MUST explicitly specify its own canonical camera motion plan (`motion`).
+
+- **Directorial Intent for Canonical Movements**:
+  - `push_in`: Draw attention, increase emotional intimacy, intensify focus, or build dramatic anticipation toward a key subject or reaction.
+  - `pull_out`: Reveal surrounding environment, convey epic scale, emphasize isolation, or transition gracefully from detail to context without clipping edges.
+  - `pan_left` / `pan_right`: Explore spatial relationships, track character or vehicle motion, scan panoramic horizons, or guide the viewer across wide environments.
+  - `pan_up` / `pan_down`: Reveal towering vertical scale, lofty architecture, deep subterranean strata, cross-sections, or elevation shifts.
+  - `drift`: Subtle floating diagonal movement for atmospheric, contemplative, ethereal, or ambient moments.
+  - `static`: Deliberate stillness and unmoving framing ($1.00$). Mandatory for complex technical diagrams, schematics, cutaways, blueprints, or dense visual information where movement impairs legibility. Also effective for stark, solemn, or frozen narrative moments.
+
+- **Directorial Freedom & Narrative Continuity**:
+  - The movement types above are creative possibilities, not rigid mappings. Choose movements that best amplify the emotional beat and visual subject.
+  - Consider visual continuity between consecutive shots without forcing artificial alternating patterns. Repeated movements are completely acceptable when they serve the narrative arc.
+  - Avoid unnecessary, rapid, or jarring camera movement that distracts from narration or causes disorientation.
+
+- **Explicit Motion Requirements**:
+  - `movement`: REQUIRED. Must be explicitly chosen from: `push_in`, `pull_out`, `pan_left`, `pan_right`, `pan_up`, `pan_down`, `drift`, `static`. Never omit.
+  - `intensity`: REQUIRED. Must be explicitly chosen from: `subtle` (restrained, gentle movement — default for most narrative shots), `moderate` (noticeable cinematic motion), `dramatic` (powerful sweep for climactic reveals or peak emotional beats).
+  - `focal_x`: OPTIONAL float ($0.0 \to 1.0$). Normalized horizontal focal anchor ($0.0=\text{left}$, $0.5=\text{center}$, $1.0=\text{right}$). Omit or leave null for default safe center framing ($0.5$).
+  - `focal_y`: OPTIONAL float ($0.0 \to 1.0$). Normalized vertical focal anchor ($0.0=\text{top}$, $1.0=\text{bottom}$). Omit or leave null for default subject anchor ($0.42$). Keep primary focal subjects comfortably in the upper-middle frame (Y: $0.25 \to 0.65$) to keep the lower third clear for dynamic subtitles.
 
 ## 7. Natural Phrase & Clause Boundary Rules
 1. **Flowing Across Beat Boundaries**: Split narration across beats at natural spoken breath or clause boundaries (`, and`, `, but`, `, while`, `, so`, `, because`, `, which`, `, where`, `;`, `:`, `—`).
@@ -106,7 +111,7 @@ Return structured JSON matching the StoryboardLLMOutput schema:
     - `focal_point`: Primary visual subject or detail viewers notice
     - `visual_technique`: Canonical technique ('cinematic_illustration', 'physical_close_up', 'in_scene_cue', 'cutaway', 'diagram')
     - `image_strategy`: 'new_image'
-    - `motion`: Canonical motion plan object (`movement`, `intensity`, `focal_x`, `focal_y`)
+    - `motion`: Canonical motion plan object with required `movement` ('push_in', 'pull_out', 'pan_left', 'pan_right', 'pan_up', 'pan_down', 'drift', 'static') and `intensity` ('subtle', 'moderate', 'dramatic'), and optional `focal_x` and `focal_y` coordinates
     - `entity_bindings`: Bound entity IDs for this shot (optional / from Video Bible)
     - `character_state`: Character state for this shot (optional)
     - `transition_from_previous`: Transition into this shot (e.g. 'establishing', 'same_scene_reframe', 'action_reaction', 'spatial_cutaway')

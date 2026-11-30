@@ -174,6 +174,7 @@ def _populate_mock_completed_pipeline(db: Session, video: Video) -> None:
                             "order": 1,
                             "visual_description": "Astronomer focusing eyepiece",
                             "final_prompt": "Clean 3D render of astronomer focusing eyepiece.",
+                            "motion": {"movement": "push_in", "intensity": "subtle"},
                         }
                     ],
                 },
@@ -197,6 +198,7 @@ def _populate_mock_completed_pipeline(db: Session, video: Video) -> None:
                             "order": 1,
                             "visual_description": "Atmosphere layers waving",
                             "final_prompt": "Clean 3D render of atmosphere layers waving.",
+                            "motion": {"movement": "pull_out", "intensity": "subtle"},
                         }
                     ],
                 },

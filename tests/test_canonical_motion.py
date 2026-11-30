@@ -37,45 +37,57 @@ from app.steps.storyboard import SceneInput, VisualBeat
 # ===========================================================================
 
 
-def test_beat_motion_plan_defaults():
-    """Verify BeatMotionPlan defaults to subtle push_in with centered coordinates."""
-    motion = BeatMotionPlan()
-    assert motion.movement == "push_in"
-    assert motion.intensity == "subtle"
-    assert motion.focal_x == 0.5
-    assert motion.focal_y == 0.42
-    assert motion.safe_focal_y == 0.42
+def test_beat_motion_plan_explicit_requirements():
+    """Verify BeatMotionPlan requires explicit movement and intensity."""
+    with pytest.raises(ValidationError):
+        BeatMotionPlan()
+
+    with pytest.raises(ValidationError):
+        BeatMotionPlan(movement="push_in")
+
+    with pytest.raises(ValidationError):
+        BeatMotionPlan(intensity="subtle")
+
+    valid = BeatMotionPlan(movement="push_in", intensity="subtle")
+    assert valid.movement == "push_in"
+    assert valid.intensity == "subtle"
+    assert valid.focal_x is None
+    assert valid.focal_y is None
+    assert valid.safe_focal_y is None
 
 
 def test_beat_motion_plan_coordinate_validation():
     """Verify focal coordinates must be normalized within [0.0, 1.0]."""
-    valid = BeatMotionPlan(movement="push_in", focal_x=0.5, focal_y=0.42)
+    valid = BeatMotionPlan(movement="push_in", intensity="subtle", focal_x=0.5, focal_y=0.42)
     assert valid.focal_x == 0.5
     assert valid.focal_y == 0.42
 
     with pytest.raises(ValidationError):
-        BeatMotionPlan(focal_x=-0.1)
+        BeatMotionPlan(movement="push_in", intensity="subtle", focal_x=-0.1)
 
     with pytest.raises(ValidationError):
-        BeatMotionPlan(focal_x=1.1)
+        BeatMotionPlan(movement="push_in", intensity="subtle", focal_x=1.1)
 
     with pytest.raises(ValidationError):
-        BeatMotionPlan(focal_y=-0.05)
+        BeatMotionPlan(movement="push_in", intensity="subtle", focal_y=-0.05)
 
     with pytest.raises(ValidationError):
-        BeatMotionPlan(focal_y=1.05)
+        BeatMotionPlan(movement="push_in", intensity="subtle", focal_y=1.05)
 
 
 def test_beat_motion_plan_safe_focal_y_clamping():
-    """Verify safe_focal_y strictly clamps vertical focal anchor to SUBTITLE_SAFETY_MAX_Y (0.68)."""
+    """Verify safe_focal_y preserves intentional framing within operational bounds [0.05, 0.95]."""
     # Safe value remains untouched
-    motion_safe = BeatMotionPlan(focal_y=0.45)
+    motion_safe = BeatMotionPlan(movement="push_in", intensity="subtle", focal_y=0.45)
     assert motion_safe.safe_focal_y == 0.45
 
-    # Dangerous lower-third value is clamped
-    motion_unsafe = BeatMotionPlan(focal_y=0.85)
-    assert motion_unsafe.safe_focal_y == SUBTITLE_SAFETY_MAX_Y
-    assert motion_unsafe.safe_focal_y == 0.68
+    # Intentional framing at Y=0.85 is preserved within safe margin
+    motion_lower = BeatMotionPlan(movement="push_in", intensity="subtle", focal_y=0.85)
+    assert motion_lower.safe_focal_y == 0.85
+
+    # Out-of-bounds coordinates clamp to operational margins
+    assert BeatMotionPlan(movement="push_in", intensity="subtle", focal_y=0.01).safe_focal_y == 0.05
+    assert BeatMotionPlan(movement="push_in", intensity="subtle", focal_y=0.99).safe_focal_y == 0.95
 
 
 def test_beat_motion_plan_alias_normalization():
@@ -95,7 +107,7 @@ def test_beat_motion_plan_alias_normalization():
         "still": "static",
     }
     for alias, expected in aliases.items():
-        plan = BeatMotionPlan(movement=alias)  # type: ignore[arg-type]
+        plan = BeatMotionPlan(movement=alias, intensity="subtle")  # type: ignore[arg-type]
         assert plan.movement == expected
 
 
@@ -103,6 +115,7 @@ def test_beat_motion_plan_focal_coords_list_extraction():
     """Verify legacy focal_coords: [x, y] format is correctly extracted."""
     plan = BeatMotionPlan.model_validate({
         "movement": "push_in",
+        "intensity": "subtle",
         "focal_coords": [0.45, 0.40],
     })
     assert plan.focal_x == 0.45
@@ -157,7 +170,7 @@ def test_storyboard_scene_has_no_animation_attribute():
                 narration="Hello world.",
                 visual_intent="establishing",
                 visual_description="A ship at sea.",
-                motion=BeatMotionPlan(movement="push_in"),
+                motion=BeatMotionPlan(movement="push_in", intensity="subtle"),
             )
         ],
     )
@@ -187,8 +200,8 @@ def test_resolve_beat_motion_plan_all_movements(movement):
     assert 1.00 <= plan.end_scale <= 1.15
     assert 0.05 <= plan.start_x <= 0.95
     assert 0.05 <= plan.end_x <= 0.95
-    assert 0.05 <= plan.start_y <= SUBTITLE_SAFETY_MAX_Y
-    assert 0.05 <= plan.end_y <= SUBTITLE_SAFETY_MAX_Y
+    assert 0.05 <= plan.start_y <= 0.95
+    assert 0.05 <= plan.end_y <= 0.95
 
 
 def test_resolve_beat_motion_plan_intensity_zoom_deltas():
@@ -236,7 +249,7 @@ def test_resolve_beat_motion_plan_pans_have_overscan():
 def test_resolve_beat_motion_plan_static_is_locked():
     """Verify static movement locks position and scale to 1.00 exactly."""
     plan = resolve_beat_motion_plan(
-        motion=BeatMotionPlan(movement="static", focal_x=0.55, focal_y=0.40),
+        motion=BeatMotionPlan(movement="static", intensity="subtle", focal_x=0.55, focal_y=0.40),
         duration_seconds=3.0,
     )
     assert plan.animation_type == "static"
@@ -246,15 +259,69 @@ def test_resolve_beat_motion_plan_static_is_locked():
     assert plan.start_y == plan.end_y == 0.40
 
 
-def test_resolve_beat_motion_plan_clamps_subtitles():
-    """Verify resolve_beat_motion_plan never places vertical anchor in lower third."""
+def test_resolve_beat_motion_plan_preserves_intentional_framing():
+    """Verify resolve_beat_motion_plan respects intentional framing without arbitrary 0.68 clamp."""
     plan = resolve_beat_motion_plan(
-        motion=BeatMotionPlan(movement="push_in", focal_x=0.5, focal_y=0.92),
+        motion=BeatMotionPlan(movement="push_in", intensity="subtle", focal_x=0.5, focal_y=0.85),
         duration_seconds=3.0,
     )
-    assert plan.focal_y <= SUBTITLE_SAFETY_MAX_Y
-    assert plan.start_y <= SUBTITLE_SAFETY_MAX_Y
-    assert plan.end_y <= SUBTITLE_SAFETY_MAX_Y
+    assert plan.focal_y == 0.85
+    assert plan.start_y == 0.85
+    assert plan.end_y == 0.85
+
+
+def test_resolve_beat_motion_plan_omitted_coordinates_use_safe_framing():
+    """Verify omitted coordinates fall back to deterministic safe center framing (0.50, 0.42)."""
+    plan = resolve_beat_motion_plan(
+        motion=BeatMotionPlan(movement="push_in", intensity="subtle"),
+        duration_seconds=2.5,
+    )
+    assert plan.focal_x == 0.50
+    assert plan.focal_y == 0.42
+    assert plan.start_x == 0.50
+    assert plan.start_y == 0.42
+
+
+def test_resolve_beat_motion_plan_pan_directions_do_not_invert():
+    """Verify all pan directions maintain correct monotonic direction across entire coordinate span [0.10, 0.90]."""
+    test_coords = [0.10, 0.20, 0.35, 0.50, 0.65, 0.80, 0.90]
+
+    for coord in test_coords:
+        # pan_left: camera moves right-to-left, start_x > end_x
+        p_left = resolve_beat_motion_plan(
+            motion=BeatMotionPlan(movement="pan_left", intensity="moderate", focal_x=coord),
+            duration_seconds=2.5,
+        )
+        assert p_left.start_x > p_left.end_x, f"pan_left inverted at fx={coord}: {p_left.start_x} <= {p_left.end_x}"
+        assert 0.05 <= p_left.start_x <= 0.95
+        assert 0.05 <= p_left.end_x <= 0.95
+
+        # pan_right: camera moves left-to-right, start_x < end_x
+        p_right = resolve_beat_motion_plan(
+            motion=BeatMotionPlan(movement="pan_right", intensity="moderate", focal_x=coord),
+            duration_seconds=2.5,
+        )
+        assert p_right.start_x < p_right.end_x, f"pan_right inverted at fx={coord}: {p_right.start_x} >= {p_right.end_x}"
+        assert 0.05 <= p_right.start_x <= 0.95
+        assert 0.05 <= p_right.end_x <= 0.95
+
+        # pan_up: camera moves bottom-to-top, start_y > end_y (Y decreases)
+        p_up = resolve_beat_motion_plan(
+            motion=BeatMotionPlan(movement="pan_up", intensity="moderate", focal_y=coord),
+            duration_seconds=2.5,
+        )
+        assert p_up.start_y > p_up.end_y, f"pan_up inverted at fy={coord}: {p_up.start_y} <= {p_up.end_y}"
+        assert 0.05 <= p_up.start_y <= 0.95
+        assert 0.05 <= p_up.end_y <= 0.95
+
+        # pan_down: camera moves top-to-bottom, start_y < end_y (Y increases)
+        p_down = resolve_beat_motion_plan(
+            motion=BeatMotionPlan(movement="pan_down", intensity="moderate", focal_y=coord),
+            duration_seconds=2.5,
+        )
+        assert p_down.start_y < p_down.end_y, f"pan_down inverted at fy={coord}: {p_down.start_y} >= {p_down.end_y}"
+        assert 0.05 <= p_down.start_y <= 0.95
+        assert 0.05 <= p_down.end_y <= 0.95
 
 
 # ===========================================================================
@@ -356,3 +423,93 @@ def test_render_fails_closed_when_visual_beats_empty():
         usable_beats = []
         if not usable_beats:
             raise PipelineError(f"Cannot render scene 1: missing or unallocatable visual beats (empty visual_beats)")
+
+
+# ===========================================================================
+# 7. Phase 2D.1 Pan & Drift Coordinate Mathematics Regression Tests
+# ===========================================================================
+
+
+def test_zoompan_pan_coordinate_formula_not_double_scaled():
+    """Verify build_ffmpeg_zoompan_filter multiplies by iw, not (iw-trunc(iw/zoom))."""
+    plan = AnimationPlan(
+        animation_type="pan_left",
+        focal_x=0.5,
+        focal_y=0.42,
+        start_x=0.52,
+        end_x=0.48,
+        start_y=0.42,
+        end_y=0.42,
+        start_scale=1.06,
+        end_scale=1.06,
+        duration_seconds=2.5,
+    )
+    _, x_expr, y_expr, _, meta = build_ffmpeg_zoompan_filter(
+        plan=plan, scene_dur=2.5, target_fps=30, target_width=1080, target_height=1920
+    )
+    assert meta["animation_type"] == "pan_left"
+    # Must use iw * x_pos - (iw/(2*zoom)) to translate full coordinate distance
+    assert "iw*(0.520+(-0.040)*" in x_expr
+    assert "-(iw/(2*zoom))" in x_expr
+    assert "iw-trunc(iw/zoom)" not in x_expr  # Old 25x damping bug eliminated
+
+
+def test_resolve_beat_motion_plan_intensity_translation_deltas():
+    """Verify subtle, moderate, and dramatic produce strictly increasing pan deltas."""
+    subtle = resolve_beat_motion_plan(
+        motion=BeatMotionPlan(movement="pan_left", intensity="subtle"),
+        duration_seconds=2.5,
+        motion_scale=1.0,
+    )
+    moderate = resolve_beat_motion_plan(
+        motion=BeatMotionPlan(movement="pan_left", intensity="moderate"),
+        duration_seconds=2.5,
+        motion_scale=1.0,
+    )
+    dramatic = resolve_beat_motion_plan(
+        motion=BeatMotionPlan(movement="pan_left", intensity="dramatic"),
+        duration_seconds=2.5,
+        motion_scale=1.0,
+    )
+
+    d_subtle = round(abs(subtle.start_x - subtle.end_x), 3)
+    d_moderate = round(abs(moderate.start_x - moderate.end_x), 3)
+    d_dramatic = round(abs(dramatic.start_x - dramatic.end_x), 3)
+
+    assert d_subtle == 0.030
+    assert d_moderate == 0.050
+    assert d_dramatic == 0.080
+    assert d_subtle < d_moderate < d_dramatic
+
+
+def test_resolve_beat_motion_plan_short_duration_damping():
+    """Verify duration < 2.0s damps pan delta to preserve comfortable motion velocity."""
+    normal = resolve_beat_motion_plan(
+        motion=BeatMotionPlan(movement="pan_left", intensity="moderate"),
+        duration_seconds=2.5,
+        motion_scale=1.0,
+    )
+    short = resolve_beat_motion_plan(
+        motion=BeatMotionPlan(movement="pan_left", intensity="moderate"),
+        duration_seconds=1.0,
+        motion_scale=1.0,
+    )
+
+    d_normal = round(abs(normal.start_x - normal.end_x), 3)
+    d_short = round(abs(short.start_x - short.end_x), 3)
+
+    assert d_normal == 0.050
+    assert d_short == 0.025  # 0.05 * (1.0 / 2.0) = 0.025
+    assert d_short < d_normal
+
+
+def test_resolve_beat_motion_plan_zero_motion_scale_zero_displacement():
+    """Verify motion_scale = 0.0 produces zero translation delta and scale = 1.0."""
+    plan = resolve_beat_motion_plan(
+        motion=BeatMotionPlan(movement="pan_left", intensity="dramatic"),
+        duration_seconds=2.5,
+        motion_scale=0.0,
+    )
+    assert plan.start_x == plan.end_x == plan.focal_x
+    assert plan.start_y == plan.end_y == plan.focal_y
+    assert plan.start_scale == plan.end_scale == 1.00

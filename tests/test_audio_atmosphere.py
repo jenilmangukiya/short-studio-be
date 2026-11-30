@@ -367,7 +367,7 @@ def test_render_step_with_background_music_integration(tmp_path, monkeypatch):
                         "index": 1,
                         "shot_type": "medium",
                         "visual_beats": [
-                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in"}}
+                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in", "intensity": "subtle"}}
                         ],
                     }
                 ]

@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from app.config import settings
+from app.schemas import BeatMotionPlan
 from app.steps.images import generate_images_step, PipelineError as ImagesPipelineError
 from app.steps.prompt_compose import compose_final_prompt
 from app.steps.storyboard import (
@@ -53,6 +54,7 @@ def test_phase1e_single_beat_scene_valid():
                 focal_point="colossal ash plume towering into sky",
                 visual_technique="cinematic_illustration",
                 image_strategy="new_image",
+                motion=BeatMotionPlan(movement="push_in", intensity="subtle"),
             )
         ],
     )
@@ -86,6 +88,7 @@ def test_phase1e_multi_beat_scene_partitioning():
                 focal_point="thick atmospheric sulfur veil",
                 visual_technique="cinematic_illustration",
                 image_strategy="new_image",
+                motion=BeatMotionPlan(movement="push_in", intensity="subtle"),
             ),
             VisualBeat(
                 id="beat_1_2",

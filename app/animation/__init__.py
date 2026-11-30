@@ -8,7 +8,6 @@ from .crop import (
 )
 from .planner import resolve_beat_motion_plan
 from .renderer import (
-    build_fallback_ken_burns_filter,
     build_ffmpeg_zoompan_filter,
 )
 from .types import (
@@ -34,7 +33,6 @@ __all__ = [
     "SUBTITLE_SAFETY_MAX_Y",
     "TARGET_ASPECT_RATIO",
     "analyze_image_composition",
-    "build_fallback_ken_burns_filter",
     "build_ffmpeg_zoompan_filter",
     "calculate_portrait_crop",
     "resolve_beat_motion_plan",

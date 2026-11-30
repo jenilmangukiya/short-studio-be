@@ -274,17 +274,17 @@ def test_resolve_beat_image_explicit_source_image_id(tmp_path):
 
 def test_beat_canonical_motion_resolution():
     """Verify visual beat canonical motion resolution for push_in, pull_out, and static."""
-    plan_push = resolve_beat_motion_plan(BeatMotionPlan(movement="push_in"), duration_seconds=2.5)
+    plan_push = resolve_beat_motion_plan(BeatMotionPlan(movement="push_in", intensity="subtle"), duration_seconds=2.5)
     assert plan_push.animation_type == "push_in"
     assert plan_push.start_scale == 1.000
     assert plan_push.end_scale == 1.050
 
-    plan_pull = resolve_beat_motion_plan(BeatMotionPlan(movement="pull_out"), duration_seconds=2.5)
+    plan_pull = resolve_beat_motion_plan(BeatMotionPlan(movement="pull_out", intensity="subtle"), duration_seconds=2.5)
     assert plan_pull.animation_type == "pull_out"
     assert plan_pull.start_scale == 1.050
     assert plan_pull.end_scale == 1.000
 
-    plan_static = resolve_beat_motion_plan(BeatMotionPlan(movement="static"), duration_seconds=2.5)
+    plan_static = resolve_beat_motion_plan(BeatMotionPlan(movement="static", intensity="subtle"), duration_seconds=2.5)
     assert plan_static.animation_type == "static"
     assert plan_static.start_scale == 1.000
     assert plan_static.end_scale == 1.000
@@ -324,12 +324,14 @@ def test_end_to_end_render_with_visual_beats(tmp_path, monkeypatch):
                                 "order": 1,
                                 "shot_type": "wide",
                                 "visual_description": "Full view of setup",
+                                "motion": {"movement": "push_in", "intensity": "subtle"},
                             },
                             {
                                 "id": "beat_1_2",
                                 "order": 2,
                                 "shot_type": "medium",
                                 "visual_description": "Closer view of device",
+                                "motion": {"movement": "pull_out", "intensity": "subtle"},
                             },
                         ],
                     }
@@ -414,8 +416,8 @@ def test_end_to_end_render_mixed_scenes_beats_and_legacy(tmp_path, monkeypatch):
                         "index": 1,
                         "shot_type": "wide",
                         "visual_beats": [
-                            {"id": "b1_1", "order": 1, "shot_type": "wide", "motion": {"movement": "push_in"}},
-                            {"id": "b1_2", "order": 2, "shot_type": "medium", "motion": {"movement": "pull_out"}},
+                            {"id": "b1_1", "order": 1, "shot_type": "wide", "motion": {"movement": "push_in", "intensity": "subtle"}},
+                            {"id": "b1_2", "order": 2, "shot_type": "medium", "motion": {"movement": "pull_out", "intensity": "subtle"}},
                         ],
                     },
                     {
@@ -557,7 +559,7 @@ def test_render_audio_matching_frame_boundary(tmp_path, monkeypatch):
                         "index": 1,
                         "shot_type": "wide",
                         "visual_beats": [
-                            {"id": "b1", "order": 1, "start_time": 0.0, "end_time": 0.6},
+                            {"id": "b1", "order": 1, "start_time": 0.0, "end_time": 0.6, "motion": {"movement": "push_in", "intensity": "subtle"}},
                         ],
                     }
                 ]
@@ -618,7 +620,7 @@ def test_render_audio_above_frame_boundary(tmp_path, monkeypatch):
                         "index": 1,
                         "shot_type": "wide",
                         "visual_beats": [
-                            {"id": "b1", "order": 1, "shot_type": "wide", "motion": {"movement": "push_in"}}
+                            {"id": "b1", "order": 1, "shot_type": "wide", "motion": {"movement": "push_in", "intensity": "subtle"}}
                         ],
                     }
                 ]
@@ -679,7 +681,7 @@ def test_render_audio_below_frame_boundary(tmp_path, monkeypatch):
                         "index": 1,
                         "shot_type": "wide",
                         "visual_beats": [
-                            {"id": "b1", "order": 1, "shot_type": "wide", "motion": {"movement": "push_in"}}
+                            {"id": "b1", "order": 1, "shot_type": "wide", "motion": {"movement": "push_in", "intensity": "subtle"}}
                         ],
                     }
                 ]
@@ -763,7 +765,7 @@ def test_render_final_audio_content_not_truncated(tmp_path, monkeypatch):
                         "index": 1,
                         "shot_type": "wide",
                         "visual_beats": [
-                            {"id": "b1", "order": 1, "shot_type": "wide", "motion": {"movement": "push_in"}}
+                            {"id": "b1", "order": 1, "shot_type": "wide", "motion": {"movement": "push_in", "intensity": "subtle"}}
                         ],
                     }
                 ]
@@ -1339,7 +1341,7 @@ def test_render_beat_explicit_static_honored(tmp_path, monkeypatch):
             "narration_text": "A static diagram shot.",
             "shot_type": "medium",
             "image_strategy": "new_image",
-            "motion": {"movement": "static"},
+            "motion": {"movement": "static", "intensity": "subtle"},
         }
     ]
     vo_beats = [
@@ -1402,14 +1404,14 @@ def test_render_alternating_zoom_directions_across_scenes(tmp_path, monkeypatch)
                         "index": 1,
                         "shot_type": "medium",
                         "visual_beats": [
-                            {"id": "b1_1", "order": 1, "shot_type": "medium", "motion": {"movement": "push_in"}}
+                            {"id": "b1_1", "order": 1, "shot_type": "medium", "motion": {"movement": "push_in", "intensity": "subtle"}}
                         ],
                     },
                     {
                         "index": 2,
                         "shot_type": "medium",
                         "visual_beats": [
-                            {"id": "b2_1", "order": 1, "shot_type": "medium", "motion": {"movement": "pull_out"}}
+                            {"id": "b2_1", "order": 1, "shot_type": "medium", "motion": {"movement": "pull_out", "intensity": "subtle"}}
                         ],
                     },
                 ]
@@ -1475,7 +1477,7 @@ def test_render_cross_scene_reuse_receives_active_movement(tmp_path, monkeypatch
                         "index": 1,
                         "shot_type": "medium",
                         "visual_beats": [
-                            {"id": "b1_1", "order": 1, "shot_type": "medium", "motion": {"movement": "push_in"}}
+                            {"id": "b1_1", "order": 1, "shot_type": "medium", "motion": {"movement": "push_in", "intensity": "subtle"}}
                         ],
                     },
                     {
@@ -1488,7 +1490,7 @@ def test_render_cross_scene_reuse_receives_active_movement(tmp_path, monkeypatch
                                 "shot_type": "medium",
                                 "image_strategy": "reuse_previous_image",
                                 "source_image_id": "1",
-                                "motion": {"movement": "pull_out"},
+                                "motion": {"movement": "pull_out", "intensity": "subtle"},
                             }
                         ],
                     },

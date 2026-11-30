@@ -18,7 +18,6 @@ from app.animation.planner import (
     resolve_beat_motion_plan,
 )
 from app.animation.renderer import (
-    build_fallback_ken_burns_filter,
     build_ffmpeg_zoompan_filter,
 )
 from app.animation.types import (
@@ -222,32 +221,26 @@ def test_resolve_beat_motion_plan_push_in_default():
 
 def test_resolve_beat_motion_plan_diagram_static():
     """Verify static movement or diagram shot type locks zoom to 1.00."""
-    motion = BeatMotionPlan(movement="static")
+    motion = BeatMotionPlan(movement="static", intensity="subtle")
     plan = resolve_beat_motion_plan(motion=motion, duration_seconds=3.0)
     assert plan.animation_type == "static"
     assert plan.start_scale == 1.00
     assert plan.end_scale == 1.00
 
-    plan_default_diagram = resolve_beat_motion_plan(
-        motion=None,
-        default_shot_type="diagram",
-        duration_seconds=3.0,
-    )
-    assert plan_default_diagram.animation_type == "static"
-    assert plan_default_diagram.start_scale == 1.00
-    assert plan_default_diagram.end_scale == 1.00
-
-
-def test_resolve_beat_motion_plan_cutaway_static():
-    """Verify cutaway shot type without explicit motion uses static hold."""
-    plan = resolve_beat_motion_plan(
-        motion=None,
-        default_shot_type="cutaway",
-        duration_seconds=3.5,
-    )
-    assert plan.animation_type == "static"
-    assert plan.start_scale == 1.00
-    assert plan.end_scale == 1.00
+def test_resolve_beat_motion_plan_rejects_none_motion():
+    """Verify resolve_beat_motion_plan fails closed when motion is None (silent defaults removed)."""
+    with pytest.raises(ValueError, match="motion plan is required"):
+        resolve_beat_motion_plan(
+            motion=None,
+            default_shot_type="diagram",
+            duration_seconds=3.0,
+        )
+    with pytest.raises(ValueError, match="motion plan is required"):
+        resolve_beat_motion_plan(
+            motion=None,
+            default_shot_type="cutaway",
+            duration_seconds=3.5,
+        )
 
 
 def test_resolve_beat_motion_plan_all_movements():
@@ -275,43 +268,16 @@ def test_resolve_beat_motion_plan_motion_scale():
 # ---------------------------------------------------------------------------
 
 
-def test_build_fallback_ken_burns_filter_smoothstep():
-    """Verify safe fallback filter compiles valid FFmpeg expressions with smoothstep easing."""
-    z, x, y, fc = build_fallback_ken_burns_filter(
-        shot_type="wide",
-        scene_idx=1,
-        scene_dur=2.0,
-        target_fps=30,
-        target_width=1080,
-        target_height=1920,
-    )
-    assert "zoompan" in fc
-    # 2x lanczos oversampling + 4:4:4 zoompan output eliminates sub-pixel shake
-    assert "scale=2160:3840" in fc
-    assert "flags=lanczos" in fc
-    assert fc.endswith("format=yuv444p")
-    assert "s=1080x1920" in fc
-    assert "fps=30" in fc
-    # Verify smoothstep Hermite formula is present in zoom expression
-    assert "(on/60)*(on/60)*(3-2*(on/60))" in z
-    # Verify Phase 1 horizontal and vertical centering
-    assert x == "iw/2-(iw/zoom/2)+0.5"
-    assert "0.42" in y
-
-
-def test_build_ffmpeg_zoompan_filter_none_input_fallback():
-    """Verify None plan safely uses fallback without raising an exception."""
-    z, x, y, fc, meta = build_ffmpeg_zoompan_filter(
-        plan=None,
-        scene_dur=2.0,
-        target_fps=30,
-        target_width=1080,
-        target_height=1920,
-        fallback_shot_type="close-up",
-        fallback_scene_idx=2,
-    )
-    assert meta["animation_type"] == "fallback-ken-burns"
-    assert "zoompan=" in fc
+def test_build_ffmpeg_zoompan_filter_none_input_rejected():
+    """Verify None plan fails closed with ValueError (fallback Ken Burns removed)."""
+    with pytest.raises(ValueError, match="AnimationPlan is required"):
+        build_ffmpeg_zoompan_filter(
+            plan=None,
+            scene_dur=2.0,
+            target_fps=30,
+            target_width=1080,
+            target_height=1920,
+        )
 
 
 def test_build_ffmpeg_zoompan_filter_smooth_zoom_in():
@@ -411,7 +377,7 @@ def test_planner_zoom_locks_position_and_static_locks_scale(tmp_path):
     assert zoom.end_scale > zoom.start_scale
 
     static = resolve_beat_motion_plan(
-        motion=BeatMotionPlan(movement="static"),
+        motion=BeatMotionPlan(movement="static", intensity="subtle"),
         duration_seconds=3.0,
     )
     assert static.start_scale == static.end_scale == 1.0
@@ -421,7 +387,7 @@ def test_planner_centroid_deadzone_snaps_near_center(tmp_path):
     """Near-centered subjects snap to the exact default anchor (no micro-offset jitter)."""
     img = _write_centered_image(tmp_path / "center.png")
     plan = resolve_beat_motion_plan(
-        motion=None,
+        motion=BeatMotionPlan(movement="push_in", intensity="subtle"),
         default_shot_type="medium",
         duration_seconds=3.0,
     )
@@ -447,11 +413,10 @@ def test_renderer_subtle_drift_interpolates_in_bounds():
         plan=plan, scene_dur=3.0, target_fps=30, target_width=1080, target_height=1920
     )
     assert meta["animation_type"] in ("drift", "subtle-drift")
-    assert "(iw-trunc(iw/zoom))*(0.460+(+0.080)*" in x_expr
+    assert "iw*(0.460+(+0.080)*" in x_expr
     assert "clip(" in x_expr and "iw-iw/zoom" in x_expr
-    # Legacy out-of-bounds formula is gone
-    assert "*iw)-(iw/zoom/2)" not in x_expr
-    assert "(ih-trunc(ih/zoom))*0.420" in y_expr
+    assert "-(iw/(2*zoom))" in x_expr
+    assert "ih*0.420-(ih/(2*zoom))" in y_expr
 
 
 @pytest.mark.parametrize("anim", ["zoom-in", "zoom-out"])

@@ -413,14 +413,14 @@ def test_storyboard_edit_and_approve_narration_protection(db_session: Session, t
                 "scene_index": 1,
                 "narration": "In 1872, the Mary Celeste set sail.",
                 "visual_beats": [
-                    {"id": "b1", "order": 1, "narration_text": "In 1872, the Mary Celeste set sail.", "image_prompt": "Port of New York"}
+                    {"id": "b1", "order": 1, "narration_text": "In 1872, the Mary Celeste set sail.", "image_prompt": "Port of New York", "motion": {"movement": "push_in", "intensity": "subtle"}}
                 ]
             },
             {
                 "scene_index": 2,
                 "narration": "Days later, she was found drifting silently.",
                 "visual_beats": [
-                    {"id": "b2", "order": 1, "narration_text": "Days later, she was found drifting silently.", "image_prompt": "Atlantic Ocean"}
+                    {"id": "b2", "order": 1, "narration_text": "Days later, she was found drifting silently.", "image_prompt": "Atlantic Ocean", "motion": {"movement": "pull_out", "intensity": "subtle"}}
                 ]
             }
         ]
@@ -434,14 +434,14 @@ def test_storyboard_edit_and_approve_narration_protection(db_session: Session, t
                 "scene_index": 1,
                 "narration": "In 1872, an alien abduction happened.",  # Tampered!
                 "visual_beats": [
-                    {"id": "b1", "order": 1, "narration_text": "In 1872, an alien abduction happened.", "image_prompt": "UFO"}
+                    {"id": "b1", "order": 1, "narration_text": "In 1872, an alien abduction happened.", "image_prompt": "UFO", "motion": {"movement": "push_in", "intensity": "subtle"}}
                 ]
             },
             {
                 "scene_index": 2,
                 "narration": "Days later, she was found drifting silently.",
                 "visual_beats": [
-                    {"id": "b2", "order": 1, "narration_text": "Days later, she was found drifting silently.", "image_prompt": "Atlantic Ocean"}
+                    {"id": "b2", "order": 1, "narration_text": "Days later, she was found drifting silently.", "image_prompt": "Atlantic Ocean", "motion": {"movement": "pull_out", "intensity": "subtle"}}
                 ]
             }
         ]
@@ -461,7 +461,7 @@ def test_storyboard_edit_and_approve_narration_protection(db_session: Session, t
                 "scene_index": 2,
                 "narration": "Days later, she was found drifting silently.",
                 "visual_beats": [
-                    {"id": "b2", "order": 1, "narration_text": "Days later, she was found drifting silently.", "image_prompt": "Atlantic Ocean"}
+                    {"id": "b2", "order": 1, "narration_text": "Days later, she was found drifting silently.", "image_prompt": "Atlantic Ocean", "motion": {"movement": "pull_out", "intensity": "subtle"}}
                 ]
             }
         ]
@@ -476,14 +476,14 @@ def test_storyboard_edit_and_approve_narration_protection(db_session: Session, t
                 "scene_index": 1,
                 "narration": "In 1872, the Mary Celeste set sail.",
                 "visual_beats": [
-                    {"id": "b1", "order": 1, "narration_text": "In 1872, the Mary Celeste set sail.", "image_prompt": "Updated New York port prompt"}
+                    {"id": "b1", "order": 1, "narration_text": "In 1872, the Mary Celeste set sail.", "image_prompt": "Updated New York port prompt", "motion": {"movement": "push_in", "intensity": "subtle"}}
                 ]
             },
             {
                 "scene_index": 2,
                 "narration": "Days later, she was found drifting silently.",
                 "visual_beats": [
-                    {"id": "b2", "order": 1, "narration_text": "Days later, she was found drifting silently.", "image_prompt": "Atlantic Ocean"}
+                    {"id": "b2", "order": 1, "narration_text": "Days later, she was found drifting silently.", "image_prompt": "Atlantic Ocean", "motion": {"movement": "pull_out", "intensity": "subtle"}}
                 ]
             }
         ]

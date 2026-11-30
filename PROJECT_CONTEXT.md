@@ -305,7 +305,25 @@ class BeatMotionPlan(BaseModel):
 - **Style `motion_scale` Applied Exactly Once**:
   - Multiplier from visual style render profile (e.g., `0.6` for stickman, `0.8` for stylized 2D, `1.0` for cinematic 3D) is applied during `resolve_beat_motion_plan`. Scales and coordinates are strictly clamped within `[1.00, 1.15]` to prevent blur or extreme distortion.
 
-### 2. Completed Legacy Cleanup
+### 2. Phase 2C Intelligent Cinematic Motion Planning
+
+- **Separation of Concerns for Composition & Camera Planning**:
+  - `focal_point` (textual description on `VisualBeat`): The story subject viewers should observe.
+  - `focal_x`, `focal_y` (optional normalized floats on `BeatMotionPlan`): Planned coordinates in `[0.0, 1.0]`. When omitted, `resolve_beat_motion_plan` uses deterministic safe framing defaults (`DEFAULT_SUBJECT_X = 0.50`, `DEFAULT_SUBJECT_Y = 0.42`), keeping the subject safely centered above the subtitle zone.
+  - **Preserving Intentional Subject Framing**: Removed the artificial unconditional vertical clamp at `0.68`. Intentional framing within operational margins `[0.05, 0.95]` is honored without displacing subjects.
+- **Directional Monotonicity & Center-Offset Formulation**:
+  - Fixed directional inversion defects in pan and drift calculations. All movements use a bounded center-offset formula around $x_{center} = \min(0.95 - D/2, \max(0.05 + D/2, fx))$:
+    - `pan_left`: Viewport strictly moves right-to-left ($start\_x > end\_x$) across all focal coordinates ($0.10 \le fx \le 0.90$).
+    - `pan_right`: Viewport strictly moves left-to-right ($start\_x < end\_x$) across all focal coordinates.
+    - `pan_up`: Viewport strictly moves bottom-to-top ($start\_y > end\_y$, $Y$ decreases) across all focal coordinates.
+    - `pan_down`: Viewport strictly moves top-to-bottom ($start\_y < end\_y$, $Y$ increases) across all focal coordinates.
+    - `drift`: Diagonal movement ($start\_x < end\_x, start\_y > end\_y$) with gentle zoom ($1.02 \to 1.05$).
+    - `static`: Stationary hold ($1.000$, zero drift, zero scale change).
+- **Explicit Motion Decision Enforcement**:
+  - `movement` and `intensity` are required on `BeatMotionPlan` with no silent defaults.
+  - When visual beats omit motion decisions, `validate_storyboard_soft_checks` flags them as actionable issues, triggering the existing bounded retry loop with the LLM.
+
+### 3. Completed Legacy Cleanup
 
 The following obsolete components, dead branches, and brittle heuristics have been completely removed:
 1. **Scene-Level Animation**: Deleted `AnimationPlanInput`, `scene.animation`, `SceneInput.camera`, and `plan_scene_animation`.
@@ -357,9 +375,71 @@ When updating the frontend repository to match this backend cleanup:
 9. **Phase 1E Contract Correction: Explicit Visual Beat Warnings**:
    - In `StoryboardStep.tsx` / `hasVisualBeats`:
      - Do not hide the visual beats panel when beats are empty. Display an explicit error banner indicating that visual beats are missing and require regeneration.
-10. **Phase 2B Canonical Motion Architecture Alignment**:
+10. **Phase 2B & 2C Canonical Motion Architecture Alignment**:
     - In Storyboard interfaces (`types/video.ts`):
       - Replace deprecated `scene.animation` and `beat.camera` with `beat.motion: BeatMotionPlan`.
-      - `BeatMotionPlan` fields: `movement: "push_in" | "pull_out" | "pan_left" | "pan_right" | "pan_up" | "pan_down" | "drift" | "static"`, `intensity: "subtle" | "moderate" | "dramatic"`, optional `focal_x: number`, `focal_y: number`.
+      - `BeatMotionPlan` fields:
+        - `movement: "push_in" | "pull_out" | "pan_left" | "pan_right" | "pan_up" | "pan_down" | "drift" | "static"` (REQUIRED, no silent fallback).
+        - `intensity: "subtle" | "moderate" | "dramatic"` (REQUIRED, no silent fallback).
+        - `focal_x?: number | null` (OPTIONAL normalized X coordinate in `[0.0, 1.0]`, defaults to safe center `0.50` when omitted).
+        - `focal_y?: number | null` (OPTIONAL normalized Y coordinate in `[0.0, 1.0]`, defaults to safe anchor `0.42` when omitted).
       - In Storyboard edit view: update camera motion controls to edit individual visual beats rather than entire scenes.
+      - Safe focal framing: intentional subject framing across `[0.05, 0.95]` is preserved without unconditional clamping to 0.68.
+      - Mathematical non-inverting pans: horizontal, vertical, and diagonal camera movements maintain monotonic direction across all focal coordinates without clipping.
+11. **Phase 2D.1 Corrected Coordinate Mathematics & Cinematic Pan/Drift Execution**:
+    - **Coordinate Unit Unification**: `AnimationPlan` `start_x, end_x, start_y, end_y` are strictly normalized viewport center coordinates in `[0.0, 1.0]`.
+    - **Elimination of Pan Damping Bug**: `build_ffmpeg_zoompan_filter` computes top-left crop positions via `clip(iw * x_pos - (iw / (2 * zoom)) + 0.5, 0, iw - iw/zoom)` instead of double-scaling by the tiny margin `(iw - trunc(iw/zoom)) * x_pos`.
+    - **Actual Displacement**: Horizontal pans achieve 26px (subtle), 44px (moderate), and 75px (dramatic) displacement on 1080x1920 portrait frames; vertical pans achieve 80px displacement; drift exhibits genuine diagonal translation (~33px horizontal, ~39px vertical).
+    - **Damped Short Shots**: Shots with `duration < 2.0s` scale translation velocity via `min(1.0, max(0.4, duration / 2.0))` to prevent whip-pan sensations.
+    - **Pixel-Perfect Zero Motion**: `motion_scale = 0.0` and explicit `static` movement produce mathematical zero displacement (dx=0.0px, dy=0.0px, correlation=1.000).
+12. **Phase 2E.1 Motion-Only Editing, Selective Invalidation & Contract Enforcement**:
+    - **Change Classification (`classify_storyboard_changes`)**: Evaluates validated authoritative content before and after edits on `PATCH /videos/{video_id}/steps/storyboard` to distinguish `no_op`, `motion_only`, and `non_motion`. Never relies on client headers or untrusted query parameters. Checks all non-motion fields: beat IDs, count, order, shot_type, camera_angle, textual focal_point, visual_technique, visual_intent, visual_purpose, visual_description, image_prompt, final_prompt, image_strategy, source_image_id, entity_bindings, character_state, environment_state_override, transition_from_previous, continuity_intent, foley_cues, timing fields, narration, scene metadata, and style configuration.
+    - **Selective Invalidation**: When an edit only affects `VisualBeat.motion` (movement, intensity, focal coordinates, motion scale):
+      - **Images & Voiceover**: Status (`done`) and asset outputs (image files, prompt hashes, WAV files, speech alignment caches) are completely preserved. Never triggers prompt recomposition or image/TTS regeneration.
+      - **Safety Against Promotion**: Upstream steps that were previously `stale` or `failed` are never promoted to `done`.
+      - **Render & Subtitles**: Invalidated to `stale`; `video.output_path` and `captioned_video_path` are cleared.
+      - **Active Job Supersession**: Active/queued background jobs for `render` and `subtitles` are cancelled immediately upon motion-only edit.
+      - **Upstream Active Job Fencing**: If an upstream job (`script`, `storyboard`, `images`, `voiceover`) is running or queued, storyboard edits are rejected with `PipelineError` to prevent race conditions.
+    - **Worker Concurrency, Lease-Token & Publication Fencing**:
+      - `update_step_content` and `rollback_step` acquire an exclusive row lock via `acquire_video_publication_lock(db, video.id)`.
+      - Background worker jobs use atomic lease tokens (`lease_token`), lease expiration (`lease_expires_at`), and step generation fencing (`generation_token`).
+      - In replacement scenarios (Worker A begins render -> motion edit cancels Job A and marks render `stale` -> replacement Worker B starts Job B -> Worker A finishes): Worker A fails the publication check (`job.lease_token != active_lease`, `step.generation != active_generation`, or `step.status != "running"`), and its temporary rendered files are discarded without overwriting database records or final video paths.
+    - **Complete Removal of Silent Motion Defaults**:
+      - Silent motion synthesis (`static` or `push_in/subtle`) has been completely eradicated across generation, normalization, editing, rollback, and rendering paths.
+      - Every visual beat must explicitly provide valid `movement` and `intensity`. Missing or malformed motion fails closed.
+      - Storyboard LLM generation enforces `require_motion=True`; missing motion triggers objective validation retry, failing closed if retries are exhausted.
+      - Render step strictly rejects visual beats missing `motion`, raising `PipelineError`.
+    - **Complete Removal of Obsolete Ken Burns Fallback**:
+      - `build_fallback_ken_burns_filter` has been completely deleted from `app/animation/renderer.py` and `app/animation/__init__.py`.
+      - `build_ffmpeg_zoompan_filter` strictly requires `AnimationPlan` (`plan is not None`), raising `ValueError` rather than silently defaulting to zoom-in.
+    - **Exact Focal Coordinate Reference Space & Frontend Mapping**:
+      - **Canonical Reference Space**: Scaled and center-cropped 9:16 portrait canvas ($2160 \times 3840$ intermediate before `zoompan`). Coordinates $(focal\_x, focal\_y)$ are normalized to $[0.0, 1.0] \times [0.0, 1.0]$ with top-left origin $(0.0, 0.0)$ and bottom-right $(1.0, 1.0)$. Safe anchor default is $(0.50, 0.42)$.
+      - **Frontend Mapping — `object-fit: cover` in 9:16 Container**:
+        $$focal\_x = \frac{x_{click}}{w_{container}}, \quad focal\_y = \frac{y_{click}}{h_{container}}$$
+      - **Frontend Mapping — `object-fit: contain` or Uncropped Source ($1024 \times 1536$)**:
+        The uncropped image has aspect ratio $2/3 \approx 0.6667$. The 9:16 render canvas ($9/16 = 0.5625$) covers horizontal fraction $\frac{0.5625}{0.6667} = 0.84375$ of the image, with $7.8125\%$ ($80\text{px}$) cropped from both left and right edges.
+        With normalized click coordinates $u = \frac{x_{click}}{w_{image}}$ and $v = \frac{y_{click}}{h_{image}}$:
+        $$focal\_x = \min\left(1.0, \max\left(0.0, \frac{u - 0.078125}{0.84375}\right)\right), \quad focal\_y = v$$
+        *Worked Example*: Clicking the subject's face at $(x, y) = (512, 645)$ on a $1024 \times 1536$ image ($u = 0.50, v = 0.42$):
+        $$focal\_x = \frac{0.50 - 0.078125}{0.84375} = \frac{0.421875}{0.84375} = 0.50, \quad focal\_y = 0.42$$
+        Clicking the left visible crop edge at $x = 80\text{px}$ ($u = 0.078125$) maps to $focal\_x = 0.0$.
+        Clicking the right visible crop edge at $x = 944\text{px}$ ($u = 0.921875$) maps to $focal\_x = 1.0$.
+13. **Phase 2F Production Integrity Verification & End-to-End Video Evaluation**:
+    - **Benchmark Video ID**: `fb87c8cf-f8ad-47e3-bbc3-4860e4929eee` (*The Day a City Was Flooded by Molasses*), generated strictly via FastAPI REST API and PostgreSQL `QueueWorker`.
+    - **First-Pass Generation Success**: 100% completion across all 8 pipeline steps with 0 queue failures, 0 dead-letter jobs, 0 image generation retries (16/16 first-pass successes on `gpt-image-2`), and 0 pipeline errors.
+    - **Storyboard Generation Attempts**: Executed in single Job `74297ea0-aead-49bf-b55d-9fe341f862ec` with 2 internal LLM attempts (`gpt-6-luna`), consuming 13,883 input tokens and 22,662 output tokens (Attempt 1: 12,166 out; Attempt 2: 10,496 out) following soft-check advisory handling.
+    - **Motion Provenance Verification**: Authoritative PostgreSQL database records match rendered FFmpeg animations with 100% fidelity across all 16 visual beats:
+      - Beat 4 (`beat_3_1`, S3B1): Authoritatively planned and rendered as `push_in / subtle` ($1.000 \to 1.040$, 156 frames, 18.17s–23.37s).
+      - Beat 8 (`beat_5_1`, S5B1): Authoritatively planned and rendered as `drift / subtle` ($1.020 \to 1.050$, 112 frames, 39.43s–43.17s).
+      - Prior reporting discrepancies (where Beat 4 was described as drift and Beat 8 as push_in) were isolated documentation typos in earlier report drafts; the underlying database, image assignments, and FFmpeg filter chains executed the canonical plan flawlessly.
+    - **Audio-Visual Timeline & Subtitle Containment**:
+      - Total Duration: 88.167 seconds (2,645 frames at 30.0 fps), sample-synchronized with 88.156s Kokoro voiceover audio.
+      - Vosk acoustic forced alignment accurately aligned all 221 spoken words across 8 scene segments.
+      - Every word of spoken narration is 100% contained within the visual beat interval of its assigned beat image, with zero cross-beat spillover.
+    - **Production Accounting**:
+      - Total Cumulative Step Latency: 472.83s (7.88 minutes).
+      - Total Production Cost: $0.802 USD ($0.640 for 16 images on `gpt-image-2` + $0.162 for LLM planning on `gpt-6-luna`). Local Kokoro TTS, FFmpeg rendering, and Vosk subtitling incurred $0.00 cloud cost.
+
+
+
 

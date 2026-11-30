@@ -27,7 +27,7 @@ import pytest
 
 from app.animation.crop import calculate_portrait_crop
 from app.animation.planner import resolve_beat_motion_plan
-from app.animation.renderer import build_fallback_ken_burns_filter, build_ffmpeg_zoompan_filter
+from app.animation.renderer import build_ffmpeg_zoompan_filter
 from app.animation.types import AnimationPlan
 from app.schemas import BeatMotionPlan
 from app.config import settings
@@ -135,7 +135,7 @@ def test_planner_static_beats_remain_static_across_all_styles():
     """Verify diagram and schematic beats remain static (1.000 -> 1.000) for every motion scale."""
     for ms in [0.0, 0.6, 0.8, 1.0, 1.5, 2.0]:
         plan = resolve_beat_motion_plan(
-            motion=BeatMotionPlan(movement="static"),
+            motion=BeatMotionPlan(movement="static", intensity="subtle"),
             duration_seconds=3.0,
             motion_scale=ms,
         )
@@ -233,17 +233,16 @@ def test_renderer_compiles_exact_plan_without_double_scaling():
     assert "+0.030" in z_expr
 
 
-def test_fallback_ken_burns_retains_constant_delta():
-    """Verify emergency fallback Ken Burns filter retains constant 0.050 delta."""
-    z_expr, x_expr, y_expr, fc = build_fallback_ken_burns_filter(
-        shot_type="medium",
-        scene_idx=1,
-        scene_dur=3.0,
-        target_fps=30,
-        target_width=1080,
-        target_height=1920,
-    )
-    assert "1.0+0.050" in z_expr
+def test_build_ffmpeg_zoompan_filter_rejects_none_plan():
+    """Verify build_ffmpeg_zoompan_filter fails closed when plan is None (fallback removed)."""
+    with pytest.raises(ValueError, match="AnimationPlan is required"):
+        build_ffmpeg_zoompan_filter(
+            plan=None,
+            scene_dur=3.0,
+            target_fps=30,
+            target_width=1080,
+            target_height=1920,
+        )
 
 
 # ==============================================================================

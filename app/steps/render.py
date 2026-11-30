@@ -929,12 +929,16 @@ def generate_render_step(
 
                 beat_shot_type = str(beat.get("shot_type") or sc_meta.get("shot_type") or "medium").lower().strip()
                 motion_raw = beat.get("motion")
-                if motion_raw:
+                if not motion_raw:
+                    raise PipelineError(
+                        f"Scene {idx} visual beat {b_id} is missing required 'motion' plan. Cannot render video."
+                    )
+                try:
                     beat_motion = BeatMotionPlan.model_validate(motion_raw)
-                elif beat_shot_type in ("diagram", "schematic", "blueprint", "cutaway") or b_dur < 1.8:
-                    beat_motion = BeatMotionPlan(movement="static")
-                else:
-                    beat_motion = BeatMotionPlan(movement="push_in")
+                except Exception as e:
+                    raise PipelineError(
+                        f"Scene {idx} visual beat {b_id} has invalid motion plan: {e}"
+                    ) from e
 
                 anim_plan = resolve_beat_motion_plan(
                     motion=beat_motion,

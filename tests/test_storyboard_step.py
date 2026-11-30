@@ -6,6 +6,7 @@ import uuid
 import pytest
 
 from app.config import settings
+from app.schemas import BeatMotionPlan
 from app.pipeline import h_images, h_voiceover
 from app.steps.prompt_compose import (
     COMPOSITION_RULES,
@@ -104,6 +105,7 @@ def _make_valid_scenes(script_narration: str, count: int = 8) -> list[SceneInput
                         visual_intent=visual_intent,
                         visual_description=prompt_desc,
                         shot_type=shot_type,
+                        motion=BeatMotionPlan(movement="push_in", intensity="subtle"),
                     )
                 ],
             )
@@ -1198,6 +1200,7 @@ def test_airplane_window_story_progression():
                     camera_angle="high-angle aerial",
                     focal_point="commercial airliner soaring above clouds",
                     visual_technique="cinematic_illustration",
+                    motion=BeatMotionPlan(movement="push_in", intensity="subtle"),
                 )
             ],
         ),
@@ -1216,6 +1219,7 @@ def test_airplane_window_story_progression():
                     camera_angle="exterior 45-degree angle",
                     focal_point="highlighted passenger fuselage window",
                     visual_technique="cinematic_illustration",
+                    motion=BeatMotionPlan(movement="pull_out", intensity="subtle"),
                 )
             ],
         ),
@@ -1234,6 +1238,7 @@ def test_airplane_window_story_progression():
                     camera_angle="extreme close-up 90-degree",
                     focal_point="miniature bleed hole near bottom of acrylic pane",
                     visual_technique="physical_close_up",
+                    motion=BeatMotionPlan(movement="push_in", intensity="subtle"),
                 )
             ],
         ),
@@ -1252,6 +1257,7 @@ def test_airplane_window_story_progression():
                     camera_angle="passenger-perspective eye-level",
                     focal_point="cabin window frame and outside sky",
                     visual_technique="cinematic_illustration",
+                    motion=BeatMotionPlan(movement="pan_left", intensity="subtle"),
                 )
             ],
         ),
@@ -1270,6 +1276,7 @@ def test_airplane_window_story_progression():
                     camera_angle="isometric technical cutaway",
                     focal_point="three separate acrylic window panes in exploded view",
                     visual_technique="cutaway",
+                    motion=BeatMotionPlan(movement="static", intensity="subtle"),
                 )
             ],
         ),
@@ -1288,6 +1295,7 @@ def test_airplane_window_story_progression():
                     camera_angle="side cross-section schematic",
                     focal_point="airflow pressure balance arrows through bleed hole",
                     visual_technique="diagram",
+                    motion=BeatMotionPlan(movement="static", intensity="subtle"),
                 )
             ],
         ),
@@ -1306,6 +1314,7 @@ def test_airplane_window_story_progression():
                     camera_angle="low-angle close-up",
                     focal_point="crystal-clear frost-free window pane",
                     visual_technique="cinematic_illustration",
+                    motion=BeatMotionPlan(movement="push_in", intensity="subtle"),
                 )
             ],
         ),
@@ -1324,6 +1333,7 @@ def test_airplane_window_story_progression():
                     camera_angle="wide cinematic horizon",
                     focal_point="passenger aircraft flying into golden sunset",
                     visual_technique="cinematic_illustration",
+                    motion=BeatMotionPlan(movement="pull_out", intensity="subtle"),
                 )
             ],
         ),

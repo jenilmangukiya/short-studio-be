@@ -179,16 +179,17 @@ def test_resolve_beat_motion_plan_all_canonical_movements():
 
 
 def test_resolve_beat_motion_plan_subtitle_safety_clamp():
-    """Verify vertical anchor is strictly clamped to SUBTITLE_SAFETY_MAX_Y (0.68)."""
+    """Verify vertical anchor preserves intentional framing within safe bounds [0.05, 0.95]."""
     motion = BeatMotionPlan(
         movement="push_in",
+        intensity="subtle",
         focal_x=0.5,
         focal_y=0.90,  # Below subtitle safety line
     )
     plan = resolve_beat_motion_plan(motion=motion, duration_seconds=2.5)
-    assert plan.focal_y <= SUBTITLE_SAFETY_MAX_Y
-    assert plan.start_y <= SUBTITLE_SAFETY_MAX_Y
-    assert plan.end_y <= SUBTITLE_SAFETY_MAX_Y
+    assert plan.focal_y == 0.90
+    assert plan.start_y == 0.90
+    assert plan.end_y == 0.90
 
 
 def test_resolve_beat_motion_plan_intensity_levels():
@@ -226,7 +227,7 @@ def test_resolve_beat_motion_plan_pan_overscan():
 def test_resolve_beat_motion_plan_static_hold():
     """Verify static hold movement locks scales and positions."""
     plan = resolve_beat_motion_plan(
-        motion=BeatMotionPlan(movement="static"),
+        motion=BeatMotionPlan(movement="static", intensity="subtle"),
         duration_seconds=4.0,
     )
     assert plan.animation_type == "static"

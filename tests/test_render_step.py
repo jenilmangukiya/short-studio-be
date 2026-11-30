@@ -124,7 +124,7 @@ def test_ffmpeg_subprocess_error_cleanup(tmp_path, monkeypatch):
                     {
                         "index": 1,
                         "visual_beats": [
-                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in"}}
+                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in", "intensity": "subtle"}}
                         ],
                     }
                 ]
@@ -197,7 +197,7 @@ def test_fast_real_render_synthetic_clip(tmp_path, monkeypatch):
                     {
                         "index": 1,
                         "visual_beats": [
-                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in"}}
+                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in", "intensity": "subtle"}}
                         ],
                     }
                 ]
@@ -282,14 +282,14 @@ def test_render_ken_burns_motion_validation(tmp_path, monkeypatch):
                         "index": 1,
                         "shot_type": "wide",
                         "visual_beats": [
-                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in"}}
+                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in", "intensity": "subtle"}}
                         ],
                     },
                     {
                         "index": 2,
                         "shot_type": "close-up",
                         "visual_beats": [
-                            {"id": "beat_2_1", "order": 1, "motion": {"movement": "pull_out"}}
+                            {"id": "beat_2_1", "order": 1, "motion": {"movement": "pull_out", "intensity": "subtle"}}
                         ],
                     },
                 ]
@@ -430,14 +430,14 @@ def test_continuous_audio_rendering_integration(tmp_path, monkeypatch):
                         "index": 1,
                         "shot_type": "wide",
                         "visual_beats": [
-                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in"}}
+                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in", "intensity": "subtle"}}
                         ],
                     },
                     {
                         "index": 2,
                         "shot_type": "close-up",
                         "visual_beats": [
-                            {"id": "beat_2_1", "order": 1, "motion": {"movement": "pull_out"}}
+                            {"id": "beat_2_1", "order": 1, "motion": {"movement": "pull_out", "intensity": "subtle"}}
                         ],
                     },
                 ]
@@ -555,7 +555,7 @@ def test_render_rejects_missing_continuous_audio_in_voiceover_output(
                     {
                         "index": 1,
                         "visual_beats": [
-                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in"}}
+                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in", "intensity": "subtle"}}
                         ],
                     }
                 ]
@@ -593,7 +593,7 @@ def test_continuous_audio_missing_on_disk(tmp_path, monkeypatch):
                     {
                         "index": 1,
                         "visual_beats": [
-                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in"}}
+                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in", "intensity": "subtle"}}
                         ],
                     }
                 ]
@@ -639,7 +639,7 @@ def test_continuous_audio_corrupted_decoding_error(tmp_path, monkeypatch):
                     {
                         "index": 1,
                         "visual_beats": [
-                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in"}}
+                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in", "intensity": "subtle"}}
                         ],
                     }
                 ]
@@ -692,19 +692,19 @@ def test_audio_video_duration_alignment(tmp_path, monkeypatch):
                     {
                         "index": 1,
                         "visual_beats": [
-                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in"}}
+                            {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in", "intensity": "subtle"}}
                         ],
                     },
                     {
                         "index": 2,
                         "visual_beats": [
-                            {"id": "beat_2_1", "order": 1, "motion": {"movement": "pull_out"}}
+                            {"id": "beat_2_1", "order": 1, "motion": {"movement": "pull_out", "intensity": "subtle"}}
                         ],
                     },
                     {
                         "index": 3,
                         "visual_beats": [
-                            {"id": "beat_3_1", "order": 1, "motion": {"movement": "push_in"}}
+                            {"id": "beat_3_1", "order": 1, "motion": {"movement": "push_in", "intensity": "subtle"}}
                         ],
                     },
                 ]
