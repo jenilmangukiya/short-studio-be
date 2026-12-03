@@ -27,15 +27,39 @@ from app.animation import (
     resolve_beat_motion_plan,
 )
 from app.animation.crop import calculate_portrait_crop
+from app.audio.catalog import AudioLibraryCatalog
+from app.audio.inspector import compute_file_checksum, measure_stereo_audio
+from app.audio.mixer import (
+    AudioMixConfig,
+    AudioMixer,
+    build_non_mixed_executed_timeline,
+)
+from app.audio.planning import ResolvedAudioPlan
+from app.audio.processor import AudioProcessor
+from app.audio.remux import (
+    AudioRemuxService,
+    RemuxEligibilityResult,
+    build_render_visual_provenance,
+    compute_audio_plan_identity_hash,
+    compute_visual_render_identities,
+    evaluate_audio_remux_eligibility,
+)
+from app.audio.timeline import (
+    AudioTimelineResolver,
+    BeatTimingInterval,
+    SceneTimingInterval,
+    build_timing_context_from_render_allocations,
+)
 from app.schemas import BeatMotionPlan
 from app.config import settings
-from app.db import atomic_promote_file
+from app.db import atomic_promote_audio_remux, atomic_promote_file
 from app.models import Video, VideoStep
 from app.styles import canonical_snapshot_hash, resolve_visual_style_preset
 from app.subtitles import (
     SubtitleError,
     compute_aligned_scene_timings,
     get_subtitle_provider,
+    load_cached_alignment,
     load_or_compute_alignment,
 )
 
@@ -455,155 +479,24 @@ def _calculate_beat_frame_allocations(
     return allocations
 
 
-SUPPORTED_MUSIC_EXTENSIONS: frozenset[str] = frozenset({".mp3", ".wav"})
-
-
-def resolve_and_validate_music_track(
-    music_path: str | Path | None = None,
-    music_enabled: bool | None = None,
-    channel_settings: dict[str, Any] | None = None,
-    storage_root: Path | None = None,
-) -> Path | None:
-    """Resolve and validate an optional user-provided background music track.
-
-    Precedence order:
-    1. Explicit `music_path` and `music_enabled` arguments.
-    2. Channel settings (`channel_settings["background_music"]` or `channel_settings["music_path"]`,
-       with `channel_settings["music_enabled"]`).
-    3. Global settings (`settings.render_music_path` and `settings.render_music_enabled`).
-
-    Returns:
-        Resolved absolute Path to the music track if enabled and valid, or None if disabled.
-
-    Raises:
-        PipelineError: If music is requested/enabled but the configured file is missing,
-            empty, or has an unsupported format (only .mp3 and .wav are supported).
-    """
-    # 1. Check explicit disablement
-    if music_enabled is False:
-        return None
-
-    ch_settings = channel_settings if isinstance(channel_settings, dict) else {}
-    if music_enabled is None and ch_settings.get("music_enabled") is False:
-        return None
-
-    # 2. Resolve candidate path and whether music is explicitly enabled
-    candidate: str | Path | None = music_path
-    explicitly_enabled: bool = (music_enabled is True) or bool(ch_settings.get("music_enabled") is True)
-
-    if candidate is None:
-        candidate = ch_settings.get("background_music") or ch_settings.get("music_path")
-
-    if candidate is None:
-        global_enabled = bool(getattr(settings, "render_music_enabled", False))
-        if global_enabled or explicitly_enabled:
-            candidate = getattr(settings, "render_music_path", None)
-            if global_enabled:
-                explicitly_enabled = True
-
-    # 3. If music is not enabled and no path was provided, it remains disabled
-    if not explicitly_enabled and not candidate:
-        return None
-
-    # 4. If music was explicitly enabled but no track path is provided/configured:
-    if explicitly_enabled and (candidate is None or (isinstance(candidate, str) and not candidate.strip())):
-        raise PipelineError("Background music is enabled, but no music track path is configured")
-
-    if candidate is None:
-        return None
-
-    raw_path_str = str(candidate).strip()
-    if not raw_path_str:
-        return None
-
-    p = Path(raw_path_str)
-
-    # 5. Validate file extension (.mp3 and .wav only)
-    if p.suffix.lower() not in SUPPORTED_MUSIC_EXTENSIONS:
-        raise PipelineError(
-            f"Unsupported audio format for background music: '{p.suffix}'. Only .mp3 and .wav are supported."
-        )
-
-    # 6. Resolve relative paths
-    if not p.is_absolute():
-        root = storage_root or getattr(settings, "resolved_storage_dir", Path(settings.storage_dir).resolve())
-        candidate_rel_root = (root / p).resolve()
-        if candidate_rel_root.is_file():
-            p = candidate_rel_root
-        else:
-            p = p.resolve()
-
-    # 7. Validate file existence
-    if not p.is_file():
-        raise PipelineError(f"Background music file not found at '{p}'")
-
-    # 8. Validate file size > 0
-    if p.stat().st_size == 0:
-        raise PipelineError(f"Background music file is empty: '{p}'")
-
-    return p
-
-
 def build_audio_mux_command(
     temp_video_mp4: Path,
     continuous_audio_abs: Path,
     temp_final_mp4: Path,
-    music_file_abs: Path | None = None,
-    idle_volume: float = 0.18,
-    duck_ratio: float = 4.0,
-    duck_threshold: float = 0.03,
-    attack_ms: float = 150.0,
-    release_ms: float = 350.0,
 ) -> list[str]:
-    """Construct FFmpeg command for audio multiplexing with optional sidechain-ducked background music.
+    """Construct FFmpeg command for multiplexing silent video with narration or mastered soundtrack.
 
-    Signal flow when music is provided:
-    1. Input 0: Concatenated silent video (temp_video_mp4).
-    2. Input 1: Canonical continuous narration audio (continuous_audio_abs).
-    3. Input 2: Looped background music track (-stream_loop -1 -i music_file_abs).
-    4. Audio filter graph:
-       - [2:a]volume=<idle_vol>[bg]: scale music to baseline idle level during pauses (~ -15 dB).
-       - [bg][1:a]sidechaincompress=...[ducked]: downward compression of music using narration as control signal.
-       - [1:a][ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[mixed]: mix narration and ducked music without reducing narration volume.
-       - [mixed]alimiter=limit=0.95[aout]: peak lookahead limiter preventing digital clipping overshoots.
+    Encodes final audio at 44.1 kHz stereo AAC (192 kbps) with `-c:v copy` and `-movflags +faststart`.
     """
-    if music_file_abs is None:
-        return [
-            "ffmpeg",
-            "-y",
-            "-i", str(temp_video_mp4),
-            "-i", str(continuous_audio_abs),
-            "-map", "0:v",
-            "-map", "1:a",
-            "-c:v", "copy",
-            "-af", "apad",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-ar", "44100",
-            "-ac", "2",
-            "-shortest",
-            "-movflags", "+faststart",
-            str(temp_final_mp4),
-        ]
-
-    filter_complex = (
-        f"[2:a]volume={idle_volume:.2f}[bg];"
-        f"[bg][1:a]sidechaincompress=threshold={duck_threshold:.3f}:ratio={duck_ratio:.1f}:attack={attack_ms:.0f}:release={release_ms:.0f}[ducked];"
-        f"[1:a][ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[mixed];"
-        f"[mixed]alimiter=limit=0.95[aout]"
-    )
-
     return [
         "ffmpeg",
         "-y",
         "-i", str(temp_video_mp4),
         "-i", str(continuous_audio_abs),
-        "-stream_loop", "-1",
-        "-i", str(music_file_abs),
-        "-filter_complex", filter_complex,
         "-map", "0:v",
-        "-map", "[aout]",
+        "-map", "1:a",
         "-c:v", "copy",
+        "-af", "apad",
         "-c:a", "aac",
         "-b:a", "192k",
         "-ar", "44100",
@@ -614,12 +507,528 @@ def build_audio_mux_command(
     ]
 
 
+def _prepare_render_soundtrack(
+    *,
+    resolved_audio_plan_raw: Any,
+    continuous_audio_abs: Path,
+    continuous_duration: float,
+    expected_video_duration: float,
+    scene_intervals: list[SceneTimingInterval],
+    beat_intervals: list[BeatTimingInterval],
+    video_id: Any,
+    storage_root: Path,
+    alignment_hash: str | None,
+    temp_dir: Path,
+    audio_catalog: AudioLibraryCatalog | None = None,
+    audio_mix_config: AudioMixConfig | None = None,
+) -> tuple[Path, dict[str, Any], bool]:
+    """Build mastered multi-bus soundtrack from canonical ResolvedAudioPlan, or preserve narration-only.
+
+    Never modifies primary narration or visual timings. Any failure in optional soundtrack stages
+    produces an explicit narration-only fallback telemetry record rather than failing the video
+    or silently claiming mixed audio succeeded.
+
+    Returns:
+        (audio_path_to_mux, audio_mix_telemetry_dict, soundtrack_was_mixed)
+    """
+    if not resolved_audio_plan_raw or not isinstance(resolved_audio_plan_raw, dict):
+        exec_tl = build_non_mixed_executed_timeline(
+            status="narration_only",
+            narration_duration_seconds=continuous_duration,
+            output_video_duration_seconds=expected_video_duration,
+            planned_count=0,
+            resolved_count=0,
+            processed_count=0,
+        )
+        return (
+            continuous_audio_abs,
+            {
+                "status": "narration_only",
+                "planned_count": 0,
+                "resolved_count": 0,
+                "processed_count": 0,
+                "mixed_count": 0,
+                "omitted_count": 0,
+                "executed_timeline": exec_tl.model_dump(),
+                "fallback_used": False,
+                "fallback_reason": None,
+            },
+            False,
+        )
+
+    try:
+        plan = ResolvedAudioPlan.model_validate(resolved_audio_plan_raw)
+    except Exception as exc:
+        logger.warning(f"Invalid resolved_audio_plan on storyboard for video {video_id}; falling back to narration-only: {exc}")
+        exec_tl = build_non_mixed_executed_timeline(
+            status="fallback_narration_only",
+            narration_duration_seconds=continuous_duration,
+            output_video_duration_seconds=expected_video_duration,
+            planned_count=0,
+            resolved_count=0,
+            processed_count=0,
+            fallback_used=True,
+            fallback_reason=f"Invalid resolved_audio_plan: {exc}",
+        )
+        return (
+            continuous_audio_abs,
+            {
+                "status": "fallback_narration_only",
+                "planned_count": 0,
+                "resolved_count": 0,
+                "processed_count": 0,
+                "mixed_count": 0,
+                "omitted_count": 0,
+                "executed_timeline": exec_tl.model_dump(),
+                "fallback_used": True,
+                "fallback_reason": f"Invalid resolved_audio_plan: {exc}",
+            },
+            False,
+        )
+
+    plan_items_by_id = {it.intention.intention_id: it for it in plan.items}
+
+    if not plan.items:
+        exec_tl = build_non_mixed_executed_timeline(
+            status="narration_only",
+            narration_duration_seconds=continuous_duration,
+            output_video_duration_seconds=expected_video_duration,
+            planned_count=0,
+            resolved_count=0,
+            processed_count=0,
+        )
+        return (
+            continuous_audio_abs,
+            {
+                "status": "narration_only",
+                "planned_count": 0,
+                "resolved_count": 0,
+                "processed_count": 0,
+                "mixed_count": 0,
+                "omitted_count": 0,
+                "executed_timeline": exec_tl.model_dump(),
+                "fallback_used": False,
+                "fallback_reason": None,
+            },
+            False,
+        )
+
+    all_silent = all(it.status == "omitted_silence" for it in plan.items)
+    if all_silent or not plan.resolved_items:
+        status: Any = "intentionally_silent" if all_silent else "narration_only"
+        omissions = [
+            {
+                "placement_id": it.intention.intention_id,
+                "intention_id": it.intention.intention_id,
+                "occurrence_id": None,
+                "reason_code": "intentionally_silent" if it.status == "omitted_silence" else "unresolved_in_plan",
+                "reason": it.unresolved_reason or f"Item status: {it.status}",
+            }
+            for it in plan.items
+        ]
+        exec_tl = build_non_mixed_executed_timeline(
+            status=status,
+            narration_duration_seconds=continuous_duration,
+            output_video_duration_seconds=expected_video_duration,
+            planned_count=len(plan.items),
+            resolved_count=0,
+            processed_count=0,
+            omission_records=omissions,
+            plan_items_by_id=plan_items_by_id,
+        )
+        return (
+            continuous_audio_abs,
+            {
+                "status": status,
+                "planned_count": len(plan.items),
+                "resolved_count": 0,
+                "processed_count": 0,
+                "mixed_count": 0,
+                "omitted_count": len(omissions),
+                "omissions": omissions,
+                "executed_timeline": exec_tl.model_dump(),
+                "fallback_used": False,
+                "fallback_reason": None,
+            },
+            False,
+        )
+
+    mixed_wav_path = temp_dir / "mixed_soundtrack.wav"
+    try:
+        cached_alignment = (
+            load_cached_alignment(
+                continuous_audio_abs.parent / f"alignment_{alignment_hash[:12]}.json",
+                alignment_hash,
+            )
+            if alignment_hash
+            else None
+        )
+        timing_ctx = build_timing_context_from_render_allocations(
+            narration_duration_seconds=continuous_duration,
+            output_video_duration_seconds=expected_video_duration,
+            scene_intervals=scene_intervals,
+            beat_intervals=beat_intervals,
+            alignment=cached_alignment,
+        )
+
+        catalog = audio_catalog or AudioLibraryCatalog(settings.resolved_audio_library_dir)
+        tl_resolver = AudioTimelineResolver(catalog=catalog)
+        timeline = tl_resolver.resolve_timeline(plan, timing_ctx)
+
+        if not timeline.placements:
+            tl_omissions = [
+                {
+                    "placement_id": o.occurrence_id or o.intention_id,
+                    "intention_id": o.intention_id,
+                    "occurrence_id": o.occurrence_id,
+                    "reason_code": o.reason_code,
+                    "reason": o.reason,
+                }
+                for o in timeline.omitted_cues
+            ]
+            all_tl_silent = bool(tl_omissions) and all(
+                o["reason_code"] == "intentionally_silent" for o in tl_omissions
+            )
+            tl_status: Any = "intentionally_silent" if all_tl_silent else "narration_only"
+            exec_tl = build_non_mixed_executed_timeline(
+                status=tl_status,
+                narration_duration_seconds=continuous_duration,
+                output_video_duration_seconds=expected_video_duration,
+                planned_count=len(plan.items),
+                resolved_count=len(plan.resolved_items),
+                processed_count=0,
+                omission_records=tl_omissions,
+                plan_items_by_id=plan_items_by_id,
+            )
+            return (
+                continuous_audio_abs,
+                {
+                    "status": tl_status,
+                    "planned_count": len(plan.items),
+                    "resolved_count": len(plan.resolved_items),
+                    "processed_count": 0,
+                    "mixed_count": 0,
+                    "omitted_count": len(tl_omissions),
+                    "omissions": tl_omissions,
+                    "executed_timeline": exec_tl.model_dump(),
+                    "warnings": list(timeline.warnings),
+                    "fallback_used": False,
+                    "fallback_reason": None,
+                },
+                False,
+            )
+
+        processor = AudioProcessor(catalog=catalog)
+        with processor.process_timeline(timeline) as proc_result:
+            if not proc_result.contributions:
+                proc_oms = [o.model_dump() for o in proc_result.omissions]
+                exec_tl = build_non_mixed_executed_timeline(
+                    status="narration_only",
+                    narration_duration_seconds=continuous_duration,
+                    output_video_duration_seconds=expected_video_duration,
+                    planned_count=len(plan.items),
+                    resolved_count=len(plan.resolved_items),
+                    processed_count=0,
+                    omission_records=proc_oms,
+                    plan_items_by_id=plan_items_by_id,
+                )
+                return (
+                    continuous_audio_abs,
+                    {
+                        "status": "narration_only",
+                        "planned_count": len(plan.items),
+                        "resolved_count": len(plan.resolved_items),
+                        "processed_count": 0,
+                        "mixed_count": 0,
+                        "omitted_count": len(proc_oms),
+                        "omissions": proc_oms,
+                        "executed_timeline": exec_tl.model_dump(),
+                        "warnings": list(proc_result.warnings),
+                        "fallback_used": False,
+                        "fallback_reason": None,
+                    },
+                    False,
+                )
+
+            mixer = AudioMixer(config=audio_mix_config)
+            mix_result = mixer.mix_soundtrack(
+                narration_path=continuous_audio_abs,
+                processing_result=proc_result,
+                output_path=mixed_wav_path,
+                planned_count=len(plan.items),
+                resolved_count=len(plan.resolved_items),
+                plan_items_by_id=plan_items_by_id,
+            )
+            if mix_result.status == "mixed" and mixed_wav_path.is_file() and mixed_wav_path.stat().st_size > 0:
+                return mixed_wav_path, mix_result.model_dump(), True
+            return continuous_audio_abs, mix_result.model_dump(), False
+    except Exception as exc:
+        logger.warning(
+            f"Optional audio mixing failed for video {video_id}; falling back explicitly to narration-only: {exc}"
+        )
+        mixed_wav_path.unlink(missing_ok=True)
+        fb_omissions = [
+            {
+                "placement_id": it.intention.intention_id,
+                "intention_id": it.intention.intention_id,
+                "occurrence_id": None,
+                "reason_code": "mix_fallback_narration_only",
+                "reason": f"Fallback to narration-only after mixing failure: {exc}",
+            }
+            for it in plan.items
+        ]
+        exec_tl = build_non_mixed_executed_timeline(
+            status="fallback_narration_only",
+            narration_duration_seconds=continuous_duration,
+            output_video_duration_seconds=expected_video_duration,
+            planned_count=len(plan.items),
+            resolved_count=len(plan.resolved_items),
+            processed_count=0,
+            omission_records=fb_omissions,
+            plan_items_by_id=plan_items_by_id,
+            fallback_used=True,
+            fallback_reason=str(exc),
+        )
+        return (
+            continuous_audio_abs,
+            {
+                "status": "fallback_narration_only",
+                "planned_count": len(plan.items),
+                "resolved_count": len(plan.resolved_items),
+                "processed_count": 0,
+                "mixed_count": 0,
+                "omitted_count": len(fb_omissions),
+                "omissions": fb_omissions,
+                "executed_timeline": exec_tl.model_dump(),
+                "fallback_used": True,
+                "fallback_reason": str(exc),
+                "warnings": [f"Audio mixing failed; fell back to narration-only: {exc}"],
+            },
+            False,
+        )
+
+
+def check_video_audio_remux_eligibility(
+    *,
+    video: Video,
+    prev: dict[str, Any],
+    previous_render_output: dict[str, Any] | None,
+    previous_subtitles_output: dict[str, Any] | None,
+) -> RemuxEligibilityResult:
+    """Authoritatively evaluate whether a video is eligible for lossless audio-only MP4 remuxing.
+
+    Reuses the exact same scene/beat frame allocation, image SHA-256, motion, style, and narration
+    checks as `generate_render_step` — never relies on filename or duration matching alone.
+    """
+    storage_root = getattr(settings, "resolved_storage_dir", Path(settings.storage_dir).resolve())
+    img_data = prev.get("images") or {}
+    img_items = img_data.get("images", {}).get("items", []) if isinstance(img_data, dict) else []
+    valid_images = {
+        int(it["index"]): it
+        for it in img_items
+        if isinstance(it, dict) and it.get("status") == "ok" and it.get("file") and it.get("index") is not None
+    }
+    vo_data = prev.get("voiceover") or {}
+    vo_items = vo_data.get("voiceover", {}).get("items", []) if isinstance(vo_data, dict) else []
+    valid_audio = {
+        int(it["index"]): it
+        for it in vo_items
+        if isinstance(it, dict) and it.get("status") == "ok" and it.get("index") is not None
+    }
+    if not valid_images or not valid_audio:
+        return RemuxEligibilityResult(eligible=False, reason="Completed images and voiceover steps are required.")
+
+    all_indices = sorted(set(valid_images.keys()) | set(valid_audio.keys()))
+    if any(idx not in valid_images or idx not in valid_audio for idx in all_indices):
+        return RemuxEligibilityResult(eligible=False, reason="Scene mismatch between images and voiceover.")
+
+    cont_rel: str | None = None
+    if isinstance(vo_data, dict):
+        inner_vo = vo_data.get("voiceover") if isinstance(vo_data.get("voiceover"), dict) else {}
+        for cand in (vo_data.get("audio_file"), vo_data.get("file"), inner_vo.get("audio_file"), inner_vo.get("file")):
+            if isinstance(cand, str) and cand.strip().endswith((".wav", ".mp3", ".aac", ".ogg", ".flac", ".m4a")):
+                cont_rel = cand.strip()
+                break
+    if not cont_rel:
+        return RemuxEligibilityResult(eligible=False, reason="Continuous narration audio file is missing.")
+    cont_abs = (storage_root / cont_rel).resolve()
+    if not cont_abs.is_file() or cont_abs.stat().st_size == 0:
+        return RemuxEligibilityResult(eligible=False, reason=f"Continuous narration WAV missing on disk: '{cont_rel}'.")
+
+    try:
+        import soundfile as sf
+        continuous_duration = float(sf.info(str(cont_abs)).duration)
+    except Exception as exc:
+        return RemuxEligibilityResult(eligible=False, reason=f"Failed reading narration WAV: {exc}")
+
+    active_preset = resolve_visual_style_preset(
+        snapshot=getattr(video, "visual_style_snapshot", None),
+        style_id=getattr(video, "visual_style_id", None),
+        style_version=getattr(video, "visual_style_version", None),
+    )
+    if active_preset is not None:
+        render_profile = getattr(active_preset, "render_profile", None)
+        raw_scale = getattr(render_profile, "motion_scale", 1.0) if render_profile is not None else 1.0
+        motion_scale = float(raw_scale) if raw_scale is not None else 1.0
+    else:
+        motion_scale = 1.0
+    target_width = getattr(settings, "render_width", 1080)
+    target_height = getattr(settings, "render_height", 1920)
+    target_fps = getattr(settings, "render_fps", 30)
+
+    aligned_bounds, _, alignment_hash, _ = _resolve_aligned_bounds(
+        video=video,
+        vo_data=vo_data if isinstance(vo_data, dict) else {},
+        valid_audio=valid_audio,
+        all_indices=all_indices,
+        continuous_audio_abs=cont_abs,
+        continuous_duration=continuous_duration,
+        storage_root=storage_root,
+    )
+
+    scene_durations: dict[int, float] = {}
+    prelim: dict[int, float] = {}
+    for idx in all_indices:
+        sc_a = valid_audio[idx]
+        raw_d = float(sc_a.get("duration_seconds", 0.0) or 0.0)
+        if raw_d <= 0.0 and "end_time" in sc_a and "start_time" in sc_a:
+            raw_d = float(sc_a["end_time"]) - float(sc_a["start_time"])
+        if raw_d <= 0.0:
+            raw_d = continuous_duration / len(all_indices)
+        prelim[idx] = max(0.5, round(raw_d, 3))
+    if len(all_indices) == 1:
+        scene_durations[all_indices[0]] = round(continuous_duration, 3)
+    else:
+        tot_p = sum(prelim.values())
+        scale = (continuous_duration / tot_p) if (tot_p > 0 and abs(tot_p - continuous_duration) > 0.05) else 1.0
+        acc = 0.0
+        for i, idx in enumerate(all_indices):
+            if i == len(all_indices) - 1:
+                scene_durations[idx] = max(0.5, round(continuous_duration - acc, 3))
+            else:
+                d = max(0.5, round(prelim[idx] * scale, 3))
+                scene_durations[idx] = d
+                acc += d
+
+    if aligned_bounds is not None:
+        scene_end_times = {idx: aligned_bounds[idx][1] for idx in all_indices}
+        scene_end_times[all_indices[-1]] = continuous_duration
+    else:
+        scene_end_times = {}
+        run = 0.0
+        for idx in all_indices:
+            run += scene_durations[idx]
+            scene_end_times[idx] = run
+
+    scene_frames: dict[int, int] = {}
+    scene_start_frames: dict[int, int] = {}
+    prev_cum = 0
+    for idx in all_indices:
+        cum = int(math.ceil(round(scene_end_times[idx] * target_fps, 4))) if idx == all_indices[-1] else int(round(scene_end_times[idx] * target_fps))
+        fr = max(1, cum - prev_cum)
+        scene_frames[idx] = fr
+        scene_start_frames[idx] = prev_cum
+        prev_cum += fr
+
+    sb_outer = prev.get("storyboard") or {}
+    sb_inner = sb_outer.get("storyboard") if isinstance(sb_outer, dict) and isinstance(sb_outer.get("storyboard"), dict) else (sb_outer if isinstance(sb_outer, dict) else {})
+    sb_scenes = sb_inner.get("scenes") if isinstance(sb_inner.get("scenes"), list) else []
+    scenes_by_idx = {s["index"]: s for s in sb_scenes if isinstance(s, dict) and s.get("index")}
+
+    scene_intervals: list[SceneTimingInterval] = []
+    beat_intervals: list[BeatTimingInterval] = []
+    beat_visual_descriptors: list[dict[str, Any]] = []
+
+    for idx in all_indices:
+        sc_meta = scenes_by_idx.get(idx, {})
+        sc_audio = valid_audio.get(idx, {})
+        s_t = round(scene_start_frames[idx] / float(target_fps), 4)
+        e_t = round((scene_start_frames[idx] + scene_frames[idx]) / float(target_fps), 4)
+        scene_intervals.append(
+            SceneTimingInterval(
+                scene_index=idx,
+                start_time=s_t,
+                end_time=e_t,
+                speech_start_time=float(sc_audio["speech_start_time"]) if sc_audio.get("speech_start_time") is not None else None,
+                speech_end_time=float(sc_audio["speech_end_time"]) if sc_audio.get("speech_end_time") is not None else None,
+            )
+        )
+        usable_beats, fb_reason = _resolve_scene_beats(idx, sc_meta, sc_audio, s_t, e_t)
+        if not usable_beats:
+            return RemuxEligibilityResult(eligible=False, reason=f"Scene {idx} missing allocatable visual beats ({fb_reason}).")
+        allocs = _calculate_beat_frame_allocations(usable_beats, scene_start_frames[idx], scene_frames[idx], target_fps)
+        for alloc_idx, (beat, b_sf, b_fr, _b_dur) in enumerate(allocs, start=1):
+            b_order = int(beat.get("order") or alloc_idx)
+            b_id = str(beat.get("id") or f"beat_{idx}_{b_order}")
+            try:
+                b_img_abs, b_img_rel, _ = _resolve_beat_image(beat, idx, valid_images, img_items, storage_root)
+            except PipelineError as exc:
+                return RemuxEligibilityResult(eligible=False, reason=str(exc))
+            if not b_img_abs.is_file():
+                return RemuxEligibilityResult(eligible=False, reason=f"Beat image missing on disk: '{b_img_rel}'.")
+            motion_raw = beat.get("motion")
+            if not motion_raw:
+                return RemuxEligibilityResult(eligible=False, reason=f"Beat '{b_id}' missing required motion plan.")
+            beat_motion = BeatMotionPlan.model_validate(motion_raw)
+            beat_intervals.append(
+                BeatTimingInterval(
+                    beat_id=b_id,
+                    scene_index=idx,
+                    order=b_order,
+                    start_time=round(b_sf / float(target_fps), 4),
+                    end_time=round((b_sf + b_fr) / float(target_fps), 4),
+                    start_word_index=int(beat["start_word_index"]) if beat.get("start_word_index") is not None else None,
+                    end_word_index=int(beat["end_word_index"]) if beat.get("end_word_index") is not None else None,
+                )
+            )
+            beat_visual_descriptors.append(
+                {
+                    "scene_index": idx,
+                    "beat_id": b_id,
+                    "order": b_order,
+                    "image_file": b_img_rel,
+                    "image_sha256": compute_file_checksum(b_img_abs),
+                    "shot_type": str(beat.get("shot_type") or sc_meta.get("shot_type") or "medium").lower().strip(),
+                    "focal_point": str(beat.get("focal_point") or ""),
+                    "motion": beat_motion.model_dump(),
+                    "start_frame": b_sf,
+                    "frames": b_fr,
+                }
+            )
+
+    identities = compute_visual_render_identities(
+        visual_style_id=getattr(video, "visual_style_id", None),
+        visual_style_snapshot_hash=canonical_snapshot_hash(getattr(video, "visual_style_snapshot", None)),
+        target_width=target_width,
+        target_height=target_height,
+        target_fps=target_fps,
+        motion_scale=motion_scale,
+        beat_visual_descriptors=beat_visual_descriptors,
+        narration_rel_path=cont_rel,
+        narration_file_sha256=compute_file_checksum(cont_abs),
+        narration_duration_seconds=continuous_duration,
+        alignment_hash=alignment_hash,
+        scene_intervals=scene_intervals,
+        beat_intervals=beat_intervals,
+        total_frames=prev_cum,
+        expected_video_duration_seconds=round(prev_cum / float(target_fps), 4),
+    )
+
+    return evaluate_audio_remux_eligibility(
+        previous_render_output=previous_render_output,
+        previous_subtitles_output=previous_subtitles_output,
+        current_identities=identities,
+        current_alignment_hash=alignment_hash,
+        storage_root=storage_root,
+    )
+
+
 def generate_render_step(
     video: Video,
     prev: dict[str, Any],
     step: VideoStep | None = None,
-    music_path: str | Path | None = None,
-    music_enabled: bool | None = None,
+    audio_catalog: AudioLibraryCatalog | None = None,
+    audio_mix_config: AudioMixConfig | None = None,
 ) -> dict[str, Any]:
     """Execute the video rendering step using FFmpeg.
 
@@ -718,23 +1127,6 @@ def generate_render_step(
     temp_dir = video_dir / f"tmp_render_{uuid.uuid4().hex[:8]}"
     temp_dir.mkdir(parents=True, exist_ok=True)
     temp_final_mp4 = temp_dir / "temp_final.mp4"
-
-    # Extract channel settings if available
-    channel = getattr(video, "channel", None)
-    channel_settings = getattr(channel, "settings", None) if channel else None
-
-    # Resolve and validate optional background music track
-    try:
-        resolved_music = resolve_and_validate_music_track(
-            music_path=music_path,
-            music_enabled=music_enabled,
-            channel_settings=channel_settings,
-            storage_root=storage_root,
-        )
-    except PipelineError:
-        if temp_dir.exists():
-            shutil.rmtree(temp_dir, ignore_errors=True)
-        raise
 
     # 5. Detect and validate continuous narration audio asset
     cont_audio_rel: str | None = None
@@ -857,6 +1249,23 @@ def generate_render_step(
 
         # Extract storyboard scene metadata if available to guide camera motion
         sb_outer = prev.get("storyboard") or {}
+        if isinstance(sb_outer, dict) and isinstance(sb_outer.get("meta"), dict):
+            if sb_outer["meta"].get("audio_direction_stale") is True:
+                raise PipelineError(
+                    "Cannot render video: storyboard audio intentions are stale after a Video Bible "
+                    "audio_direction update. Regenerate audio intentions first."
+                )
+        sb_step_obj = next(
+            (s for s in (getattr(video, "steps", None) or []) if s.name == "storyboard"),
+            None,
+        )
+        if sb_step_obj is not None and isinstance(sb_step_obj.output, dict):
+            sb_step_meta = sb_step_obj.output.get("meta") if isinstance(sb_step_obj.output.get("meta"), dict) else {}
+            if sb_step_meta.get("audio_direction_stale") is True:
+                raise PipelineError(
+                    "Cannot render video: storyboard audio intentions are stale after a Video Bible "
+                    "audio_direction update. Regenerate audio intentions first."
+                )
         sb_inner = (
             sb_outer.get("storyboard")
             if isinstance(sb_outer, dict) and isinstance(sb_outer.get("storyboard"), dict)
@@ -870,7 +1279,200 @@ def generate_render_step(
         }
 
         rendered_animations: list[dict[str, Any]] = []
+        render_scene_intervals: list[SceneTimingInterval] = []
+        render_beat_intervals: list[BeatTimingInterval] = []
+        beat_visual_descriptors: list[dict[str, Any]] = []
         prev_anim_type: str | None = None
+
+        # Pre-check Phase 3E lossless audio-only remux eligibility before encoding any video frames!
+        audio_plan_identity_hash = compute_audio_plan_identity_hash(sb_outer if isinstance(sb_outer, dict) else None)
+        previous_render_output = (
+            step.output if (step is not None and isinstance(step.output, dict)) else prev.get("_previous_render")
+        )
+        sub_step_obj = next(
+            (s for s in (getattr(video, "steps", None) or []) if s.name in ("subtitles", "subtitle")),
+            None,
+        )
+        previous_subtitles_output = (
+            sub_step_obj.output
+            if (sub_step_obj is not None and isinstance(sub_step_obj.output, dict))
+            else prev.get("_previous_subtitles")
+        )
+        pending_audio_req = (
+            previous_render_output.get("_pending_audio_regeneration")
+            if isinstance(previous_render_output, dict)
+            else None
+        )
+        strict_audio_only = bool(isinstance(pending_audio_req, dict) and pending_audio_req.get("strict_audio_only"))
+        regen_mode = (
+            str(pending_audio_req.get("mode") or "remix")
+            if isinstance(pending_audio_req, dict)
+            else "remix"
+        )
+
+        remux_eligibility: RemuxEligibilityResult | None = None
+        if previous_render_output is not None or strict_audio_only:
+            remux_eligibility = check_video_audio_remux_eligibility(
+                video=video,
+                prev=prev,
+                previous_render_output=previous_render_output,
+                previous_subtitles_output=previous_subtitles_output,
+            )
+            if strict_audio_only and not remux_eligibility.eligible:
+                raise PipelineError(f"Audio-only regeneration unavailable: {remux_eligibility.reason}")
+
+        # Phase 3E Fast Path: Lossless `-c:v copy` audio-only remux (uncaptioned + valid captioned MP4)
+        if remux_eligibility is not None and remux_eligibility.eligible:
+            resolved_audio_plan_raw = sb_inner.get("resolved_audio_plan") if isinstance(sb_inner, dict) else None
+            if resolved_audio_plan_raw is None and isinstance(sb_outer, dict):
+                resolved_audio_plan_raw = sb_outer.get("resolved_audio_plan")
+
+            cached_alignment = (
+                load_cached_alignment(
+                    continuous_audio_abs.parent / f"alignment_{alignment_hash[:12]}.json",
+                    alignment_hash,
+                )
+                if alignment_hash
+                else None
+            )
+            temp_remux_uncap = temp_dir / "temp_remux_uncaptioned.mp4"
+            temp_remux_cap = (temp_dir / "temp_remux_captioned.mp4") if remux_eligibility.captioned_eligible else None
+            final_cap_mp4 = video_dir / "final_video_captioned.mp4"
+
+            remux_svc = AudioRemuxService(
+                catalog=audio_catalog,
+                mix_config=audio_mix_config,
+                timeout_seconds=timeout_sec,
+            )
+            try:
+                remux_res = remux_svc.remux_audio_only(
+                    eligibility=remux_eligibility,
+                    resolved_audio_plan=resolved_audio_plan_raw,
+                    audio_plan_identity_hash=audio_plan_identity_hash,
+                    narration_wav_path=continuous_audio_abs,
+                    narration_duration_seconds=continuous_duration,
+                    alignment=cached_alignment,
+                    output_uncaptioned_path=temp_remux_uncap,
+                    output_captioned_path=temp_remux_cap,
+                    regeneration_mode=regen_mode,  # type: ignore[arg-type]
+                    strict_optional_audio=strict_audio_only,
+                )
+            except Exception as exc:
+                raise PipelineError(f"Audio-only remux failed: {exc}") from exc
+
+            sess = None
+            try:
+                sess = object_session(video)
+            except Exception:
+                sess = None
+
+            execution_id = getattr(step, "_execution_id", None) or uuid.uuid4().hex[:12]
+            if step is not None:
+                setattr(step, "_execution_id", execution_id)
+
+            promoted_u, promoted_c = atomic_promote_audio_remux(
+                temp_uncaptioned_path=temp_remux_uncap,
+                final_uncaptioned_path=final_mp4_path,
+                temp_captioned_path=temp_remux_cap if remux_res.reused_captioned else None,
+                final_captioned_path=final_cap_mp4 if remux_res.reused_captioned else None,
+                session=sess,
+                video_id=video.id,
+                expected_hash=render_start_snapshot_hash,
+                expected_style_id=render_start_style_id,
+                expected_audio_plan_hash=audio_plan_identity_hash,
+                expected_execution_id=execution_id,
+                expected_job_id=getattr(step, "_job_id", None) if step is not None else None,
+                expected_lease_token=getattr(step, "_lease_token", None) if step is not None else None,
+            )
+            final_mp4_path = Path(promoted_u)
+            video.output_path = str(final_mp4_path)
+
+            prev_r_inner = (
+                previous_render_output.get("render")
+                if isinstance(previous_render_output, dict) and isinstance(previous_render_output.get("render"), dict)
+                else (previous_render_output if isinstance(previous_render_output, dict) else {})
+            )
+            prev_animations = list(prev_r_inner.get("animations") or [])
+            prev_vp = dict(prev_r_inner.get("visual_provenance") or {})
+            prev_vp["uncaptioned_video_path"] = str(final_mp4_path)
+            prev_vp["uncaptioned_file_sha256"] = compute_file_checksum(final_mp4_path)
+            prev_vp["uncaptioned_video_stream_hash"] = remux_res.reused_uncaptioned_video_stream_hash
+
+            render_latency = round(time.perf_counter() - render_start, 3)
+            file_size_bytes = final_mp4_path.stat().st_size
+            actual_duration = round(remux_res.uncaptioned_stream_summary.container_duration_seconds, 3)
+            was_mixed = remux_res.audio_mix_telemetry.get("status") == "mixed"
+            remux_telemetry = {
+                "execution_mode": "audio_only_remux",
+                "regeneration_mode": remux_res.regeneration_mode,
+                "audio_plan_identity_hash": remux_res.audio_plan_identity_hash,
+                "visual_render_identity_hash": remux_res.visual_render_identity_hash,
+                "reused_uncaptioned_source_sha256": remux_res.reused_uncaptioned_source_sha256,
+                "video_stream_preserved": remux_res.video_stream_preserved,
+                "reused_captioned": remux_res.reused_captioned,
+                "reused_captioned_source_sha256": remux_res.reused_captioned_source_sha256,
+                "captioned_video_stream_preserved": remux_res.captioned_video_stream_preserved,
+                "captioned_audio_stream_identical": remux_res.captioned_audio_stream_identical,
+                "captioned_skip_reason": remux_res.captioned_skip_reason,
+                "captioned_video_path": promoted_c,
+                "encoded_audio_stream_hash": remux_res.encoded_audio_stream_hash,
+                "aac_correction_applied_db": remux_res.aac_correction_applied_db,
+                "aac_encode_attempts": remux_res.aac_encode_attempts,
+                "aac_peak_within_ceiling": remux_res.aac_peak_within_ceiling,
+                "aac_remaining_overshoot_db": remux_res.aac_remaining_overshoot_db,
+                "remux_elapsed_seconds": remux_res.remux_elapsed_seconds,
+                "warnings": remux_res.warnings,
+            }
+
+            return {
+                "render": {
+                    "video_path": str(final_mp4_path),
+                    "duration_seconds": actual_duration,
+                    "resolution": f"{target_width}x{target_height}",
+                    "fps": target_fps,
+                    "codec": "h264",
+                    "audio_codec": "aac",
+                    "file_size_bytes": file_size_bytes,
+                    "scenes_rendered": len(all_indices),
+                    "beats_rendered": len(prev_animations),
+                    "render_mode": prev_r_inner.get("render_mode", "visual_beats"),
+                    "render_execution_mode": "audio_only_remux",
+                    "beat_fallback_reasons": prev_r_inner.get("beat_fallback_reasons", {}),
+                    "animations": prev_animations,
+                    "audio_source": "mixed_soundtrack" if was_mixed else "continuous",
+                    "audio_file": cont_audio_rel,
+                    "timing_source": timing_source,
+                    "alignment_hash": alignment_hash,
+                    "audio_mix": remux_res.audio_mix_telemetry,
+                    "audio_remux": remux_telemetry,
+                    "visual_provenance": prev_vp,
+                },
+                "video_path": str(final_mp4_path),
+                "duration_seconds": actual_duration,
+                "meta": {
+                    "task": "render",
+                    "scenes_count": len(all_indices),
+                    "visual_style_id": render_start_style_id,
+                    "visual_style_snapshot_hash": render_start_snapshot_hash,
+                    "audio_plan_identity_hash": audio_plan_identity_hash,
+                    "motion_scale": motion_scale,
+                    "beats_rendered": len(prev_animations),
+                    "render_mode": prev_r_inner.get("render_mode", "visual_beats"),
+                    "render_execution_mode": "audio_only_remux",
+                    "beat_fallback_reasons": prev_r_inner.get("beat_fallback_reasons", {}),
+                    "resolution": f"{target_width}x{target_height}",
+                    "fps": target_fps,
+                    "latency_seconds": render_latency,
+                    "file_size_bytes": file_size_bytes,
+                    "audio_source": "mixed_soundtrack" if was_mixed else "continuous",
+                    "audio_file": cont_audio_rel,
+                    "timing_source": timing_source,
+                    "alignment_hash": alignment_hash,
+                    "alignment_reused": alignment_reused,
+                    "audio_mix": remux_res.audio_mix_telemetry,
+                    "audio_remux": remux_telemetry,
+                },
+            }
 
         for idx in all_indices:
             img_rel = valid_images[idx]["file"]
@@ -884,8 +1486,25 @@ def generate_render_step(
             sc_meta = scenes_by_idx.get(idx, {})
             sc_audio = valid_audio.get(idx, {})
 
-            scene_start_t = round(scene_start_frames[idx] / float(target_fps), 3)
-            scene_end_t = round((scene_start_frames[idx] + scene_frames[idx]) / float(target_fps), 3)
+            scene_start_t = round(scene_start_frames[idx] / float(target_fps), 4)
+            scene_end_t = round((scene_start_frames[idx] + scene_frames[idx]) / float(target_fps), 4)
+            render_scene_intervals.append(
+                SceneTimingInterval(
+                    scene_index=idx,
+                    start_time=scene_start_t,
+                    end_time=scene_end_t,
+                    speech_start_time=(
+                        float(sc_audio["speech_start_time"])
+                        if sc_audio.get("speech_start_time") is not None
+                        else None
+                    ),
+                    speech_end_time=(
+                        float(sc_audio["speech_end_time"])
+                        if sc_audio.get("speech_end_time") is not None
+                        else None
+                    ),
+                )
+            )
 
             usable_beats, fallback_reason = _resolve_scene_beats(
                 scene_idx=idx,
@@ -972,6 +1591,39 @@ def generate_render_step(
                         "frames": b_frames,
                     }
                 )
+                render_beat_intervals.append(
+                    BeatTimingInterval(
+                        beat_id=b_id,
+                        scene_index=idx,
+                        order=b_order,
+                        start_time=round(b_start_frame / float(target_fps), 4),
+                        end_time=round((b_start_frame + b_frames) / float(target_fps), 4),
+                        start_word_index=(
+                            int(beat["start_word_index"])
+                            if beat.get("start_word_index") is not None
+                            else None
+                        ),
+                        end_word_index=(
+                            int(beat["end_word_index"])
+                            if beat.get("end_word_index") is not None
+                            else None
+                        ),
+                    )
+                )
+                beat_visual_descriptors.append(
+                    {
+                        "scene_index": idx,
+                        "beat_id": b_id,
+                        "order": b_order,
+                        "image_file": b_img_rel,
+                        "image_sha256": compute_file_checksum(b_img_abs),
+                        "shot_type": beat_shot_type,
+                        "focal_point": str(beat.get("focal_point") or ""),
+                        "motion": beat_motion.model_dump(),
+                        "start_frame": b_start_frame,
+                        "frames": b_frames,
+                    }
+                )
 
                 seg_cmd = [
                     "ffmpeg",
@@ -1041,23 +1693,32 @@ def generate_render_step(
         if not temp_video_mp4.is_file() or temp_video_mp4.stat().st_size == 0:
             raise PipelineError("FFmpeg produced empty concatenated video")
 
-        # Mux continuous narration audio WAV into final MP4 (with optional ducked background music).
-        idle_vol = float(getattr(settings, "render_music_idle_volume", 0.18))
-        duck_ratio = float(getattr(settings, "render_music_duck_ratio", 4.0))
-        duck_thresh = float(getattr(settings, "render_music_duck_threshold", 0.03))
-        attack_ms = float(getattr(settings, "render_music_attack_ms", 150.0))
-        release_ms = float(getattr(settings, "render_music_release_ms", 350.0))
+        # 8b. Prepare canonical multi-bus soundtrack (or preserve narration-only path untouched)
+        expected_video_duration_for_audio = round(prev_cum_frames / float(target_fps), 4)
+        resolved_audio_plan_raw = sb_inner.get("resolved_audio_plan") if isinstance(sb_inner, dict) else None
+        if resolved_audio_plan_raw is None and isinstance(sb_outer, dict):
+            resolved_audio_plan_raw = sb_outer.get("resolved_audio_plan")
 
+        audio_to_mux, audio_mix_telemetry, soundtrack_was_mixed = _prepare_render_soundtrack(
+            resolved_audio_plan_raw=resolved_audio_plan_raw,
+            continuous_audio_abs=continuous_audio_abs,
+            continuous_duration=continuous_duration,
+            expected_video_duration=expected_video_duration_for_audio,
+            scene_intervals=render_scene_intervals,
+            beat_intervals=render_beat_intervals,
+            video_id=video.id,
+            storage_root=storage_root,
+            alignment_hash=alignment_hash,
+            temp_dir=temp_dir,
+            audio_catalog=audio_catalog,
+            audio_mix_config=audio_mix_config,
+        )
+
+        # Mux continuous narration (or mastered multi-bus soundtrack WAV) into final MP4.
         mux_cmd = build_audio_mux_command(
             temp_video_mp4=temp_video_mp4,
-            continuous_audio_abs=continuous_audio_abs,
+            continuous_audio_abs=audio_to_mux,
             temp_final_mp4=temp_final_mp4,
-            music_file_abs=resolved_music,
-            idle_volume=idle_vol,
-            duck_ratio=duck_ratio,
-            duck_threshold=duck_thresh,
-            attack_ms=attack_ms,
-            release_ms=release_ms,
         )
         try:
             subprocess.run(
@@ -1076,6 +1737,18 @@ def generate_render_step(
 
         if not temp_final_mp4.is_file() or temp_final_mp4.stat().st_size == 0:
             raise PipelineError("FFmpeg produced empty concatenated video output")
+
+        # Measure decoded final AAC stream when a multi-bus soundtrack was mixed (detects AAC overshoots)
+        if soundtrack_was_mixed:
+            try:
+                encoded_meas = measure_stereo_audio(temp_final_mp4, timeout_seconds=min(timeout_sec, 60.0))
+                audio_mix_telemetry["final_encoded_measurements"] = encoded_meas.model_dump()
+                if encoded_meas.true_peak_dbtp is not None and encoded_meas.true_peak_dbtp > -0.5:
+                    audio_mix_telemetry.setdefault("warnings", []).append(
+                        f"Decoded final AAC true peak measured {encoded_meas.true_peak_dbtp:+.2f} dBTP."
+                    )
+            except Exception as enc_exc:
+                logger.debug(f"Final AAC stream measurement skipped for video {video.id}: {enc_exc}")
 
         # 9. Validate rendered MP4 using ffprobe
         probe_data = _probe_video_file(temp_final_mp4)
@@ -1153,6 +1826,43 @@ def generate_render_step(
         final_mp4_path = Path(promoted_path)
         video.output_path = str(final_mp4_path)
 
+        # Persist visual render provenance so future audio-only edits can losslessly reuse this H.264 stream
+        visual_provenance: dict[str, Any] | None = None
+        try:
+            render_identities = compute_visual_render_identities(
+                visual_style_id=render_start_style_id,
+                visual_style_snapshot_hash=render_start_snapshot_hash,
+                target_width=target_width,
+                target_height=target_height,
+                target_fps=target_fps,
+                motion_scale=motion_scale,
+                beat_visual_descriptors=beat_visual_descriptors,
+                narration_rel_path=cont_audio_rel,
+                narration_file_sha256=compute_file_checksum(continuous_audio_abs),
+                narration_duration_seconds=continuous_duration,
+                alignment_hash=alignment_hash,
+                scene_intervals=render_scene_intervals,
+                beat_intervals=render_beat_intervals,
+                total_frames=prev_cum_frames,
+                expected_video_duration_seconds=expected_video_duration_for_audio,
+            )
+            visual_provenance = build_render_visual_provenance(
+                mp4_path=final_mp4_path,
+                identities=render_identities,
+                scene_intervals=render_scene_intervals,
+                beat_intervals=render_beat_intervals,
+                target_fps=target_fps,
+                expected_video_duration_seconds=expected_video_duration_for_audio,
+            )
+        except Exception as vp_exc:
+            logger.debug(f"Visual provenance capture skipped for video {video.id}: {vp_exc}")
+
+        remux_fallback_reason = (
+            remux_eligibility.reason
+            if (remux_eligibility is not None and not remux_eligibility.eligible)
+            else None
+        )
+
         render_latency = round(time.perf_counter() - render_start, 3)
         total_beats_rendered = sum(1 for a in rendered_animations if a.get("render_mode") == "visual_beat")
         render_mode = "visual_beats" if total_beats_rendered > 0 else "scene"
@@ -1175,16 +1885,16 @@ def generate_render_step(
                 "scenes_rendered": len(all_indices),
                 "beats_rendered": total_beats_rendered,
                 "render_mode": render_mode,
+                "render_execution_mode": "full_render",
+                "remux_fallback_reason": remux_fallback_reason,
                 "beat_fallback_reasons": beat_fallbacks,
                 "animations": rendered_animations,
-                "audio_source": "continuous",
+                "audio_source": "mixed_soundtrack" if soundtrack_was_mixed else "continuous",
                 "audio_file": cont_audio_rel,
                 "timing_source": timing_source,
                 "alignment_hash": alignment_hash,
-                "music": {
-                    "enabled": resolved_music is not None,
-                    "file": str(resolved_music) if resolved_music else None,
-                },
+                "audio_mix": audio_mix_telemetry,
+                "visual_provenance": visual_provenance,
             },
             # Top-level video_path and duration_seconds for backward compatibility
             "video_path": str(final_mp4_path),
@@ -1194,21 +1904,23 @@ def generate_render_step(
                 "scenes_count": len(all_indices),
                 "visual_style_id": render_start_style_id,
                 "visual_style_snapshot_hash": render_start_snapshot_hash,
+                "audio_plan_identity_hash": audio_plan_identity_hash,
                 "motion_scale": motion_scale,
                 "beats_rendered": total_beats_rendered,
                 "render_mode": render_mode,
+                "render_execution_mode": "full_render",
+                "remux_fallback_reason": remux_fallback_reason,
                 "beat_fallback_reasons": beat_fallbacks,
                 "resolution": f"{target_width}x{target_height}",
                 "fps": target_fps,
                 "latency_seconds": render_latency,
                 "file_size_bytes": file_size_bytes,
-                "audio_source": "continuous",
+                "audio_source": "mixed_soundtrack" if soundtrack_was_mixed else "continuous",
                 "audio_file": cont_audio_rel,
                 "timing_source": timing_source,
                 "alignment_hash": alignment_hash,
                 "alignment_reused": alignment_reused,
-                "music_enabled": resolved_music is not None,
-                "music_file": str(resolved_music) if resolved_music else None,
+                "audio_mix": audio_mix_telemetry,
             },
         }
 

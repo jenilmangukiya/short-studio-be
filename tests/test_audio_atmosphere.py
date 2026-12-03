@@ -15,16 +15,30 @@ from unittest.mock import MagicMock, patch
 import uuid
 import pytest
 
+from app.audio.catalog import AudioLibraryCatalog
+from app.audio.inspector import compute_file_checksum
+from app.audio.planning import (
+    AudioIntention,
+    AudioPlaybackIntent,
+    AudioTimingAnchor,
+    ResolvedAudioItem,
+    ResolvedAudioPlan,
+    ResolvedPlaybackPlan,
+)
+from app.audio.types import (
+    AudioAsset,
+    AudioLicense,
+    AudioLoudness,
+    AudioTechnicalMetadata,
+)
 from app.config import settings
 from app.images.mock import create_solid_png
 from app.models import Channel, Video, VideoStep
 from app.pipeline import h_render, h_voiceover
 from app.steps.render import (
     PipelineError as RenderPipelineError,
-    SUPPORTED_MUSIC_EXTENSIONS,
     build_audio_mux_command,
     generate_render_step,
-    resolve_and_validate_music_track,
 )
 from app.steps.voiceover import (
     PipelineError as VoiceoverPipelineError,
@@ -168,178 +182,57 @@ def test_invalid_channel_speed_falls_back_safely_with_warning(tmp_path, monkeypa
 
 
 # ==============================================================================
-# 2. Background Music Configuration & Validation Tests
+# 2. Canonical Audio Muxing & Legacy Removal Verification
 # ==============================================================================
 
-def test_music_disabled_by_default():
-    """Music is disabled by default when no arguments or channel settings exist."""
-    res = resolve_and_validate_music_track(
-        music_path=None,
-        music_enabled=None,
-        channel_settings=None,
-    )
-    assert res is None
+def test_legacy_single_track_music_settings_removed():
+    """Obsolete single-track background music config fields are removed in Phase 3D.3."""
+    for legacy_attr in (
+        "render_music_enabled",
+        "render_music_path",
+        "render_music_idle_volume",
+        "render_music_duck_ratio",
+        "render_music_duck_threshold",
+        "render_music_attack_ms",
+        "render_music_release_ms",
+    ):
+        assert not hasattr(settings, legacy_attr)
 
 
-def test_music_explicitly_disabled_overrides_configured_path(tmp_path):
-    """Setting music_enabled=False explicitly disables music even if a path is provided."""
-    dummy_mp3 = tmp_path / "ambient.mp3"
-    dummy_mp3.write_bytes(b"dummy mp3 content")
-
-    res = resolve_and_validate_music_track(
-        music_path=str(dummy_mp3),
-        music_enabled=False,
-    )
-    assert res is None
-
-
-def test_valid_mp3_and_wav_paths_accepted(tmp_path):
-    """Valid MP3 and WAV files on disk are resolved to absolute Paths."""
-    track_mp3 = tmp_path / "background.mp3"
-    track_mp3.write_bytes(b"ID3 valid fake mp3 bytes")
-    track_wav = tmp_path / "background.wav"
-    track_wav.write_bytes(create_mock_wav(1.0, 24000))
-
-    res_mp3 = resolve_and_validate_music_track(music_path=str(track_mp3))
-    assert res_mp3 == track_mp3.resolve()
-
-    res_wav = resolve_and_validate_music_track(music_path=str(track_wav))
-    assert res_wav == track_wav.resolve()
-
-
-def test_channel_settings_background_music_resolved(tmp_path):
-    """Music configured via channel settings ('background_music') is resolved."""
-    track = tmp_path / "channel_music.mp3"
-    track.write_bytes(b"channel music data")
-
-    res = resolve_and_validate_music_track(
-        channel_settings={"background_music": str(track), "music_enabled": True}
-    )
-    assert res == track.resolve()
-
-
-def test_missing_music_file_raises_pipeline_error(tmp_path):
-    """Non-existent music file raises PipelineError."""
-    missing_file = tmp_path / "does_not_exist.mp3"
-
-    with pytest.raises(RenderPipelineError) as exc_info:
-        resolve_and_validate_music_track(music_path=str(missing_file))
-    assert "Background music file not found" in str(exc_info.value)
-
-
-def test_unsupported_music_format_raises_pipeline_error(tmp_path):
-    """Unsupported audio extensions (e.g. .ogg, .flac, .mp4, .txt) raise PipelineError."""
-    ogg_file = tmp_path / "track.ogg"
-    ogg_file.write_bytes(b"dummy ogg")
-
-    with pytest.raises(RenderPipelineError) as exc_info:
-        resolve_and_validate_music_track(music_path=str(ogg_file))
-    assert "Unsupported audio format for background music: '.ogg'" in str(exc_info.value)
-    assert "Only .mp3 and .wav are supported" in str(exc_info.value)
-
-
-def test_empty_music_file_raises_pipeline_error(tmp_path):
-    """0-byte audio file raises PipelineError."""
-    empty_wav = tmp_path / "empty.wav"
-    empty_wav.write_bytes(b"")
-
-    with pytest.raises(RenderPipelineError) as exc_info:
-        resolve_and_validate_music_track(music_path=str(empty_wav))
-    assert "Background music file is empty" in str(exc_info.value)
-
-
-def test_music_enabled_without_path_raises_pipeline_error():
-    """Explicitly enabling music without configuring a path raises PipelineError."""
-    with pytest.raises(RenderPipelineError) as exc_info:
-        resolve_and_validate_music_track(music_enabled=True, music_path=None)
-    assert "Background music is enabled, but no music track path is configured" in str(exc_info.value)
-
-
-# ==============================================================================
-# 3. FFmpeg Command Construction & Ducking Filter Graph Tests
-# ==============================================================================
-
-def test_ffmpeg_command_construction_without_music():
-    """Without music, command retains exact backward-compatible structure."""
+def test_ffmpeg_mux_command_construction():
+    """Canonical mux command pairs video copy with 44.1 kHz stereo 192k AAC audio."""
     temp_vid = Path("/tmp/temp_video.mp4")
-    narr_wav = Path("/tmp/continuous.wav")
+    audio_wav = Path("/tmp/soundtrack.wav")
     final_mp4 = Path("/tmp/final.mp4")
 
     cmd = build_audio_mux_command(
         temp_video_mp4=temp_vid,
-        continuous_audio_abs=narr_wav,
+        continuous_audio_abs=audio_wav,
         temp_final_mp4=final_mp4,
-        music_file_abs=None,
     )
 
     assert "-i" in cmd
     assert cmd[cmd.index("-i") + 1] == str(temp_vid)
-    assert cmd[cmd.index("-i", cmd.index(str(temp_vid)) + 1) + 1] == str(narr_wav)
+    assert cmd[cmd.index("-i", cmd.index(str(temp_vid)) + 1) + 1] == str(audio_wav)
     assert "-stream_loop" not in cmd
     assert "-map" in cmd
-    assert "1:a" in cmd
-    assert "-af" in cmd
-    assert "apad" in cmd
-
-
-def test_ffmpeg_command_construction_with_music():
-    """With music, command includes 3 inputs, -stream_loop -1, filter_complex, and maps [aout]."""
-    temp_vid = Path("/tmp/temp_video.mp4")
-    narr_wav = Path("/tmp/continuous.wav")
-    music_wav = Path("/tmp/music.wav")
-    final_mp4 = Path("/tmp/final.mp4")
-
-    cmd = build_audio_mux_command(
-        temp_video_mp4=temp_vid,
-        continuous_audio_abs=narr_wav,
-        temp_final_mp4=final_mp4,
-        music_file_abs=music_wav,
-        idle_volume=0.18,
-        duck_ratio=4.0,
-        duck_threshold=0.03,
-        attack_ms=150.0,
-        release_ms=350.0,
-    )
-
-    # Verify inputs: 0 is video, 1 is narration, 2 is looped music
-    assert "-stream_loop" in cmd
-    loop_idx = cmd.index("-stream_loop")
-    assert cmd[loop_idx + 1] == "-1"
-    assert cmd[loop_idx + 2] == "-i"
-    assert cmd[loop_idx + 3] == str(music_wav)
-
-    # Verify filter_complex presence
-    assert "-filter_complex" in cmd
-    fc_idx = cmd.index("-filter_complex")
-    fc_str = cmd[fc_idx + 1]
-
-    # Verify sidechaincompress signal routing:
-    # [bg] (input 0 to compressor) is compressed music
-    # [1:a] (input 1 to compressor) is narration control signal
-    assert "[2:a]volume=0.18[bg]" in fc_str
-    assert "[bg][1:a]sidechaincompress=threshold=0.030:ratio=4.0:attack=150:release=350[ducked]" in fc_str
-
-    # Verify amix mixing with duration=first and normalize=0 (prevents narration attenuation)
-    assert "[1:a][ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[mixed]" in fc_str
-
-    # Verify peak lookahead limiter
-    assert "[mixed]alimiter=limit=0.95[aout]" in fc_str
-
-    # Verify output mappings
-    assert "-map" in cmd
     assert "0:v" in cmd
-    assert "[aout]" in cmd
+    assert "1:a" in cmd
+    assert "-c:v" in cmd and "copy" in cmd
+    assert "-c:a" in cmd and "aac" in cmd
+    assert "-ar" in cmd and "44100" in cmd
+    assert "-ac" in cmd and "2" in cmd
+    assert "-af" in cmd and "apad" in cmd
     assert "-shortest" in cmd
-    assert "-movflags" in cmd
-    assert "+faststart" in cmd
+    assert "-movflags" in cmd and "+faststart" in cmd
 
 
 # ==============================================================================
-# 4. End-to-End Render Integration (Offline Fast Test with Local FFmpeg)
+# 3. End-to-End Render Integration (Canonical Multi-Bus Soundtrack via ResolvedAudioPlan)
 # ==============================================================================
 
-def test_render_step_with_background_music_integration(tmp_path, monkeypatch):
-    """Run local FFmpeg integration test rendering a mini video with ducked background music."""
+def test_render_step_with_canonical_resolved_audio_plan_integration(tmp_path, monkeypatch):
+    """Run local FFmpeg integration test rendering a mini video with canonical Phase 3D.3 mixed audio."""
     monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
     monkeypatch.setattr(settings, "render_fps", 30)
 
@@ -347,17 +240,74 @@ def test_render_step_with_background_music_integration(tmp_path, monkeypatch):
     video_dir = tmp_path / str(video.id)
     video_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Create synthetic scene image
+    # 1. Create synthetic scene image & narration WAV (1.5s)
     img1_rel = f"{video.id}/scene_01.png"
     (tmp_path / img1_rel).write_bytes(create_solid_png(1080, 1920, 30, 40, 50))
-
-    # 2. Create narration audio (1.0s)
     narr_rel = f"{video.id}/narration.wav"
-    (tmp_path / narr_rel).write_bytes(create_mock_wav(1.0, 24000))
+    (tmp_path / narr_rel).write_bytes(create_mock_wav(1.5, 24000))
 
-    # 3. Create short background music loop (0.5s)
-    music_file = tmp_path / "ambient_loop.wav"
-    music_file.write_bytes(create_mock_wav(0.5, 44100, frequency=220.0))
+    # 2. Register an eligible music track in an isolated temp audio catalog
+    lib_dir = tmp_path / "audio_lib"
+    cat = AudioLibraryCatalog(lib_dir)
+    music_rel = "music/test_pad.wav"
+    music_abs = lib_dir / music_rel
+    music_abs.parent.mkdir(parents=True, exist_ok=True)
+    music_abs.write_bytes(create_mock_wav(2.0, 44100, frequency=220.0))
+    music_asset = AudioAsset(
+        id="music_test_pad",
+        name="Test Pad",
+        asset_type="music",
+        description="Synthetic background pad",
+        tags=["ambient", "music"],
+        moods=["calm"],
+        technical=AudioTechnicalMetadata(
+            path=music_rel,
+            format="wav",
+            duration_seconds=2.0,
+            sample_rate=44100,
+            channels=1,
+            file_size_bytes=music_abs.stat().st_size,
+            checksum=compute_file_checksum(music_abs),
+            loudness=AudioLoudness(integrated_lufs=-18.0, rms_dbfs=-19.0, sample_peak_dbfs=-6.0, true_peak_dbtp=-6.0),
+        ),
+        license=AudioLicense(
+            acquisition_method="manual",
+            source_provider="test_fixture",
+            license_id="CC0-1.0",
+            commercial_use_allowed=True,
+            attribution_required=False,
+            verification_status="verified",
+            verification_date="2026-12-02",
+        ),
+    )
+    cat.register_asset(music_asset, check_file_on_disk=True)
+
+    resolved_plan = ResolvedAudioPlan(
+        items=[
+            ResolvedAudioItem(
+                intention=AudioIntention(
+                    intention_id="bg_music",
+                    asset_type="music",
+                    description="Calm background pad",
+                    anchor=AudioTimingAnchor(kind="entire_video"),
+                    playback=AudioPlaybackIntent(behavior="continuous", duration_mode="match_anchor", fade_in_seconds=0.1, fade_out_seconds=0.2),
+                    prominence="subtle",
+                ),
+                status="resolved",
+                selected_asset_id=music_asset.id,
+                selected_asset_path=music_asset.technical.path,
+                selected_asset_checksum=music_asset.technical.checksum,
+                selected_asset_duration_seconds=2.0,
+                playback_plan=ResolvedPlaybackPlan(
+                    behavior="continuous",
+                    duration_mode="match_anchor",
+                    fade_in_seconds=0.1,
+                    fade_out_seconds=0.2,
+                    prominence="subtle",
+                ),
+            )
+        ]
+    )
 
     prev = {
         "storyboard": {
@@ -370,7 +320,8 @@ def test_render_step_with_background_music_integration(tmp_path, monkeypatch):
                             {"id": "beat_1_1", "order": 1, "motion": {"movement": "push_in", "intensity": "subtle"}}
                         ],
                     }
-                ]
+                ],
+                "resolved_audio_plan": resolved_plan.model_dump(),
             }
         },
         "images": {
@@ -385,9 +336,9 @@ def test_render_step_with_background_music_integration(tmp_path, monkeypatch):
                     {
                         "index": 1,
                         "status": "ok",
-                        "duration_seconds": 1.0,
+                        "duration_seconds": 1.5,
                         "visual_beats": [
-                            {"id": "beat_1_1", "order": 1, "start_time": 0.0, "end_time": 1.0}
+                            {"id": "beat_1_1", "order": 1, "start_time": 0.0, "end_time": 1.5}
                         ],
                     }
                 ]
@@ -395,21 +346,22 @@ def test_render_step_with_background_music_integration(tmp_path, monkeypatch):
         },
     }
 
-    # Render with background music enabled
     res = generate_render_step(
         video=video,
         prev=prev,
         step=None,
-        music_path=str(music_file),
+        audio_catalog=cat,
     )
 
     final_video = Path(res["video_path"])
     assert final_video.is_file()
-    assert res["render"]["music"]["enabled"] is True
-    assert res["render"]["music"]["file"] == str(music_file.resolve())
-    assert res["meta"]["music_enabled"] is True
+    assert res["render"]["audio_source"] == "mixed_soundtrack"
+    assert res["render"]["audio_mix"]["status"] == "mixed"
+    assert res["render"]["audio_mix"]["mixed_count"] == 1
+    assert res["render"]["audio_mix"]["final_encoded_measurements"] is not None
+    assert res["meta"]["audio_mix"]["status"] == "mixed"
 
-    # Inspect rendered streams using ffprobe
+    import json
     probe = subprocess.run(
         [
             "ffprobe", "-v", "error",
@@ -422,7 +374,6 @@ def test_render_step_with_background_music_integration(tmp_path, monkeypatch):
         text=True,
         check=True,
     )
-    import json
     data = json.loads(probe.stdout)
 
     v_stream = next((s for s in data["streams"] if s["codec_type"] == "video"), None)
@@ -432,7 +383,6 @@ def test_render_step_with_background_music_integration(tmp_path, monkeypatch):
     assert a_stream["channels"] == 2
     assert a_stream["sample_rate"] == "44100"
 
-    # Verify duration matches narration (~1.0s) and does not run infinitely
     dur = float(data["format"]["duration"])
-    assert 0.9 <= dur <= 1.2
+    assert 1.4 <= dur <= 1.7
 

@@ -15,6 +15,8 @@ from ..deps import get_owned_channel, get_owned_video
 from ..models import Channel, PipelineJob, Video
 from ..queue.engine import JobConflictError, enqueue_step_job
 from ..schemas import (
+    AudioPlanRegenerateBody,
+    AudioRegenerateBody,
     JobOut,
     RerunBody,
     StepApproveBody,
@@ -291,6 +293,60 @@ def approve_step(
     return video
 
 
+@router.post("/videos/{video_id}/audio/plan/regenerate", response_model=VideoDetail, status_code=202)
+def regenerate_video_audio_plan(
+    body: AudioPlanRegenerateBody = AudioPlanRegenerateBody(),
+    video: Video = Depends(get_owned_video),
+    db: Session = Depends(get_db),
+):
+    """Enqueue dedicated AI audio-only planning regeneration on the existing storyboard.
+
+    Regenerates ONLY canonical `audio_intentions` and local `resolved_audio_plan` from the
+    current Video Bible `audio_direction`, script narration, and existing visual storyboard.
+    Never modifies script, visual scenes, visual beats, image prompts, images, motion plans,
+    voiceover WAV, alignment, or subtitle styling, and never automatically remuxes the video.
+    """
+    try:
+        pipeline.request_audio_plan_regeneration(
+            db,
+            video,
+            prompt=body.prompt,
+            force_refresh=body.force_refresh,
+            change_summary=body.change_summary,
+        )
+    except (JobConflictError, pipeline.PipelineError) as e:
+        raise HTTPException(409, str(e))
+    db.refresh(video)
+    return video
+
+
+@router.post("/videos/{video_id}/audio/regenerate", response_model=VideoDetail, status_code=202)
+def regenerate_video_audio(
+    body: AudioRegenerateBody = AudioRegenerateBody(),
+    video: Video = Depends(get_owned_video),
+    db: Session = Depends(get_db),
+):
+    """Enqueue lossless audio-only regeneration (Modes: remix, re_resolve, update_intentions).
+
+    Preserves unchanged images, narration, visual motion, video frames, and valid captioned video
+    streams via FFmpeg `-c:v copy` remuxing. Returns HTTP 409 with an explicit reason when the
+    video is not eligible for audio-only remuxing rather than triggering visual re-rendering.
+    """
+    try:
+        pipeline.request_audio_regeneration(
+            db,
+            video,
+            mode=body.mode,
+            audio_intentions=body.audio_intentions,
+            force_refresh=body.force_refresh,
+            change_summary=body.change_summary,
+        )
+    except (JobConflictError, pipeline.PipelineError) as e:
+        raise HTTPException(409, str(e))
+    db.refresh(video)
+    return video
+
+
 @router.get("/videos/{video_id}/jobs", response_model=list[JobOut])
 def list_video_jobs(video: Video = Depends(get_owned_video), db: Session = Depends(get_db)):
     """List all background queue jobs for this video."""
@@ -362,20 +418,44 @@ def download(
     captioned_file = None
     original_file = None
 
-    # Resolve authoritative original video path
-    if video.output_path and Path(video.output_path).is_file():
-        original_file = Path(video.output_path)
-    elif not getattr(video, "visual_style_id", None) and not getattr(video, "visual_style_snapshot", None):
-        cand = video_dir / "final_video.mp4"
-        if cand.is_file():
-            original_file = cand
-
-    # Clean topic slug for friendly filename in download header
-    topic_slug = re.sub(r"[^a-zA-Z0-9]+", "-", (video.topic or "video").lower()).strip("-") or "video"
+    def _safe_storage_file(raw_path: str | Path | None) -> Path | None:
+        if not raw_path:
+            return None
+        try:
+            cand = Path(str(raw_path)).resolve()
+            cand.relative_to(storage_root)
+            return cand if (cand.is_file() and cand.stat().st_size > 0) else None
+        except (ValueError, OSError):
+            return None
 
     steps = list(getattr(video, "steps", None) or [])
     render_step = next((s for s in steps if s.name == "render"), None)
     subtitles_step = next((s for s in steps if s.name in ("subtitles", "subtitle")), None)
+    storyboard_step = next((s for s in steps if s.name == "storyboard"), None)
+
+    sb_audio_dir_stale = bool(
+        storyboard_step
+        and isinstance(storyboard_step.output, dict)
+        and isinstance(storyboard_step.output.get("meta"), dict)
+        and storyboard_step.output["meta"].get("audio_direction_stale") is True
+    )
+
+    # Resolve authoritative original video path (preferring immutable generation artifact over convenience file)
+    render_auth_path: str | None = None
+    if render_step and isinstance(render_step.output, dict):
+        r_inner = render_step.output.get("render") if isinstance(render_step.output.get("render"), dict) else {}
+        render_auth_path = r_inner.get("video_path") or render_step.output.get("video_path")
+
+    original_file = _safe_storage_file(render_auth_path) or _safe_storage_file(video.output_path)
+    if (
+        original_file is None
+        and not getattr(video, "visual_style_id", None)
+        and not getattr(video, "visual_style_snapshot", None)
+    ):
+        original_file = _safe_storage_file(video_dir / "final_video.mp4")
+
+    # Clean topic slug for friendly filename in download header
+    topic_slug = re.sub(r"[^a-zA-Z0-9]+", "-", (video.topic or "video").lower()).strip("-") or "video"
 
     if captioned:
         if steps:
@@ -394,7 +474,7 @@ def download(
             sub_meta = sub_output.get("meta") if isinstance(sub_output.get("meta"), dict) else {}
             captioned_burned_flag = sub_meta.get("captioned_burned")
 
-            has_stale_step = any(s.status == "stale" for s in steps)
+            has_stale_step = any(s.status == "stale" for s in steps) or sb_audio_dir_stale
             has_reset_upstream_with_old_subs = bool(
                 subtitles_step
                 and subtitles_step.output
@@ -422,14 +502,11 @@ def download(
         if subtitles_step and isinstance(subtitles_step.output, dict):
             sub_dict = subtitles_step.output.get("subtitles") or {}
             cap_cand = sub_dict.get("captioned_video_path") or subtitles_step.output.get("captioned_video_path")
-            if cap_cand and Path(cap_cand).is_file():
-                captioned_file = Path(cap_cand)
+            captioned_file = _safe_storage_file(cap_cand)
 
         # Fallback to canonical filename ONLY for legacy unconfigured videos without visual style
         if not captioned_file and not getattr(video, "visual_style_id", None) and not getattr(video, "visual_style_snapshot", None):
-            cand = video_dir / "final_video_captioned.mp4"
-            if cand.is_file():
-                captioned_file = cand
+            captioned_file = _safe_storage_file(video_dir / "final_video_captioned.mp4")
 
         if captioned_file and captioned_file.is_file() and captioned_file.stat().st_size > 0:
             headers = {
@@ -451,6 +528,7 @@ def download(
                 raise HTTPException(404, "Original uncaptioned video is currently rendering and not available yet")
             if (
                 render_step.status == "stale"
+                or sb_audio_dir_stale
                 or any(s.status == "stale" for s in upstream_before_render)
                 or (
                     render_step.output

@@ -541,7 +541,10 @@ def test_full_storyboard_step_mock(monkeypatch):
     assert meta["provider"] == "mock"
     assert meta["task"] == "storyboard"
     assert meta["revision"] is False
-    assert "storyboard-v7:" in meta["prompt_version"] or "storyboard-v6:" in meta["prompt_version"] or "storyboard-v5:" in meta["prompt_version"] or "storyboard-v4:" in meta["prompt_version"]
+    assert any(
+        tag in meta["prompt_version"]
+        for tag in ("storyboard-v8:", "storyboard-v7:", "storyboard-v6:", "storyboard-v5:", "storyboard-v4:")
+    )
 
 
 def test_full_storyboard_step_revision_mode(monkeypatch):

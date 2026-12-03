@@ -2,6 +2,7 @@
 To go real, replace a handler with one that calls your LLM/image/TTS provider
 and returns a JSON-serialisable dict. Signature: (video, prev_outputs, step) -> dict
 """
+import copy
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -271,6 +272,12 @@ def approve_step(db: Session, video: Video, step_name: str) -> VideoStep:
 
     # Strict validation of Storyboard before approval
     if step.name == "storyboard":
+        if isinstance(step.output, dict) and isinstance(step.output.get("meta"), dict):
+            if step.output["meta"].get("audio_direction_stale") is True:
+                raise PipelineError(
+                    "Cannot approve storyboard: audio intentions are stale after a Video Bible "
+                    "audio_direction update. Regenerate audio intentions first."
+                )
         from .steps.storyboard import validate_storyboard_narrative_and_beats
         script_step = next((s for s in (video.steps or []) if s.name == "script"), None)
         script_data = script_step.output.get("script", {}) if (script_step and isinstance(script_step.output, dict)) else {}
@@ -440,6 +447,82 @@ def _preserve_beat_final_prompts(old_output: dict[str, Any], new_output: dict[st
                         bn["final_prompt"] = bo["final_prompt"]
 
 
+def _reconcile_storyboard_audio_plan(
+    old_output: dict | None,
+    candidate_output: dict,
+    video: Video,
+    *,
+    force_refresh: bool = False,
+    reuse_source_plan: dict | None = None,
+) -> None:
+    """Re-resolve storyboard resolved_audio_plan authoritatively on the server.
+
+    Ensures client-supplied `resolved_audio_plan` data can never bypass server-side
+    eligibility, contextual suitability, or SHA-256 disk integrity checks.
+    Leaves legacy storyboards with no audio planning fields untouched.
+    """
+    from .audio.planning import AudioIntention
+    from .audio.resolver import AudioResolver
+
+    old_sb = (
+        old_output.get("storyboard")
+        if isinstance(old_output, dict) and isinstance(old_output.get("storyboard"), dict)
+        else (old_output if isinstance(old_output, dict) else {})
+    )
+    cand_sb = (
+        candidate_output.get("storyboard")
+        if isinstance(candidate_output.get("storyboard"), dict)
+        else candidate_output
+    )
+    if not isinstance(cand_sb, dict):
+        return
+
+    # Always strip any client-provided resolved_audio_plan before server-side resolution
+    had_client_plan = "resolved_audio_plan" in cand_sb
+    cand_sb.pop("resolved_audio_plan", None)
+
+    has_audio_state = (
+        "audio_intentions" in cand_sb
+        or "audio_intentions" in old_sb
+        or "resolved_audio_plan" in old_sb
+        or had_client_plan
+        or force_refresh
+    )
+    if not has_audio_state:
+        return
+
+    raw_intentions = cand_sb.get("audio_intentions")
+    if raw_intentions is None:
+        raw_intentions = old_sb.get("audio_intentions") or []
+    intentions = [
+        it if isinstance(it, AudioIntention) else AudioIntention.model_validate(it)
+        for it in raw_intentions
+    ]
+
+    # Collect global context constraints from authoritative Video Bible step (if present)
+    global_constraints: list[str] = []
+    vb_step = next((s for s in (video.steps or []) if s.name == "video_bible"), None)
+    vb_dict = None
+    if vb_step and isinstance(vb_step.output, dict):
+        vb_dict = vb_step.output.get("video_bible") if isinstance(vb_step.output.get("video_bible"), dict) else vb_step.output
+    elif isinstance(cand_sb.get("video_bible"), dict):
+        vb_dict = cand_sb.get("video_bible")
+    if isinstance(vb_dict, dict) and isinstance(vb_dict.get("audio_direction"), dict):
+        raw_c = vb_dict["audio_direction"].get("context_constraints") or []
+        global_constraints = [str(c).strip() for c in raw_c if c and str(c).strip()]
+
+    prev_plan = reuse_source_plan if reuse_source_plan is not None else old_sb.get("resolved_audio_plan")
+    resolver = AudioResolver()
+    rebuilt = resolver.resolve_plan(
+        intentions=intentions,
+        global_constraints=global_constraints,
+        previous_plan=prev_plan,
+        force_refresh=force_refresh,
+    )
+    cand_sb["audio_intentions"] = [it.model_dump(mode="json") for it in intentions]
+    cand_sb["resolved_audio_plan"] = rebuilt.model_dump(mode="json")
+
+
 def update_step_content(
     db: Session,
     video: Video,
@@ -459,20 +542,36 @@ def update_step_content(
     if not target.output:
         raise PipelineError("Cannot edit step without existing output")
 
-    # Transactional publication locking
-    from .db import acquire_video_publication_lock
-    acquire_video_publication_lock(db, video.id)
-
     # Construct candidate new output in memory for validation and change classification
+    audio_force_refresh = False
     new_output = dict(target.output)
     for k, v in updated_payload.items():
+        if k == "audio_force_refresh":
+            audio_force_refresh = bool(v)
+            continue
         if isinstance(v, dict) and isinstance(new_output.get(k), dict):
-            new_output[k] = {**new_output[k], **v}
+            merged_sub = {**new_output[k], **v}
+            if k == "storyboard" and "audio_force_refresh" in merged_sub:
+                audio_force_refresh = bool(merged_sub.pop("audio_force_refresh"))
+            new_output[k] = merged_sub
         else:
             new_output[k] = v
 
-    change_type: str = "non_motion"
+    # Never allow client PATCH to clear server-authoritative audio_direction_stale flag on storyboard
     if target.name == "storyboard":
+        prev_meta = target.output.get("meta") if isinstance(target.output.get("meta"), dict) else {}
+        if prev_meta.get("audio_direction_stale") is True:
+            new_meta = dict(new_output.get("meta")) if isinstance(new_output.get("meta"), dict) else {}
+            new_meta["audio_direction_stale"] = True
+            new_output["meta"] = new_meta
+
+    change_type: str = "non_motion"
+    vb_change_type: str = "non_audio"
+    if target.name == "video_bible":
+        from .steps.video_bible import classify_video_bible_changes
+        vb_change_type = classify_video_bible_changes(target.output, new_output)
+    elif target.name == "storyboard":
+        from .audio.planning import validate_audio_intentions
         from .steps.storyboard import classify_storyboard_changes, validate_storyboard_narrative_and_beats
 
         sb_content = new_output.get("storyboard") if isinstance(new_output.get("storyboard"), dict) else new_output
@@ -493,8 +592,30 @@ def update_step_content(
         else:
             _validate_storyboard_beats_directly(scenes)
 
+        edited_audio_intentions = sb_content.get("audio_intentions") if isinstance(sb_content, dict) else None
+        if edited_audio_intentions is not None:
+            if not isinstance(edited_audio_intentions, list):
+                raise PipelineError("Cannot update storyboard: 'audio_intentions' must be a list.")
+            audio_errors = validate_audio_intentions(
+                edited_audio_intentions,
+                scenes=scenes,
+                script_narration=script_narration,
+            )
+            if audio_errors:
+                raise PipelineError(
+                    "Cannot update storyboard: invalid audio intention(s): " + "; ".join(audio_errors)
+                )
+
+        # Authoritatively rebuild resolved_audio_plan server-side (ignoring any client-supplied plan)
+        _reconcile_storyboard_audio_plan(
+            old_output=target.output,
+            candidate_output=new_output,
+            video=video,
+            force_refresh=audio_force_refresh,
+        )
+
         change_type = classify_storyboard_changes(target.output, new_output)
-        if change_type == "motion_only":
+        if change_type in ("motion_only", "audio_only", "motion_and_audio_only"):
             _preserve_beat_final_prompts(target.output, new_output)
 
     # Active jobs and running steps handling
@@ -505,12 +626,17 @@ def update_step_content(
         )
     ).all()
 
-    if target.name == "storyboard" and change_type == "motion_only":
+    if target.name == "storyboard" and change_type in ("motion_only", "audio_only", "motion_and_audio_only"):
         upstream_step_names = ("script", "storyboard", "images", "voiceover")
         upstream_running = [s for s in video.steps if s.name in upstream_step_names and s.status == "running"]
         upstream_jobs = [j for j in active_jobs if j.step_name in upstream_step_names]
         if upstream_running or upstream_jobs:
-            raise PipelineError("Cannot modify storyboard motion while upstream generation jobs are active")
+            kind_label = {
+                "motion_only": "motion",
+                "audio_only": "audio",
+                "motion_and_audio_only": "motion and audio",
+            }[change_type]
+            raise PipelineError(f"Cannot modify storyboard {kind_label} while upstream generation jobs are active")
 
         # Safely cancel/supersede downstream render/subtitle jobs
         now = _now()
@@ -569,8 +695,8 @@ def update_step_content(
         if change_type == "no_op":
             # No-op: keep all downstream steps and outputs untouched
             pass
-        elif change_type == "motion_only":
-            # Motion-only edit: preserve Images and Voiceover.
+        elif change_type in ("motion_only", "audio_only", "motion_and_audio_only"):
+            # Motion-only, audio-only, or combined motion+audio edit: preserve Script, Images, Voiceover, and alignment.
             # Invalidate ONLY render and subtitles.
             for s in video.steps:
                 if s.name in ("render", "subtitles", "subtitle") and s.status in ("done", "awaiting_approval", "running"):
@@ -584,11 +710,16 @@ def update_step_content(
                 sub_out = dict(subtitles_step.output)
                 sub_out["captioned_video_path"] = None
                 if isinstance(sub_out.get("subtitles"), dict):
-                    sub_out["subtitles"] = {
+                    sub_inner_upd = {
                         **sub_out["subtitles"],
                         "captioned_file": None,
                         "captioned_video_path": None,
                     }
+                    # Preserve subtitles["visual_provenance"] on audio_only edits so Phase 3E can
+                    # losslessly remux the unchanged captioned video stream without re-burning ASS!
+                    if change_type != "audio_only":
+                        sub_inner_upd["visual_provenance"] = None
+                    sub_out["subtitles"] = sub_inner_upd
                 if isinstance(sub_out.get("meta"), dict):
                     sub_out["meta"] = {
                         **sub_out["meta"],
@@ -601,6 +732,22 @@ def update_step_content(
                     s.status = "stale"
             video.output_path = None
             video.status = "in_progress"
+    elif target.name == "video_bible" and vb_change_type == "no_op":
+        pass
+    elif target.name == "video_bible" and vb_change_type == "audio_direction_only":
+        # Phase 3E Section 9: audio_direction-only edits preserve creative_direction, script, images,
+        # and voiceover, while invalidating storyboard audio intentions, render, and subtitles so
+        # stale plans are never silently treated as authoritative.
+        for s in video.steps:
+            if s.name in ("storyboard", "render", "subtitles", "subtitle") and s.status in ("done", "awaiting_approval", "running"):
+                s.status = "stale"
+            if s.name == "storyboard" and isinstance(s.output, dict):
+                sb_out = dict(s.output)
+                sb_meta = dict(sb_out.get("meta")) if isinstance(sb_out.get("meta"), dict) else {}
+                sb_meta["audio_direction_stale"] = True
+                sb_out["meta"] = sb_meta
+                s.output = sb_out
+        video.status = "in_progress"
     else:
         for s in video.steps:
             if s.position > target.position and s.status in ("done", "awaiting_approval", "running"):
@@ -634,12 +781,46 @@ def rollback_step(db: Session, video: Video, step_name: str, target_version: int
     if not revision:
         raise PipelineError(f"Revision version {target_version} not found for step '{step_name}'")
 
-    restored_output = dict(revision.output) if isinstance(revision.output, dict) else revision.output
+    restored_output = copy.deepcopy(revision.output) if isinstance(revision.output, dict) else revision.output
 
     change_type: str = "non_motion"
-    if target.name == "storyboard":
+    vb_change_type: str = "non_audio"
+    if target.name == "video_bible":
+        from .steps.video_bible import classify_video_bible_changes
+        vb_change_type = classify_video_bible_changes(target.output, restored_output)
+    elif target.name == "storyboard":
         from .steps.storyboard import classify_storyboard_changes
+
+        if isinstance(restored_output, dict):
+            restored_sb = (
+                restored_output.get("storyboard")
+                if isinstance(restored_output.get("storyboard"), dict)
+                else restored_output
+            )
+            restored_plan_snapshot = (
+                copy.deepcopy(restored_sb.get("resolved_audio_plan"))
+                if isinstance(restored_sb, dict)
+                else None
+            )
+            _reconcile_storyboard_audio_plan(
+                old_output=restored_output,
+                candidate_output=restored_output,
+                video=video,
+                force_refresh=False,
+                reuse_source_plan=restored_plan_snapshot,
+            )
+
         change_type = classify_storyboard_changes(target.output, restored_output)
+        # Preserve server-authoritative audio_direction_stale if restored revision doesn't match current Video Bible
+        if isinstance(restored_output, dict):
+            from .audio.ai_planner import compute_audio_direction_hash
+            vb_st = next((s for s in (video.steps or []) if s.name == "video_bible"), None)
+            prev_meta = target.output.get("meta") if isinstance(target.output, dict) and isinstance(target.output.get("meta"), dict) else {}
+            rest_meta = dict(restored_output.get("meta")) if isinstance(restored_output.get("meta"), dict) else {}
+            curr_ad_hash = compute_audio_direction_hash(vb_st.output if (vb_st and isinstance(vb_st.output, dict)) else None)
+            if prev_meta.get("audio_direction_stale") is True and rest_meta.get("audio_direction_hash") != curr_ad_hash:
+                rest_meta["audio_direction_stale"] = True
+                restored_output["meta"] = rest_meta
 
     active_jobs = db.scalars(
         select(PipelineJob).where(
@@ -648,12 +829,17 @@ def rollback_step(db: Session, video: Video, step_name: str, target_version: int
         )
     ).all()
 
-    if target.name == "storyboard" and change_type == "motion_only":
+    if target.name == "storyboard" and change_type in ("motion_only", "audio_only", "motion_and_audio_only"):
         upstream_step_names = ("script", "storyboard", "images", "voiceover")
         upstream_running = [s for s in video.steps if s.name in upstream_step_names and s.status == "running"]
         upstream_jobs = [j for j in active_jobs if j.step_name in upstream_step_names]
         if upstream_running or upstream_jobs:
-            raise PipelineError("Cannot roll back storyboard motion while upstream generation jobs are active")
+            kind_label = {
+                "motion_only": "motion",
+                "audio_only": "audio",
+                "motion_and_audio_only": "motion and audio",
+            }[change_type]
+            raise PipelineError(f"Cannot roll back storyboard {kind_label} while upstream generation jobs are active")
 
         now = _now()
         for job in active_jobs:
@@ -713,7 +899,7 @@ def rollback_step(db: Session, video: Video, step_name: str, target_version: int
     if target.name == "storyboard":
         if change_type == "no_op":
             pass
-        elif change_type == "motion_only":
+        elif change_type in ("motion_only", "audio_only", "motion_and_audio_only"):
             for s in video.steps:
                 if s.name in ("render", "subtitles", "subtitle") and s.status in ("done", "awaiting_approval", "running"):
                     s.status = "stale"
@@ -725,11 +911,14 @@ def rollback_step(db: Session, video: Video, step_name: str, target_version: int
                 sub_out = dict(subtitles_step.output)
                 sub_out["captioned_video_path"] = None
                 if isinstance(sub_out.get("subtitles"), dict):
-                    sub_out["subtitles"] = {
+                    sub_inner_upd = {
                         **sub_out["subtitles"],
                         "captioned_file": None,
                         "captioned_video_path": None,
                     }
+                    if change_type != "audio_only":
+                        sub_inner_upd["visual_provenance"] = None
+                    sub_out["subtitles"] = sub_inner_upd
                 if isinstance(sub_out.get("meta"), dict):
                     sub_out["meta"] = {
                         **sub_out["meta"],
@@ -742,6 +931,19 @@ def rollback_step(db: Session, video: Video, step_name: str, target_version: int
                     s.status = "stale"
             video.output_path = None
             video.status = "in_progress"
+    elif target.name == "video_bible" and vb_change_type == "no_op":
+        pass
+    elif target.name == "video_bible" and vb_change_type == "audio_direction_only":
+        for s in video.steps:
+            if s.name in ("storyboard", "render", "subtitles", "subtitle") and s.status in ("done", "awaiting_approval", "running"):
+                s.status = "stale"
+            if s.name == "storyboard" and isinstance(s.output, dict):
+                sb_out = dict(s.output)
+                sb_meta = dict(sb_out.get("meta")) if isinstance(sb_out.get("meta"), dict) else {}
+                sb_meta["audio_direction_stale"] = True
+                sb_out["meta"] = sb_meta
+                s.output = sb_out
+        video.status = "in_progress"
     else:
         for s in video.steps:
             if s.position > target.position and s.status in ("done", "awaiting_approval", "running"):
@@ -757,5 +959,264 @@ def rollback_step(db: Session, video: Video, step_name: str, target_version: int
     db.commit()
     db.refresh(target)
     return target
+
+
+def request_audio_regeneration(
+    db: Session,
+    video: Video,
+    *,
+    mode: str = "remix",
+    audio_intentions: list[dict[str, Any]] | None = None,
+    force_refresh: bool = False,
+    change_summary: str | None = None,
+) -> PipelineJob:
+    """Validate eligibility, reconcile audio plan for mode A/B/C, and enqueue audio-only render job.
+
+    Modes:
+    - "remix": Re-mix existing storyboard audio intentions using existing valid resolved assets.
+    - "re_resolve": Re-resolve existing storyboard audio intentions with fresh local asset selection.
+    - "update_intentions": Update storyboard audio_intentions and resolve changed intentions
+      (preserving unchanged selections unless force_refresh=True).
+
+    Raises PipelineError (mapped to HTTP 409) if the video is not eligible for lossless audio-only
+    remuxing — never silently triggers image generation, TTS, or full visual re-encoding.
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+    from .audio.planning import validate_audio_intentions
+    from .audio.remux import compute_audio_plan_identity_hash
+    from .db import acquire_video_publication_lock
+    from .queue.engine import enqueue_step_job
+    from .steps.render import check_video_audio_remux_eligibility
+
+    if mode not in ("remix", "re_resolve", "update_intentions"):
+        raise PipelineError(f"Unsupported audio regeneration mode '{mode}'.")
+    if mode == "update_intentions" and audio_intentions is None:
+        raise PipelineError("audio_intentions is required when mode='update_intentions'.")
+
+    acquire_video_publication_lock(db, video.id)
+
+    # Reject if any upstream generation step is running or queued
+    active_jobs = db.scalars(
+        select(PipelineJob).where(
+            PipelineJob.video_id == video.id,
+            PipelineJob.status.in_(["queued", "running"]),
+        )
+    ).all()
+    if any(j.step_name in ("creative_direction", "video_bible", "script", "storyboard", "images", "voiceover") for j in active_jobs):
+        raise PipelineError("Cannot regenerate audio while upstream generation jobs are active.")
+    if any(j.step_name == "render" for j in active_jobs):
+        raise PipelineError("A render/audio regeneration job is already queued or running for this video.")
+    if any(s.status == "running" for s in (video.steps or [])):
+        raise PipelineError("A pipeline step is currently running; wait for it to finish.")
+
+    sb_step = next((s for s in (video.steps or []) if s.name == "storyboard"), None)
+    render_step = next((s for s in (video.steps or []) if s.name == "render"), None)
+    sub_step = next((s for s in (video.steps or []) if s.name in ("subtitles", "subtitle")), None)
+    images_step = next((s for s in (video.steps or []) if s.name == "images"), None)
+    vo_step = next((s for s in (video.steps or []) if s.name == "voiceover"), None)
+
+    if not sb_step or not isinstance(sb_step.output, dict):
+        raise PipelineError("Audio-only regeneration unavailable: storyboard output is missing.")
+    sb_meta_check = sb_step.output.get("meta") if isinstance(sb_step.output.get("meta"), dict) else {}
+    if sb_step.status == "stale" or sb_meta_check.get("audio_direction_stale") is True:
+        raise PipelineError(
+            "Audio-only regeneration unavailable: storyboard audio intentions are stale after a Video Bible "
+            "audio_direction update. Regenerate AI audio intentions first."
+        )
+    if sb_step.status != "done":
+        raise PipelineError(
+            f"Audio-only regeneration unavailable: storyboard must be approved and done (status: {sb_step.status})."
+        )
+    if not images_step or images_step.status != "done" or not isinstance(images_step.output, dict):
+        raise PipelineError("Audio-only regeneration unavailable: completed images step is required.")
+    if not vo_step or vo_step.status != "done" or not isinstance(vo_step.output, dict):
+        raise PipelineError("Audio-only regeneration unavailable: completed voiceover step is required.")
+    if not render_step or not isinstance(render_step.output, dict):
+        raise PipelineError("Audio-only regeneration unavailable: no existing render output to reuse.")
+
+    # Verify visual stream reuse eligibility BEFORE mutating storyboard or enqueuing!
+    prev_map = {
+        "storyboard": sb_step.output,
+        "images": images_step.output,
+        "voiceover": vo_step.output,
+    }
+    elig = check_video_audio_remux_eligibility(
+        video=video,
+        prev=prev_map,
+        previous_render_output=render_step.output,
+        previous_subtitles_output=(sub_step.output if (sub_step and isinstance(sub_step.output, dict)) else None),
+    )
+    if not elig.eligible:
+        raise PipelineError(f"Audio-only regeneration unavailable: {elig.reason}")
+
+    # Reconcile storyboard audio plan for Modes A / B / C
+    sb_candidate = copy.deepcopy(sb_step.output)
+    sb_inner = sb_candidate.get("storyboard") if isinstance(sb_candidate.get("storyboard"), dict) else sb_candidate
+    scenes = sb_inner.get("scenes") if isinstance(sb_inner, dict) else []
+    script_step = next((s for s in (video.steps or []) if s.name == "script"), None)
+    script_data = script_step.output.get("script", {}) if (script_step and isinstance(script_step.output, dict)) else {}
+    script_narration = script_data.get("narration", "")
+
+    if mode == "update_intentions":
+        if not isinstance(audio_intentions, list):
+            raise PipelineError("audio_intentions must be a list.")
+        errs = validate_audio_intentions(audio_intentions, scenes=scenes or [], script_narration=script_narration)
+        if errs:
+            raise PipelineError("Invalid audio intention(s): " + "; ".join(errs))
+        sb_inner["audio_intentions"] = audio_intentions
+
+    eff_force_refresh = bool(force_refresh or mode == "re_resolve")
+    if mode in ("re_resolve", "update_intentions") or eff_force_refresh:
+        record_revision(
+            db=db,
+            step=sb_step,
+            output=sb_step.output,
+            change_summary=f"Snapshot before audio regeneration ({mode})",
+            user_prompt=sb_step.user_prompt,
+        )
+        _reconcile_storyboard_audio_plan(
+            old_output=sb_step.output,
+            candidate_output=sb_candidate,
+            video=video,
+            force_refresh=eff_force_refresh,
+        )
+        sb_step.output = sb_candidate
+        flag_modified(sb_step, "output")
+        record_revision(
+            db=db,
+            step=sb_step,
+            output=sb_step.output,
+            change_summary=change_summary or f"Audio-only regeneration ({mode})",
+            user_prompt=sb_step.user_prompt,
+        )
+
+    audio_plan_hash = compute_audio_plan_identity_hash(sb_step.output)
+
+    # Stamp ephemeral audio-only regeneration request onto render_step.output (zero DB migrations!)
+    render_out = copy.deepcopy(render_step.output)
+    render_out["_pending_audio_regeneration"] = {
+        "mode": mode,
+        "strict_audio_only": True,
+        "audio_plan_identity_hash": audio_plan_hash,
+        "requested_at": _now().isoformat(),
+    }
+    render_step.output = render_out
+    flag_modified(render_step, "output")
+
+    # Cancel any queued subtitle jobs while keeping existing valid MP4 files untouched until promotion
+    now = _now()
+    for j in active_jobs:
+        if j.step_name in ("subtitles", "subtitle"):
+            j.status = "cancelled"
+            j.finished_at = now
+            j.lease_token = None
+            j.lease_expires_at = None
+
+    # Enqueue strictly through the existing PostgreSQL queue worker!
+    return enqueue_step_job(db, video.id, "render", run_all=False)
+
+
+def request_audio_plan_regeneration(
+    db: Session,
+    video: Video,
+    *,
+    prompt: str | None = None,
+    force_refresh: bool = False,
+    change_summary: str | None = None,
+) -> PipelineJob:
+    """Validate preconditions and enqueue a dedicated AI audio-only planning job on the storyboard step.
+
+    Never regenerates or modifies script, scenes, visual beats, image prompts, generated images,
+    motion plans, narration WAV, alignment, or subtitle styling, and never automatically remuxes
+    the video upon completion.
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+    from .audio.ai_planner import (
+        compute_audio_direction_hash,
+        compute_storyboard_visual_context_hash,
+    )
+    from .db import acquire_video_publication_lock
+    from .queue.engine import enqueue_step_job
+
+    acquire_video_publication_lock(db, video.id)
+
+    active_jobs = db.scalars(
+        select(PipelineJob).where(
+            PipelineJob.video_id == video.id,
+            PipelineJob.status.in_(["queued", "running"]),
+        )
+    ).all()
+    if any(
+        j.step_name in ("creative_direction", "video_bible", "script", "storyboard", "images", "voiceover")
+        for j in active_jobs
+    ):
+        raise PipelineError(
+            "Cannot regenerate AI audio plan while upstream or storyboard jobs are queued or running."
+        )
+    if any(j.step_name == "render" and j.status == "running" for j in active_jobs):
+        raise PipelineError(
+            "Cannot regenerate AI audio plan while a render job is actively executing."
+        )
+    if any(s.status == "running" for s in (video.steps or [])):
+        raise PipelineError("A pipeline step is currently running; wait for it to finish.")
+
+    sb_step = next((s for s in (video.steps or []) if s.name == "storyboard"), None)
+    script_step = next((s for s in (video.steps or []) if s.name == "script"), None)
+    vb_step = next((s for s in (video.steps or []) if s.name == "video_bible"), None)
+
+    if not script_step or script_step.status != "done" or not isinstance(script_step.output, dict):
+        raise PipelineError("AI audio planning unavailable: completed script step is required.")
+    if vb_step is not None and vb_step.status not in ("done", "awaiting_approval"):
+        raise PipelineError(
+            f"AI audio planning unavailable: video_bible step is not ready (status: {vb_step.status})."
+        )
+    if not sb_step or not isinstance(sb_step.output, dict):
+        raise PipelineError("AI audio planning unavailable: existing storyboard output is required.")
+    sb_inner = (
+        sb_step.output.get("storyboard")
+        if isinstance(sb_step.output.get("storyboard"), dict)
+        else sb_step.output
+    )
+    if not isinstance(sb_inner, dict) or not sb_inner.get("scenes"):
+        raise PipelineError("AI audio planning unavailable: existing storyboard has no scenes.")
+
+    expected_audio_dir_hash = compute_audio_direction_hash(
+        vb_step.output if (vb_step and isinstance(vb_step.output, dict)) else None
+    )
+    expected_visual_ctx_hash = compute_storyboard_visual_context_hash(sb_step.output, script_step.output)
+    prev_meta = sb_step.output.get("meta") if isinstance(sb_step.output.get("meta"), dict) else {}
+
+    sb_out = copy.deepcopy(sb_step.output)
+    sb_out["_pending_audio_plan_regeneration"] = {
+        "mode": "ai_audio_plan",
+        "prompt": prompt,
+        "force_refresh": bool(force_refresh),
+        "change_summary": change_summary,
+        "expected_audio_direction_hash": expected_audio_dir_hash,
+        "expected_storyboard_visual_context_hash": expected_visual_ctx_hash,
+        "previous_status": sb_step.status,
+        "previous_audio_direction_stale": bool(prev_meta.get("audio_direction_stale") or sb_step.status == "stale"),
+        "requested_at": _now().isoformat(),
+    }
+    sb_step.output = sb_out
+    flag_modified(sb_step, "output")
+
+    # Cancel any queued render/subtitles jobs while leaving existing MP4s untouched until user explicitly remuxes
+    now = _now()
+    for j in active_jobs:
+        if j.step_name in ("render", "subtitles", "subtitle") and j.status == "queued":
+            j.status = "cancelled"
+            j.finished_at = now
+            j.lease_token = None
+            j.lease_expires_at = None
+
+    return enqueue_step_job(
+        db,
+        video.id,
+        "storyboard",
+        run_all=False,
+        allow_self_awaiting_approval=True,
+    )
+
 
 

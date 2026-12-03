@@ -418,25 +418,13 @@ class ArtDirection(BaseModel):
     negative_anchors: list[str] = Field(default_factory=list)
 
 
+from app.audio.planning import AudioDirection, AudioIntention, MusicCueDirection
+
+
 class CinematographyProfile(BaseModel):
     aspect_ratio: str = "9:16 vertical"
     subject_safe_zone: str = "upper 55% of viewport"
     caption_safe_zone: str = "lower 35% of viewport"
-
-
-class FoleySound(BaseModel):
-    id: str
-    cue_name: str
-    asset_file: str
-
-
-class AudioDirection(BaseModel):
-    voice_identifier: str = "am_adam"
-    default_speech_speed: float = 1.0
-    ambient_bed_track: str | None = None
-    music_bed_track: str | None = None
-    music_duck_db: float = -15.0
-    foley_palette: list[FoleySound] = Field(default_factory=list)
 
 
 class SubtitleProfile(BaseModel):
@@ -576,12 +564,6 @@ class CharacterState(BaseModel):
     action_in_progress: str
 
 
-class FoleyCue(BaseModel):
-    foley_id: str
-    offset_seconds: float = 0.0
-    relative_volume: float = 1.0
-
-
 VisualIntentType = Literal[
     "establishing",
     "action_event",
@@ -631,7 +613,6 @@ class StoryboardBeat(BaseModel):
     )
     character_state: CharacterState | None = None
     environment_state_override: str | None = None
-    foley_cues: list[FoleyCue] = Field(default_factory=list)
     final_prompt: str | None = None
 
     @model_validator(mode="before")
@@ -653,6 +634,116 @@ class StoryboardBeat(BaseModel):
 
 class StoryboardOutput(BaseModel):
     beats: list[StoryboardBeat] = Field(default_factory=list)
+    audio_intentions: list[AudioIntention] = Field(default_factory=list)
+
+
+class AudioRegenerateBody(BaseModel):
+    """Request payload for POST /videos/{video_id}/audio/regenerate (Phase 3E)."""
+
+    mode: Literal["remix", "re_resolve", "update_intentions"] = "remix"
+    audio_intentions: list[dict[str, Any]] | None = None
+    force_refresh: bool = False
+    change_summary: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_mode_payload(self) -> "AudioRegenerateBody":
+        if self.mode == "update_intentions" and self.audio_intentions is None:
+            raise ValueError("audio_intentions is required when mode='update_intentions'.")
+        if self.mode != "update_intentions" and self.audio_intentions is not None:
+            raise ValueError(f"audio_intentions is only valid for mode='update_intentions', not '{self.mode}'.")
+        return self
+
+
+class AudioPlanRegenerateBody(BaseModel):
+    """Request payload for POST /videos/{video_id}/audio/plan/regenerate (Phase 3F.1)."""
+
+    prompt: str | None = Field(
+        default=None,
+        max_length=1000,
+        description="Optional creative revision guidance for regenerating storyboard audio intentions only.",
+    )
+    force_refresh: bool = Field(
+        default=False,
+        description="When True, re-resolves all generated intentions fresh against the local audio library.",
+    )
+    change_summary: str | None = Field(default=None, max_length=300)
+
+
+class AudioLibraryRegionOut(BaseModel):
+    start_sec: float
+    end_sec: float
+    description: str | None = None
+    event_identity: str | None = None
+    quality_limitations: list[str] = Field(default_factory=list)
+    verification_status: str = "technical_candidate"
+
+
+class AudioLibraryLoopPointsOut(BaseModel):
+    start_sec: float
+    end_sec: float
+
+
+class AudioLibraryLoudnessOut(BaseModel):
+    integrated_lufs: float | None = None
+    true_peak_dbtp: float | None = None
+    sample_peak_dbfs: float | None = None
+    rms_dbfs: float | None = None
+
+
+class AudioLibraryLicenseOut(BaseModel):
+    source_provider: str
+    original_asset_id: str | None = None
+    source_url: str | None = None
+    creator: str | None = None
+    license_id: str
+    license_url: str | None = None
+    commercial_use_allowed: bool = True
+    attribution_required: bool = False
+    attribution_text: str | None = None
+    verification_status: str = "verified"
+    verification_date: str | None = None
+    license_evidence: str | None = None
+
+
+class AudioLibraryAssetOut(BaseModel):
+    """Read-only authenticated audio library metadata (never exposes absolute filesystem paths)."""
+
+    id: str
+    name: str
+    description: str = ""
+    asset_type: Literal["music", "ambience", "sfx"]
+    tags: list[str] = Field(default_factory=list)
+    moods: list[str] = Field(default_factory=list)
+    environments: list[str] = Field(default_factory=list)
+    events: list[str] = Field(default_factory=list)
+    energy: str | None = None
+    creative_uses: list[str] = Field(default_factory=list)
+    duration_seconds: float
+    format: str
+    sample_rate: int
+    channels: int
+    file_size_bytes: int
+    checksum: str
+    loudness: AudioLibraryLoudnessOut | None = None
+    loop_suitable: bool = False
+    loop_verified: bool = False
+    loop_points: AudioLibraryLoopPointsOut | None = None
+    usable_regions: list[AudioLibraryRegionOut] = Field(default_factory=list)
+    quality_notes: list[str] = Field(default_factory=list)
+    license: AudioLibraryLicenseOut
+    eligible_for_production: bool
+    exclusion_reason: str | None = None
+    available_on_disk: bool = True
+    preview_url: str
+
+
+class AudioLibraryListOut(BaseModel):
+    total: int
+    eligible_count: int
+    excluded_count: int
+    auto_discovery_enabled: bool
+    items: list[AudioLibraryAssetOut] = Field(default_factory=list)
+
 
 
 

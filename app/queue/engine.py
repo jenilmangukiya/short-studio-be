@@ -31,6 +31,7 @@ def enqueue_step_job(
     step_name: str,
     run_all: bool = False,
     max_attempts: int = 3,
+    allow_self_awaiting_approval: bool = False,
 ) -> PipelineJob:
     """Atomically claim a step and enqueue a background execution job.
     Ensures that step status updates and job persistence commit in the exact same transaction."""
@@ -40,10 +41,31 @@ def enqueue_step_job(
     if not video or not video.steps:
         raise PipelineError("Video not started yet")
 
+    target_step = next((s for s in video.steps if s.name == step_name), None)
+    if not target_step:
+        raise PipelineError(f"Step '{step_name}' not found on video")
+
     # Gatekeeping check: cannot enqueue next step if any preceding step is awaiting approval
     for s in video.steps:
         if s.status == "awaiting_approval":
+            if allow_self_awaiting_approval and s.position >= target_step.position:
+                continue
             raise PipelineError(f"Step '{s.name}' is awaiting approval before advancing")
+
+    # Phase 3F.1 Guard: never allow render/subtitles while storyboard audio intentions are stale
+    if step_name in ("render", "subtitles", "subtitle"):
+        sb_step = next((s for s in video.steps if s.name == "storyboard"), None)
+        if sb_step is not None:
+            sb_meta = (
+                sb_step.output.get("meta")
+                if isinstance(sb_step.output, dict) and isinstance(sb_step.output.get("meta"), dict)
+                else {}
+            )
+            if sb_meta.get("audio_direction_stale") is True or sb_step.status == "stale":
+                raise PipelineError(
+                    "Cannot enqueue render or subtitles while storyboard audio intentions are stale "
+                    "after a Video Bible audio_direction update. Regenerate audio intentions first."
+                )
 
     # Check for active running or queued job for this step or video
     existing_job = db.scalar(
@@ -55,10 +77,6 @@ def enqueue_step_job(
     )
     if existing_job:
         raise JobConflictError(f"An active job already exists for step '{step_name}' (status: {existing_job.status})")
-
-    target_step = next((s for s in video.steps if s.name == step_name), None)
-    if not target_step:
-        raise PipelineError(f"Step '{step_name}' not found on video")
 
     # Atomic state transition
     target_step.status = "running"
@@ -208,16 +226,50 @@ def complete_job(
         )
     )
 
+    output_meta = (
+        output.get("meta")
+        if isinstance(output, dict) and isinstance(output.get("meta"), dict)
+        else {}
+    )
+    is_audio_plan_only = bool(job.step_name == "storyboard" and output_meta.get("audio_plan_only") is True)
+
+    # Phase 3F.1 Concurrency Protection for AI audio-only planning regeneration
+    if is_audio_plan_only:
+        from app.audio.ai_planner import (
+            compute_audio_direction_hash,
+            compute_storyboard_visual_context_hash,
+        )
+
+        vb_step = next((s for s in video.steps if s.name == "video_bible"), None)
+        script_step = next((s for s in video.steps if s.name == "script"), None)
+        curr_ad_hash = compute_audio_direction_hash(
+            vb_step.output if (vb_step and isinstance(vb_step.output, dict)) else None
+        )
+        curr_vis_hash = compute_storyboard_visual_context_hash(
+            step.output if isinstance(step.output, dict) else None,
+            script_step.output if (script_step and isinstance(script_step.output, dict)) else None,
+        )
+        out_ad_hash = output_meta.get("audio_direction_hash")
+        out_vis_hash = output_meta.get("storyboard_visual_context_hash")
+
+        if (
+            step.status == "stale"
+            or newer_job is not None
+            or (out_ad_hash is not None and out_ad_hash != curr_ad_hash)
+            or (out_vis_hash is not None and out_vis_hash != curr_vis_hash)
+        ):
+            job.status = "cancelled"
+            job.finished_at = now
+            job.lease_token = None
+            job.lease_expires_at = None
+            db.commit()
+            return False
+
     # Phase 4B Concurrency Protection: Reject stale jobs from overwriting current state
     if job.step_name in ("images", "render", "subtitles", "subtitle"):
         curr_snap_hash = canonical_snapshot_hash(getattr(video, "visual_style_snapshot", None))
         curr_style_id = getattr(video, "visual_style_id", None)
 
-        output_meta = (
-            output.get("meta")
-            if isinstance(output, dict) and isinstance(output.get("meta"), dict)
-            else {}
-        )
         out_snap_hash = output_meta.get("visual_style_snapshot_hash")
         out_style_id = output_meta.get("visual_style_id")
 
@@ -231,6 +283,18 @@ def complete_job(
         elif newer_job is not None:
             is_stale = True
 
+        # Phase 3E Concurrency Protection: reject outdated render/audio job if storyboard audio plan changed concurrently
+        if not is_stale and job.step_name == "render":
+            out_audio_hash = output_meta.get("audio_plan_identity_hash")
+            if out_audio_hash is not None:
+                from app.audio.remux import compute_audio_plan_identity_hash
+                sb_step = next((s for s in video.steps if s.name == "storyboard"), None)
+                curr_audio_hash = compute_audio_plan_identity_hash(
+                    sb_step.output if (sb_step and isinstance(sb_step.output, dict)) else None
+                )
+                if curr_audio_hash != out_audio_hash:
+                    is_stale = True
+
         if is_stale:
             job.status = "cancelled"
             job.finished_at = now
@@ -240,11 +304,32 @@ def complete_job(
             return False
 
     # Apply step output and save version revision
+    from sqlalchemy.orm.attributes import flag_modified
+
+    if is_audio_plan_only and isinstance(step.output, dict):
+        # Snapshot previous storyboard before overwriting with newly generated audio plan
+        prev_clean = {k: v for k, v in step.output.items() if k != "_pending_audio_plan_regeneration"}
+        record_revision(
+            db=db,
+            step=step,
+            output=prev_clean,
+            change_summary="Snapshot before AI audio-only planning regeneration",
+            user_prompt=step.user_prompt,
+        )
+
     step.output = output
+    flag_modified(step, "output")
     step.error = None
     step.finished_at = now
 
-    summary = f"Generation with prompt: {step.user_prompt}" if step.user_prompt else "Initial generation"
+    if is_audio_plan_only:
+        summary = (
+            output_meta.get("audio_plan_change_summary")
+            or "AI audio-only planning regeneration"
+        )
+    else:
+        summary = f"Generation with prompt: {step.user_prompt}" if step.user_prompt else "Initial generation"
+
     record_revision(
         db=db,
         step=step,
@@ -253,10 +338,37 @@ def complete_job(
         user_prompt=step.user_prompt,
     )
 
+    if is_audio_plan_only:
+        # Invalidate ONLY soundtrack-dependent downstream steps (render, subtitles) while
+        # preserving images, voiceover, and subtitles visual_provenance for lossless remux!
+        for s in video.steps:
+            if s.name in ("render", "subtitles", "subtitle") and s.status in ("done", "awaiting_approval", "running"):
+                s.status = "stale"
+        sub_st = next((s for s in video.steps if s.name in ("subtitles", "subtitle")), None)
+        if sub_st and isinstance(sub_st.output, dict):
+            sub_out = dict(sub_st.output)
+            sub_out["captioned_video_path"] = None
+            if isinstance(sub_out.get("subtitles"), dict):
+                sub_out["subtitles"] = {
+                    **sub_out["subtitles"],
+                    "captioned_file": None,
+                    "captioned_video_path": None,
+                }
+            if isinstance(sub_out.get("meta"), dict):
+                sub_out["meta"] = {
+                    **sub_out["meta"],
+                    "captioned_burned": False,
+                }
+            sub_st.output = sub_out
+            flag_modified(sub_st, "output")
+        video.status = "in_progress"
+
     # Check Phase 4 gatekeeping policy
     channel_settings = getattr(video.channel, "settings", {}) or {}
     require_approval = channel_settings.get("require_approval", True)
-    pause_for_approval = require_approval and (not job.run_all or channel_settings.get("strict_approval", False))
+    pause_for_approval = require_approval and (
+        is_audio_plan_only or not job.run_all or channel_settings.get("strict_approval", False)
+    )
 
     job.status = "completed"
     job.finished_at = now
@@ -271,8 +383,8 @@ def complete_job(
         nxt = next((s for s in video.steps if s.status != "done"), None)
         video.status = "in_progress" if nxt else "completed"
 
-        # Chain next step if run_all was requested and no approval is needed
-        if nxt and job.run_all:
+        # Never auto-chain render after dedicated AI audio-only planning (Section 5 separation)
+        if nxt and job.run_all and not is_audio_plan_only:
             nxt.status = "running"
             nxt.started_at = now
             nxt.error = None
@@ -344,7 +456,13 @@ def fail_job(
         )
 
     # If the step is stale or superseded by a newer job, cancel without failing the newer step
-    if job.step_name in ("images", "render", "subtitles", "subtitle"):
+    is_pending_audio_plan = bool(
+        job.step_name == "storyboard"
+        and step is not None
+        and isinstance(step.output, dict)
+        and isinstance(step.output.get("_pending_audio_plan_regeneration"), dict)
+    )
+    if job.step_name in ("images", "render", "subtitles", "subtitle") or is_pending_audio_plan:
         if (step and step.status == "stale") or newer_job is not None:
             job.status = "cancelled"
             job.finished_at = now
@@ -374,7 +492,22 @@ def fail_job(
         job.lease_expires_at = None
         job.error = clean_error
         if step:
-            step.status = "failed"
+            if is_pending_audio_plan and isinstance(step.output, dict):
+                # Preserve previous audio plan for reference without falsely marking it current!
+                from sqlalchemy.orm.attributes import flag_modified
+
+                pending_info = dict(step.output.get("_pending_audio_plan_regeneration") or {})
+                restored_out = {k: v for k, v in step.output.items() if k != "_pending_audio_plan_regeneration"}
+                was_stale = bool(pending_info.get("previous_audio_direction_stale"))
+                if was_stale:
+                    meta_copy = dict(restored_out.get("meta")) if isinstance(restored_out.get("meta"), dict) else {}
+                    meta_copy["audio_direction_stale"] = True
+                    restored_out["meta"] = meta_copy
+                step.output = restored_out
+                flag_modified(step, "output")
+                step.status = "stale" if was_stale else "failed"
+            else:
+                step.status = "failed"
             step.error = f"[Dead letter after {job.attempts} attempts]: {clean_error}"
             step.finished_at = now
         if video:

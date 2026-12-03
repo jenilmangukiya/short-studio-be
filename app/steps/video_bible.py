@@ -137,6 +137,16 @@ def validate_video_bible(vb: VideoBibleOutput, cd_data: dict[str, Any] | None = 
     if len(vb.art_direction.primary_palette_hex) < 2:
         warnings.append("Fewer than 2 palette hex codes specified; provide 3-5 cohesive colors.")
 
+    ad = vb.audio_direction
+    if not ad.use_background_music and ad.music_cues:
+        warnings.append("Audio direction sets use_background_music=False while also defining music_cues.")
+    for idx, cue in enumerate(ad.music_cues, start=1):
+        desc_low = (cue.description or "").lower()
+        if any(ext in desc_low for ext in (".mp3", ".wav", ".ogg", ".flac", ".m4a")):
+            warnings.append(
+                f"Audio direction music_cues[{idx}] references a filename; describe musical mood/characteristics instead."
+            )
+
     return warnings
 
 
@@ -243,3 +253,47 @@ def generate_video_bible_step(
             "latency_seconds": round(result.latency_seconds, 3),
         },
     }
+
+
+def classify_video_bible_changes(
+    old_output: dict[str, Any] | None,
+    new_output: dict[str, Any] | None,
+) -> Literal["no_op", "audio_direction_only", "non_audio"]:
+    """Classify inline Video Bible edits so audio-direction-only edits avoid visual regeneration.
+
+    - "no_op": No meaningful difference.
+    - "audio_direction_only": Only non-voiceover fields of `audio_direction` changed (music/ambience/SFX/
+      context_constraints). Preserves script, images, and voiceover while invalidating storyboard
+      audio intentions, render, and subtitles so stale plans are never silently kept authoritative.
+    - "non_audio": Visual, art, character, narrative, or TTS voice settings (`voice_identifier`,
+      `default_speech_speed`) changed -> full downstream invalidation.
+    """
+    if not isinstance(old_output, dict) or not isinstance(new_output, dict):
+        return "non_audio"
+
+    old_vb = old_output.get("video_bible") if isinstance(old_output.get("video_bible"), dict) else old_output
+    new_vb = new_output.get("video_bible") if isinstance(new_output.get("video_bible"), dict) else new_output
+    if not isinstance(old_vb, dict) or not isinstance(new_vb, dict):
+        return "non_audio"
+
+    if old_vb == new_vb:
+        return "no_op"
+
+    # Compare all non-audio_direction keys first
+    old_non_audio = {k: v for k, v in old_vb.items() if k != "audio_direction"}
+    new_non_audio = {k: v for k, v in new_vb.items() if k != "audio_direction"}
+    if old_non_audio != new_non_audio:
+        return "non_audio"
+
+    old_ad = old_vb.get("audio_direction") if isinstance(old_vb.get("audio_direction"), dict) else {}
+    new_ad = new_vb.get("audio_direction") if isinstance(new_vb.get("audio_direction"), dict) else {}
+
+    # TTS voice settings affect voiceover synthesis -> cannot be treated as audio_direction_only
+    for tts_key in ("voice_identifier", "default_speech_speed"):
+        if old_ad.get(tts_key) != new_ad.get(tts_key):
+            return "non_audio"
+
+    if old_ad == new_ad:
+        return "no_op"
+
+    return "audio_direction_only"

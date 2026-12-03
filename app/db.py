@@ -237,3 +237,192 @@ def atomic_promote_file(
         pass
 
     return str(final_p)
+
+
+def atomic_promote_audio_remux(
+    *,
+    temp_uncaptioned_path: Path | str,
+    final_uncaptioned_path: Path | str,
+    temp_captioned_path: Path | str | None,
+    final_captioned_path: Path | str | None,
+    session: Any,
+    video_id: Any,
+    expected_hash: str | None,
+    expected_style_id: str | None,
+    expected_audio_plan_hash: str | None,
+    expected_execution_id: str | None = None,
+    expected_job_id: Any = None,
+    expected_lease_token: Any = None,
+) -> tuple[str, str | None]:
+    """Atomically promote remuxed uncaptioned (and optional captioned) MP4 outputs under one DB lock.
+
+    Guarantees:
+    - Neither canonical MP4 is touched until DB fencing & commit succeed.
+    - Rejects stale/superseded jobs if visual style, storyboard audio plan, step staleness,
+      or worker lease token changed concurrently.
+    - Updates both render and subtitles authoritative generation paths in the exact same DB transaction
+      so uncaptioned and captioned outputs can never expose mismatched soundtrack generations.
+    """
+    import os
+    import shutil
+    import uuid
+    from pathlib import Path
+    from sqlalchemy import select
+    from sqlalchemy.orm.attributes import flag_modified
+    from .audio.remux import compute_audio_plan_identity_hash
+    from .models import PipelineJob
+    from .steps.render import PipelineError
+    from .styles import canonical_snapshot_hash
+
+    temp_u = Path(temp_uncaptioned_path)
+    final_u = Path(final_uncaptioned_path)
+    if not temp_u.is_file() or temp_u.stat().st_size == 0:
+        raise PipelineError(f"Remuxed uncaptioned output '{temp_u}' is empty or missing")
+
+    has_cap = temp_captioned_path is not None and final_captioned_path is not None
+    temp_c = Path(temp_captioned_path) if has_cap else None
+    final_c = Path(final_captioned_path) if has_cap else None
+    if has_cap and (temp_c is None or not temp_c.is_file() or temp_c.stat().st_size == 0):
+        raise PipelineError(f"Remuxed captioned output '{temp_c}' is empty or missing")
+
+    video_dir = final_u.parent
+    gen_dir = video_dir / "generations"
+    gen_dir.mkdir(parents=True, exist_ok=True)
+
+    tag = (expected_audio_plan_hash or uuid.uuid4().hex)[:8]
+    uid = uuid.uuid4().hex[:8]
+    gen_u = gen_dir / f"render_audio_{tag}_{uid}.mp4"
+    gen_c = (gen_dir / f"subtitles_audio_{tag}_{uid}.mp4") if has_cap else None
+
+    shutil.move(str(temp_u), str(gen_u))
+    if has_cap and temp_c is not None and gen_c is not None:
+        shutil.move(str(temp_c), str(gen_c))
+
+    def _cleanup_gens() -> None:
+        gen_u.unlink(missing_ok=True)
+        if gen_c is not None:
+            gen_c.unlink(missing_ok=True)
+
+    if session is not None:
+        try:
+            locked_vid = acquire_video_publication_lock(session, video_id)
+            if locked_vid is not None:
+                curr_hash = canonical_snapshot_hash(getattr(locked_vid, "visual_style_snapshot", None))
+                curr_id = getattr(locked_vid, "visual_style_id", None)
+                render_st = next((s for s in (locked_vid.steps or []) if s.name == "render"), None)
+                sub_st = next((s for s in (locked_vid.steps or []) if s.name in ("subtitles", "subtitle")), None)
+                sb_st = next((s for s in (locked_vid.steps or []) if s.name == "storyboard"), None)
+
+                curr_audio_hash = compute_audio_plan_identity_hash(
+                    sb_st.output if (sb_st and isinstance(sb_st.output, dict)) else None
+                )
+
+                # Verify worker lease fencing if job context is attached
+                lease_revoked = False
+                if expected_job_id is not None and expected_lease_token is not None:
+                    job_row = session.scalar(
+                        select(PipelineJob).where(
+                            PipelineJob.id == expected_job_id,
+                            PipelineJob.lease_token == expected_lease_token,
+                            PipelineJob.status == "running",
+                        )
+                    )
+                    if job_row is None:
+                        lease_revoked = True
+
+                if (
+                    lease_revoked
+                    or (expected_hash and curr_hash != expected_hash)
+                    or (expected_style_id and curr_id != expected_style_id)
+                    or (expected_audio_plan_hash and curr_audio_hash != expected_audio_plan_hash)
+                    or (render_st is not None and getattr(render_st, "status", None) == "stale")
+                ):
+                    _cleanup_gens()
+                    session.rollback()
+                    raise PipelineError(
+                        "Audio regeneration job was superseded by a concurrent audio, motion, or visual change; output discarded"
+                    )
+
+                # Atomically update authoritative generation pointers for render AND subtitles
+                locked_vid.output_path = str(gen_u)
+                if render_st is not None:
+                    rout = dict(render_st.output) if isinstance(render_st.output, dict) else {}
+                    rout["video_path"] = str(gen_u)
+                    if isinstance(rout.get("render"), dict):
+                        r_inner = dict(rout["render"])
+                        r_inner["video_path"] = str(gen_u)
+                        rout["render"] = r_inner
+                    rmeta = dict(rout.get("meta")) if isinstance(rout.get("meta"), dict) else {}
+                    if expected_execution_id:
+                        rmeta["execution_id"] = str(expected_execution_id)
+                    if expected_audio_plan_hash:
+                        rmeta["audio_plan_identity_hash"] = expected_audio_plan_hash
+                    rout["meta"] = rmeta
+                    render_st.output = rout
+                    flag_modified(render_st, "output")
+
+                if has_cap and gen_c is not None and sub_st is not None:
+                    sout = dict(sub_st.output) if isinstance(sub_st.output, dict) else {}
+                    sub_inner = dict(sout.get("subtitles")) if isinstance(sout.get("subtitles"), dict) else {}
+                    sub_inner["captioned_video_path"] = str(gen_c)
+                    try:
+                        sub_inner["captioned_file"] = str(gen_c.relative_to(video_dir.parent))
+                    except ValueError:
+                        sub_inner["captioned_file"] = gen_c.name
+                    if isinstance(sub_inner.get("visual_provenance"), dict):
+                        vp = dict(sub_inner["visual_provenance"])
+                        vp["captioned_video_path"] = str(gen_c)
+                        from .audio.inspector import compute_file_checksum
+                        vp["captioned_file_sha256"] = compute_file_checksum(gen_c)
+                        sub_inner["visual_provenance"] = vp
+                    sout["subtitles"] = sub_inner
+                    sout["captioned_video_path"] = str(gen_c)
+                    smeta = dict(sout.get("meta")) if isinstance(sout.get("meta"), dict) else {}
+                    smeta["captioned_burned"] = True
+                    smeta["audio_remuxed"] = True
+                    if expected_audio_plan_hash:
+                        smeta["audio_plan_identity_hash"] = expected_audio_plan_hash
+                    sout["meta"] = smeta
+                    sub_st.output = sout
+                    flag_modified(sub_st, "output")
+                    if sub_st.status in ("stale", "awaiting_approval"):
+                        sub_st.status = "done"
+                elif not has_cap and sub_st is not None and sub_st.status in ("done", "awaiting_approval"):
+                    sub_st.status = "stale"
+                    if isinstance(sub_st.output, dict):
+                        sout = dict(sub_st.output)
+                        sout["captioned_video_path"] = None
+                        if isinstance(sout.get("subtitles"), dict):
+                            sub_inner = dict(sout["subtitles"])
+                            sub_inner["captioned_file"] = None
+                            sub_inner["captioned_video_path"] = None
+                            sout["subtitles"] = sub_inner
+                        if isinstance(sout.get("meta"), dict):
+                            smeta = dict(sout["meta"])
+                            smeta["captioned_burned"] = False
+                            sout["meta"] = smeta
+                        sub_st.output = sout
+                        flag_modified(sub_st, "output")
+
+            session.commit()
+        except PipelineError:
+            raise
+        except Exception as exc:
+            _cleanup_gens()
+            session.rollback()
+            raise PipelineError(f"Database commit failed during audio remux promotion: {exc}") from exc
+
+    # Update canonical convenience MP4 pointers atomically AFTER DB commit
+    try:
+        final_u.parent.mkdir(parents=True, exist_ok=True)
+        tmp_cu = video_dir / f"tmp_canon_u_{uuid.uuid4().hex[:8]}.mp4"
+        shutil.copyfile(str(gen_u), str(tmp_cu))
+        os.replace(str(tmp_cu), str(final_u))
+        if has_cap and gen_c is not None and final_c is not None:
+            tmp_cc = video_dir / f"tmp_canon_c_{uuid.uuid4().hex[:8]}.mp4"
+            shutil.copyfile(str(gen_c), str(tmp_cc))
+            os.replace(str(tmp_cc), str(final_c))
+    except Exception:
+        pass
+
+    return str(gen_u), (str(gen_c) if gen_c is not None else None)

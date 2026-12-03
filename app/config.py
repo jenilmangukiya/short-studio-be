@@ -76,23 +76,24 @@ class Settings(BaseSettings):
     render_height: int = 1920
     render_timeout_seconds: float = 300.0
 
-    # Background music settings (optional, disabled by default)
-    render_music_enabled: bool = False
-    render_music_path: str | None = None
-    render_music_idle_volume: float = 0.18
-    render_music_duck_ratio: float = 4.0
-    render_music_duck_threshold: float = 0.03
-    render_music_attack_ms: float = 150.0
-    render_music_release_ms: float = 350.0
-
     # Subtitles generation settings
     subtitles_provider: str = "acoustic"  # acoustic | vosk | mock
     vosk_model_path: str = str(_BACKEND_DIR / "storage/models/vosk")
 
+    # Audio library & discovery settings
+    audio_auto_discovery_enabled: bool = False
+    audio_library_dir: str = str(_BACKEND_DIR / "storage/audio_library")
 
     @property
     def resolved_storage_dir(self) -> Path:
         p = Path(self.storage_dir)
+        if not p.is_absolute():
+            return (_BACKEND_DIR / p).resolve()
+        return p.resolve()
+
+    @property
+    def resolved_audio_library_dir(self) -> Path:
+        p = Path(self.audio_library_dir)
         if not p.is_absolute():
             return (_BACKEND_DIR / p).resolve()
         return p.resolve()

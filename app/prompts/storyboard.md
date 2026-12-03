@@ -1,4 +1,4 @@
-version: storyboard-v7
+version: storyboard-v8
 
 # Storyboard Generation Guidelines
 
@@ -98,7 +98,6 @@ Return structured JSON matching the StoryboardLLMOutput schema:
   - `environment_state_override`: Environment condition override (optional).
   - `transition_from_previous`: Transition into this scene.
   - `continuity_intent`: Directorial intent for visual continuity.
-  - `foley_cues`: List of Foley audio cues.
   - `visual_beats`: Non-empty ordered list of visual beats (shots) within this scene. Each beat contains:
     - `id`: Unique beat identifier (e.g. "beat_1_1", "beat_1_2")
     - `order`: 1-based index within the scene (1, 2, 3...)
@@ -115,3 +114,10 @@ Return structured JSON matching the StoryboardLLMOutput schema:
     - `entity_bindings`: Bound entity IDs for this shot (optional / from Video Bible)
     - `character_state`: Character state for this shot (optional)
     - `transition_from_previous`: Transition into this shot (e.g. 'establishing', 'same_scene_reframe', 'action_reaction', 'spatial_cutaway')
+- `audio_intentions`: Optional list of creative audio intentions (`[]` is valid; prefer restrained, meaningful sound design and intentional silence over constant noise). Do NOT invent filenames, asset IDs, source timestamps, or final video timestamps. Never modify narration to fit audio cues. Each intention specifies:
+  - `intention_id`: Unique slug (e.g. `amb_ocean_s1_s2`, `sfx_steps_b2_1`, `silence_reveal_b5_1`).
+  - `asset_type`: `'music'`, `'ambience'`, or `'sfx'`. (Omit music intentions if the Video Bible overall `music_cues` already cover the video; add music intentions only when specifying scene/section music shifts.)
+  - `description`: Concise natural-language description of the intended sound or intentional silence.
+  - `identity_tags`, `moods`, `environments`, `events`, `energy` (`low`/`medium`/`high`), `narrative_purpose`, `prominence` (`background`/`subtle`/`moderate`/`featured`), `allow_creative_substitution` (boolean), `context_constraints`.
+  - `anchor`: Symbolic timing anchor — `kind` (`entire_video`, `narrative_section`, `scene_start`, `scene_duration`, `beat_start`, `beat_duration`, `narration_phrase`) plus matching `scene_index`, `end_scene_index`, `beat_id`, exact verbatim `narration_phrase` (with 1-based `phrase_occurrence` if repeated), and optional `offset_seconds`.
+  - `playback`: `behavior` (`one_shot`, `partial_excerpt`, `continuous`, `loop_or_extend`, `repeated_events`, `silence`), `duration_mode` (`natural`, `match_anchor`, `bounded_seconds`), optional `target_duration_seconds`, `preserve_transient_decay`, `allow_looping`, optional `repeat_count` / `repeat_motivation` / `repeat_anchors`. Use independent intentions for composite environments (e.g. ocean waves + wind + occasional wood creak) when helpful, without forcing layering.

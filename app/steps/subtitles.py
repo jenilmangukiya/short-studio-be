@@ -21,6 +21,7 @@ import uuid
 
 from sqlalchemy.orm import object_session
 
+from app.audio.remux import build_subtitle_visual_provenance
 from app.config import settings
 from app.models import Video, VideoStep
 from app.styles import canonical_snapshot_hash
@@ -308,9 +309,9 @@ def generate_subtitles_step(
     # 9. Burn subtitles into separate captioned video via FFmpeg if rendered video exists
     warnings: list[str] = []
     burn_succeeded = False
+    render_data = prev.get("render") if isinstance(prev, dict) else {}
     input_video_path = getattr(video, "output_path", None)
     if not input_video_path or not Path(input_video_path).is_file():
-        render_data = prev.get("render") if isinstance(prev, dict) else {}
         if isinstance(render_data, dict):
             r_rel = render_data.get("video_path") or render_data.get("video_file")
             if r_rel:
@@ -398,6 +399,33 @@ def generate_subtitles_step(
 
     is_captioned_ready = burn_succeeded and captioned_abs_path.is_file() and captioned_abs_path.stat().st_size > 0
 
+    # Persist subtitle visual provenance when render visual provenance exists (enables Phase 3E lossless captioned remux)
+    sub_visual_provenance: dict[str, Any] | None = None
+    if is_captioned_ready and ass_abs_path.is_file():
+        render_vp = None
+        if isinstance(render_data, dict):
+            r_inner = render_data.get("render") if isinstance(render_data.get("render"), dict) else render_data
+            if isinstance(r_inner, dict) and isinstance(r_inner.get("visual_provenance"), dict):
+                render_vp = r_inner["visual_provenance"]
+        if render_vp is None:
+            r_step = next((s for s in (getattr(video, "steps", None) or []) if s.name == "render"), None)
+            if r_step and isinstance(r_step.output, dict):
+                r_in = r_step.output.get("render") if isinstance(r_step.output.get("render"), dict) else r_step.output
+                if isinstance(r_in, dict) and isinstance(r_in.get("visual_provenance"), dict):
+                    render_vp = r_in["visual_provenance"]
+        vis_render_hash = render_vp.get("visual_render_identity_hash") if isinstance(render_vp, dict) else None
+        if vis_render_hash:
+            try:
+                sub_visual_provenance = build_subtitle_visual_provenance(
+                    captioned_mp4_path=captioned_abs_path,
+                    visual_render_identity_hash=str(vis_render_hash),
+                    subtitle_style=active_style_id,
+                    alignment_hash=alignment_hash,
+                    ass_abs_path=ass_abs_path,
+                )
+            except Exception:
+                sub_visual_provenance = None
+
     # 11. Build output payload conforming to Shorts Studio conventions
     payload: dict[str, Any] = {
         "subtitles": {
@@ -416,6 +444,7 @@ def generate_subtitles_step(
             "captioned_file": captioned_rel_path if is_captioned_ready else None,
             "captioned_video_path": str(captioned_abs_path) if is_captioned_ready else None,
             "style": active_style_id,
+            "visual_provenance": sub_visual_provenance,
         },
         "subtitles_path": str(json_abs_path),
         "vtt_path": str(vtt_abs_path),

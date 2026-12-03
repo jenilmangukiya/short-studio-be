@@ -17,6 +17,13 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session, object_session
 
+from app.audio.planning import (
+    AudioIntention,
+    ResolvedAudioPlan,
+    build_effective_audio_intentions,
+    validate_audio_intentions,
+)
+from app.audio.resolver import AudioResolver
 from app.llm import LLMError, get_llm
 from app.models import Video, VideoStep
 from app.steps.duration import resolve_video_target_duration
@@ -25,7 +32,6 @@ from app.schemas import (
     CameraDirection,
     CharacterState,
     EntityBindings,
-    FoleyCue,
     StoryboardBeat,
     VisualIntentType,
     VisualTechniqueType,
@@ -314,10 +320,6 @@ class VisualBeat(BaseModel):
         default="",
         description="Directorial intent for visual continuity",
     )
-    foley_cues: list[FoleyCue] = Field(
-        default_factory=list,
-        description="Foley audio cues for this beat",
-    )
     final_prompt: str | None = Field(
         default=None,
         description="The complete composed image prompt for this visual beat",
@@ -374,10 +376,6 @@ class SceneInput(BaseModel):
         default="",
         description="Directorial intent for visual continuity",
     )
-    foley_cues: list[FoleyCue] = Field(
-        default_factory=list,
-        description="Foley sound design cues for this scene",
-    )
     visual_beats: list[VisualBeat] = Field(
         default_factory=list,
         description="Ordered list of 1 or more explicitly generated visual beats (shots) within this scene",
@@ -426,7 +424,6 @@ def normalize_scene_visual_beats(
     fallback_env_override = _extract_sc("environment_state_override", None)
     fallback_transition = _extract_sc("transition_from_previous", "same_scene_reframe")
     fallback_continuity = _extract_sc("continuity_intent", "")
-    fallback_foley = _extract_sc("foley_cues", [])
 
     normalized: list[VisualBeat] = []
     for item in raw_beats:
@@ -526,7 +523,6 @@ def normalize_scene_visual_beats(
                 environment_state_override=b_dict.get("environment_state_override") or fallback_env_override,
                 transition_from_previous=b_dict.get("transition_from_previous") or fallback_transition or "same_scene_reframe",
                 continuity_intent=b_dict.get("continuity_intent") or fallback_continuity or "",
-                foley_cues=b_dict.get("foley_cues") or fallback_foley or [],
             )
         )
 
@@ -553,6 +549,13 @@ class StoryboardLLMOutput(BaseModel):
     )
     scenes: list[SceneInput] = Field(
         description="List of 8 to 12 consecutive scenes covering the entire narration"
+    )
+    audio_intentions: list[AudioIntention] = Field(
+        default_factory=list,
+        description=(
+            "Optional list of creative audio intentions (ambience, SFX, narrative music shifts, or intentional silence). "
+            "Empty list [] is valid when minimal or Video-Bible-only audio is preferred."
+        ),
     )
 
 
@@ -739,17 +742,19 @@ def validate_storyboard_narrative_and_beats(
 def classify_storyboard_changes(
     old_output: dict[str, Any] | None,
     new_output: dict[str, Any] | None,
-) -> Literal["no_op", "motion_only", "non_motion"]:
+) -> Literal["no_op", "motion_only", "audio_only", "motion_and_audio_only", "non_motion"]:
     """Classify the scope of changes between two storyboard output payloads.
 
     Returns:
         - "no_op": Outputs are semantically identical; no changes detected.
-        - "motion_only": The ONLY modifications across all scenes and visual beats
-          are within VisualBeat.motion (e.g. movement, intensity, focal coordinates, motion scale).
-          Images, voiceover, scripts, timings, visual descriptions, and prompt hashes remain completely valid.
-        - "non_motion": Changes affect non-motion content such as narration, prompts,
-          framing shot types, angles, timing, scene count, beat count, or visual style presets,
-          which require downstream image/voiceover regeneration.
+        - "motion_only": Modifications affect only VisualBeat.motion.
+          Images, voiceover, narration alignment, and audio remain valid; only render/subtitles invalidate.
+        - "audio_only": Modifications affect only audio_intentions or resolved_audio_plan.
+          Script, images, voiceover, narration alignment, and visual motion remain valid.
+        - "motion_and_audio_only": Modifications affect both VisualBeat.motion and audio planning,
+          while images, voiceover, narration alignment, and visual prompts remain completely valid.
+        - "non_motion": Changes affect narration, prompts, framing, timing, scene/beat count,
+          or visual style presets, requiring full downstream invalidation.
     """
     if old_output is None and new_output is None:
         return "no_op"
@@ -852,8 +857,43 @@ def classify_storyboard_changes(
             if m_old != m_new:
                 has_motion_change = True
 
+    def _normalize_audio_plan_for_diff(plan: Any) -> Any:
+        if not isinstance(plan, dict):
+            return plan
+        # Ignore volatile bookkeeping fields (resolved_at, reused_previous_selection, selection_rationale)
+        # so deterministic reuse of the exact same asset/checksum/playback plan classifies as no_op.
+        norm = {k: v for k, v in plan.items() if k != "resolved_at"}
+        if isinstance(norm.get("items"), list):
+            norm["items"] = [
+                {
+                    ik: iv
+                    for ik, iv in it.items()
+                    if ik not in ("reused_previous_selection", "selection_rationale", "selected_asset_summary")
+                }
+                if isinstance(it, dict)
+                else it
+                for it in norm["items"]
+            ]
+        return norm
+
+    def _extract_audio_fields(output: dict[str, Any]) -> tuple[Any, Any]:
+        if not isinstance(output, dict):
+            return None, None
+        sb = output.get("storyboard")
+        if isinstance(sb, dict):
+            return sb.get("audio_intentions"), _normalize_audio_plan_for_diff(sb.get("resolved_audio_plan"))
+        return output.get("audio_intentions"), _normalize_audio_plan_for_diff(output.get("resolved_audio_plan"))
+
+    old_audio_intents, old_audio_plan = _extract_audio_fields(old_output)
+    new_audio_intents, new_audio_plan = _extract_audio_fields(new_output)
+    has_audio_change = (old_audio_intents != new_audio_intents) or (old_audio_plan != new_audio_plan)
+
+    if has_motion_change and has_audio_change:
+        return "motion_and_audio_only"
     if has_motion_change:
         return "motion_only"
+    if has_audio_change:
+        return "audio_only"
     return "no_op"
 
 
@@ -1922,6 +1962,25 @@ def build_storyboard_prompt(
         sections.append(f"- **Color Palette**: {', '.join(str(p) for p in (art_dir.get('primary_palette_hex') or []))}")
         sections.append(f"- **Negative Anchors**: {', '.join(str(n) for n in (art_dir.get('negative_anchors') or []))}")
 
+        audio_dir = video_bible_data.get("audio_direction") or {}
+        if isinstance(audio_dir, dict) and audio_dir:
+            sections.append("\n#### Audio Direction (from Video Bible):")
+            use_music = audio_dir.get("use_background_music", True)
+            sections.append(f"- **Background Music**: {'enabled' if use_music else 'none (intentional silence)'}")
+            if use_music and audio_dir.get("music_cues"):
+                for mc in audio_dir.get("music_cues") or []:
+                    if isinstance(mc, dict):
+                        sections.append(
+                            f"  - `{mc.get('section', 'entire_video')}`: {mc.get('description', '')} "
+                            f"(moods={mc.get('moods', [])}, energy={mc.get('energy', 'low')})"
+                        )
+            if audio_dir.get("ambience_approach"):
+                sections.append(f"- **Ambience Approach**: {audio_dir.get('ambience_approach')}")
+            if audio_dir.get("sound_design_preferences"):
+                sections.append(f"- **Sound Design Preferences**: {audio_dir.get('sound_design_preferences')}")
+            if audio_dir.get("context_constraints"):
+                sections.append(f"- **Audio Context Constraints**: {', '.join(str(c) for c in audio_dir.get('context_constraints'))}")
+
         sections.append(
             "\n#### Directorial Intent Instructions:\n"
             "- Bind entities using exact catalog IDs in `entity_bindings`.\n"
@@ -1995,6 +2054,21 @@ def generate_storyboard_step(
 
     Signature conforms to pipeline handler interface: (video, prev, step) -> dict.
     """
+    # 0. Phase 3F.1 Dedicated AI Audio-Only Planning Regeneration Fast-Path
+    if (
+        step is not None
+        and isinstance(step.output, dict)
+        and isinstance(step.output.get("_pending_audio_plan_regeneration"), dict)
+    ):
+        from app.audio.ai_planner import generate_audio_plan_only
+
+        return generate_audio_plan_only(
+            video=video,
+            prev=prev,
+            step=step,
+            pending_request=step.output["_pending_audio_plan_regeneration"],
+        )
+
     # 1. Acquire DB session if bound to model (clean fallback for CLI)
     db = None
     try:
@@ -2096,6 +2170,7 @@ def generate_storyboard_step(
     total_latency = 0.0
     attempts = 1
     raw_scenes: list[SceneInput]
+    raw_audio_intentions: list[AudioIntention] = []
     subject_anchor: str = ""
     environment_anchor: str = ""
 
@@ -2132,6 +2207,7 @@ def generate_storyboard_step(
 
         output_obj: StoryboardLLMOutput = result.output
         raw_scenes = output_obj.scenes
+        raw_audio_intentions = list(getattr(output_obj, "audio_intentions", []) or [])
         subject_anchor = output_obj.subject_anchor or ""
         environment_anchor = getattr(output_obj, "environment_anchor", "") or ""
         total_in_tokens += result.input_tokens or 0
@@ -2152,22 +2228,34 @@ def generate_storyboard_step(
         )
 
         initial_warnings = list(warnings)
+        temp_scenes_for_check = [
+            {
+                "index": s_i,
+                "narration": s_obj.narration,
+                "focal_point": getattr(s_obj, "focal_point", "") or "",
+                "environment": getattr(s_obj, "environment", "") or "",
+                "visual_description": getattr(s_obj, "image_prompt", "") or "",
+                "entity_bindings": getattr(s_obj, "entity_bindings", None),
+                "shot_type": getattr(s_obj, "shot_type", "medium"),
+                "visual_technique": getattr(s_obj, "visual_technique", "cinematic_illustration"),
+                "visual_beats": [
+                    b.model_dump() if hasattr(b, "model_dump") else b
+                    for b in getattr(s_obj, "visual_beats", []) or []
+                ],
+            }
+            for s_i, s_obj in enumerate(raw_scenes, start=1)
+        ]
         if vb_data:
-            temp_scenes = []
-            for s_i, s_obj in enumerate(raw_scenes, start=1):
-                temp_scenes.append({
-                    "index": s_i,
-                    "narration": s_obj.narration,
-                    "focal_point": getattr(s_obj, "focal_point", "") or "",
-                    "environment": getattr(s_obj, "environment", "") or "",
-                    "visual_description": getattr(s_obj, "image_prompt", "") or "",
-                    "entity_bindings": getattr(s_obj, "entity_bindings", None),
-                    "shot_type": getattr(s_obj, "shot_type", "medium"),
-                    "visual_technique": getattr(s_obj, "visual_technique", "cinematic_illustration"),
-                    "visual_beats": [b.model_dump() if hasattr(b, "model_dump") else b for b in getattr(s_obj, "visual_beats", []) or []],
-                })
-            conn_warns = validate_connected_storyboard(temp_scenes, vb_data, cd_data)
+            conn_warns = validate_connected_storyboard(temp_scenes_for_check, vb_data, cd_data)
             initial_warnings.extend(conn_warns)
+
+        if raw_audio_intentions:
+            audio_anchor_errs = validate_audio_intentions(
+                raw_audio_intentions,
+                scenes=temp_scenes_for_check,
+                script_narration=script_narration,
+            )
+            initial_warnings.extend(audio_anchor_errs)
 
         actionable_issues = [w for w in initial_warnings if not w.startswith("[Advisory]")]
 
@@ -2188,6 +2276,7 @@ def generate_storyboard_step(
                 )
                 output_obj = retry_result.output
                 raw_scenes = output_obj.scenes
+                raw_audio_intentions = list(getattr(output_obj, "audio_intentions", []) or [])
                 subject_anchor = output_obj.subject_anchor or subject_anchor
                 environment_anchor = getattr(output_obj, "environment_anchor", "") or environment_anchor
                 total_in_tokens += retry_result.input_tokens or 0
@@ -2279,9 +2368,6 @@ def generate_storyboard_step(
                 preset=active_preset,
             )
 
-        raw_fc = getattr(s, "foley_cues", []) or []
-        fc_list = [f.model_dump() if hasattr(f, "model_dump") else dict(f) for f in raw_fc]
-
         final_scenes.append(
             {
                 "index": idx,
@@ -2302,7 +2388,6 @@ def generate_storyboard_step(
                 "environment_state_override": getattr(s, "environment_state_override", None),
                 "transition_from_previous": getattr(s, "transition_from_previous", "establishing") or "establishing",
                 "continuity_intent": getattr(s, "continuity_intent", "") or "",
-                "foley_cues": fc_list,
             }
         )
     total_seconds = round(accumulated_seconds, 1)
@@ -2351,7 +2436,6 @@ def generate_storyboard_step(
                 motion=motion_obj,
                 character_state=cs_obj,
                 environment_state_override=b.get("environment_state_override") or sc.get("environment_state_override"),
-                foley_cues=[FoleyCue.model_validate(fc) for fc in b.get("foley_cues", [])],
                 final_prompt=b.get("final_prompt") or sc.get("final_prompt"),
             )
             flat_beats.append(sb_beat.model_dump())
@@ -2368,6 +2452,36 @@ def generate_storyboard_step(
     # 9. Return structured payload
     validate_storyboard_narrative_and_beats(final_scenes, script_narration)
 
+    # 9b. Canonical Audio Intention Validation & Local-First Asset Resolution (Phase 3C)
+    vb_audio_dir = vb_data.get("audio_direction") if isinstance(vb_data, dict) else None
+    effective_audio_intentions, global_audio_constraints = build_effective_audio_intentions(
+        storyboard_intentions=raw_audio_intentions,
+        video_bible_audio_direction=vb_audio_dir,
+    )
+    final_audio_errors = validate_audio_intentions(
+        effective_audio_intentions,
+        scenes=final_scenes,
+        script_narration=script_narration,
+    )
+    if final_audio_errors:
+        raise PipelineError(
+            "Storyboard contains invalid audio timing anchor(s): " + "; ".join(final_audio_errors)
+        )
+
+    prev_resolved_plan = (
+        previous_storyboard.get("resolved_audio_plan")
+        if isinstance(previous_storyboard, dict)
+        else None
+    )
+    resolver = AudioResolver()
+    resolved_audio_plan = resolver.resolve_plan(
+        intentions=effective_audio_intentions,
+        global_constraints=global_audio_constraints,
+        previous_plan=prev_resolved_plan,
+        force_refresh=False,
+    )
+    warnings.extend(resolved_audio_plan.warnings)
+
     output_storyboard: dict[str, Any] = {
         "visual_style": visual_style,
         "style_source": style_source,
@@ -2375,6 +2489,8 @@ def generate_storyboard_step(
         "environment_anchor": environment_anchor,
         "scenes": final_scenes,
         "beats": flat_beats,
+        "audio_intentions": [it.model_dump(mode="json") for it in effective_audio_intentions],
+        "resolved_audio_plan": resolved_audio_plan.model_dump(mode="json"),
         "video_bible": vb_data,
         "total_seconds": total_seconds,
         "total_visual_beats": total_visual_beats,
@@ -2386,6 +2502,8 @@ def generate_storyboard_step(
             if hasattr(active_preset, "model_dump")
             else dict(active_preset)
         )
+
+    from app.audio.ai_planner import compute_audio_direction_hash
 
     return {
         "storyboard": output_storyboard,
@@ -2402,5 +2520,7 @@ def generate_storyboard_step(
             "latency_seconds": round(total_latency, 4),
             "attempts": attempts,
             "revision": is_revision,
+            "audio_direction_stale": False,
+            "audio_direction_hash": compute_audio_direction_hash(vb_step),
         },
     }

@@ -239,11 +239,10 @@ def test_schemas_instantiation():
         continuity_intent="Opening establishing shot",
         camera={"shot_type": "medium_close_up", "camera_angle": "high_angle", "focal_point_description": "face on pillow", "movement_type": "push_in"},
         character_state={"pose_description": "lying on side", "expression_description": "drowsy", "action_in_progress": "blinking"},
-        foley_cues=[{"foley_id": "sfx_clock", "offset_seconds": 0.2, "relative_volume": 0.5}],
     )
     assert beat.transition_from_previous == "establishing"
     assert beat.entity_bindings.character_id == "char_alex"
-    assert len(beat.foley_cues) == 1
+    assert not hasattr(beat, "foley_cues")
 
 
 def test_rerun_step_with_long_prompt(db_session):
