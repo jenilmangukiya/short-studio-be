@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -659,6 +660,7 @@ class AudioLibraryCatalog:
         max_sample_rate: int | None = None,
         inspect_timeout_seconds: float = 30.0,
         pre_commit_check: Any | None = None,
+        inspect_deadline_monotonic: float | None = None,
     ) -> AudioAsset:
         """Safely stages an audio file, inspects it outside the lock, validates bounds,
         and atomically promotes + commits it under the exclusive catalog lock.
@@ -703,18 +705,25 @@ class AudioLibraryCatalog:
                 staged_file,
                 relative_to=self.library_dir,
                 measure_loudness=measure_loudness and not reject_silent,
-                use_cache=True,
+                use_cache=not reject_silent,
                 max_duration_seconds=max_duration_seconds,
                 max_sample_rate=max_sample_rate,
                 timeout_seconds=inspect_timeout_seconds,
+                isolated_input=reject_silent,
+                deadline_monotonic=inspect_deadline_monotonic,
             )
 
             # Accurate 4x true-peak + silence check for untrusted/auto-discovered media
             if reject_silent:
-                meas = measure_stereo_audio(
-                    staged_file,
-                    timeout_seconds=inspect_timeout_seconds,
-                )
+                try:
+                    meas = measure_stereo_audio(
+                        staged_file,
+                        timeout_seconds=inspect_timeout_seconds,
+                        isolated_input=True,
+                        deadline_monotonic=inspect_deadline_monotonic,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise AudioValidationError("Staged audio measurement timed out.") from exc
                 if meas.is_effectively_silent:
                     raise AudioValidationError(
                         f"Audio file '{asset_id}' is effectively silent (peak={meas.sample_peak_dbfs} dBFS)."

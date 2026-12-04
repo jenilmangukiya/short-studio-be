@@ -15,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+from threading import Event
 import socket
 import subprocess
 import sys
@@ -60,7 +61,12 @@ from app.audio.discovery import (
     validate_operator_user_agent,
     verify_wikimedia_cc0_license,
 )
-from app.audio.discovery.http_client import _PinnedPublicNetworkBackend
+from app.audio.discovery.http_client import (
+    DiscoveryBudgetExceededError,
+    _DeadlineStream,
+    _PinnedPublicNetworkBackend,
+    _REQUEST_DEADLINE,
+)
 from app.audio.exceptions import (
     AudioLibraryError,
     AudioValidationError,
@@ -333,6 +339,9 @@ def test_successful_wikimedia_acquisition_canonical_reresolution_and_reuse(tmp_p
             # Privacy check: never sends unrelated narration or scripts
             assert "SECRET_SCRIPT_TEXT" not in gsr
             assert "filetype:audio" in gsr
+            assert set(request.url.params["iiprop"].split("|")) == {
+                "url", "size", "mime", "mediatype", "sha1", "extmetadata", "canonicaltitle",
+            }
             return httpx.Response(200, json={"query": {"pages": [page]}})
         if request.url.host == "upload.wikimedia.org":
             return httpx.Response(200, content=wav_bytes, headers={"content-type": "audio/wav"})
@@ -797,6 +806,7 @@ def test_catalog_concurrent_thread_and_process_registration_safety(tmp_path: Pat
     helper_code = """
 import sys
 from pathlib import Path
+from threading import Event
 from app.audio.catalog import AudioLibraryCatalog
 from app.audio.exceptions import DuplicateAssetIdError, DuplicateContentError, DuplicateProviderAssetError
 from app.audio.types import AudioLicense
@@ -1485,3 +1495,104 @@ def test_shared_job_deadline_and_cross_worker_pacing_cooldown(tmp_path: Path) ->
     assert attempt.provider_request_made is False
     assert calls == 0
 
+
+@pytest.mark.parametrize("supplied_sha1", [None, "", "z" * 31, 123, "a" * 41])
+def test_malformed_supplied_sha1_is_rejected_before_download(tmp_path, supplied_sha1):
+    page = _wm_page(pageid=9450, filename="Ice_Crack_Fracture.wav", audio_bytes=b"")
+    page["imageinfo"][0]["sha1"] = supplied_sha1
+
+    def handler(request):
+        assert request.url.host == "commons.wikimedia.org"
+        return httpx.Response(200, json={"query": {"pages": [page]}})
+
+    provider = WikimediaCommonsDiscoveryProvider(
+        user_agent=TEST_UA, budget=_fast_budget(max_searches_per_intention=1),
+        transport=httpx.MockTransport(handler),
+    )
+    result = provider.discover_and_register(_ice_fracture_intention(), AudioLibraryCatalog(tmp_path))
+    assert result.status == "candidates_rejected"
+    assert result.downloads_attempted == 0
+    assert result.rejection_reasons == ["pageid=9450: malformed Wikimedia SHA-1."]
+
+
+def test_discovery_rejects_nested_local_playlist_at_probe(tmp_path):
+    unrelated = tmp_path / "unrelated.wav"
+    unrelated.write_bytes(_make_wav_bytes(duration_s=1.0))
+    nested = tmp_path / "nested.ffconcat"
+    nested.write_text(f"ffconcat version 1.0\nfile '{unrelated}'\n")
+    payload = f"ffconcat version 1.0\nfile '{nested}'\n".encode()
+    page = _wm_page(pageid=9451, filename="Ice_Crack_Fracture.wav", audio_bytes=payload)
+
+    def handler(request):
+        if request.url.host == "commons.wikimedia.org":
+            return httpx.Response(200, json={"query": {"pages": [page]}})
+        return httpx.Response(200, content=payload, headers={"content-type": "audio/wav"})
+
+    catalog = AudioLibraryCatalog(tmp_path / "library")
+    provider = WikimediaCommonsDiscoveryProvider(
+        user_agent=TEST_UA, budget=_fast_budget(max_searches_per_intention=1),
+        transport=httpx.MockTransport(handler),
+    )
+    with patch("app.audio.catalog.measure_stereo_audio") as decode:
+        result = provider.discover_and_register(_ice_fracture_intention(), catalog)
+    decode.assert_not_called()
+    assert result.status == "candidates_rejected"
+    assert "not on whitelist" in result.rejection_reasons[0]
+    assert catalog.load_catalog().assets == []
+    assert list(catalog.staging_dir.iterdir()) == []
+
+
+def test_dns_deadline_discards_late_resolution():
+    release = Event()
+    started = Event()
+
+    def slow_dns(*args, **kwargs):
+        started.set()
+        release.wait(2)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.35.26.96", 443))]
+
+    token = _REQUEST_DEADLINE.set(time.monotonic() + 0.1)
+    try:
+        with patch("socket.getaddrinfo", side_effect=slow_dns), patch(
+            "httpcore.SyncBackend.connect_tcp"
+        ) as connect, pytest.raises(DiscoveryBudgetExceededError):
+            _PinnedPublicNetworkBackend(WIKIMEDIA_ALLOWED_HOSTS).connect_tcp(
+                "commons.wikimedia.org", 443, timeout=2,
+            )
+        assert started.is_set()
+        connect.assert_not_called()
+    finally:
+        release.set()
+        _REQUEST_DEADLINE.reset(token)
+
+
+def test_socket_reads_share_absolute_deadline():
+    socket_stream = MagicMock()
+    stream = _DeadlineStream(socket_stream)
+    token = _REQUEST_DEADLINE.set(105)
+    try:
+        with patch("app.audio.discovery.http_client.time.monotonic", side_effect=[100, 104, 105]):
+            stream.read(1024, 10)
+            stream.read(1024, 10)
+            with pytest.raises(DiscoveryBudgetExceededError):
+                stream.read(1024, 10)
+    finally:
+        _REQUEST_DEADLINE.reset(token)
+    assert [call.args for call in socket_stream.read.call_args_list] == [(1024, 5), (1024, 1)]
+
+
+def test_inspection_steps_share_absolute_deadline(tmp_path):
+    from app.audio.inspector import _run_media
+
+    path = tmp_path / "input.wav"
+    path.touch()
+    command = ["ffprobe", "-protocol_whitelist", "file", str(path)]
+    with patch("app.audio.inspector.time.monotonic", side_effect=[100, 104, 105]), patch(
+        "app.audio.inspector.subprocess.run"
+    ) as run:
+        for _ in range(2):
+            _run_media(command, path, isolated_input=True, deadline_monotonic=105, timeout=30)
+        with pytest.raises(subprocess.TimeoutExpired):
+            _run_media(command, path, isolated_input=True, deadline_monotonic=105, timeout=30)
+    assert [call.kwargs["timeout"] for call in run.call_args_list] == [5, 1]
+    assert all(call.args[0][-1] == "fd:" for call in run.call_args_list)

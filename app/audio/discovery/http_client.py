@@ -20,7 +20,10 @@ import json
 import os
 import socket
 import ssl
+import threading
 import time
+from contextvars import ContextVar
+from queue import Empty, Queue
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -33,6 +36,8 @@ from app.audio.discovery.types import DiscoveryBudget, DiscoverySessionTracker, 
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _MAX_REDIRECT_HOPS = 3
+_REQUEST_DEADLINE: ContextVar[float | None] = ContextVar("discovery_request_deadline", default=None)
+_DNS_SLOTS = threading.BoundedSemaphore(8)
 
 
 class DiscoveryHttpError(Exception):
@@ -57,6 +62,75 @@ class DiscoveryTimeoutOrOutageError(DiscoveryHttpError):
 
 class DiscoveryBudgetExceededError(DiscoveryHttpError):
     """Raised when remaining job wall-clock deadline or payload size cap is exceeded."""
+
+
+def _bounded_timeout(timeout: float | None, deadline: float | None = None) -> float | None:
+    if deadline is None:
+        deadline = _REQUEST_DEADLINE.get()
+    if deadline is None:
+        return timeout
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise DiscoveryBudgetExceededError("Job discovery deadline exceeded during provider I/O.")
+    return remaining if timeout is None else min(timeout, remaining)
+
+
+def _resolve_with_timeout(host: str, port: int, timeout: float) -> list:
+    # The OS resolver cannot be cancelled portably. Bound outstanding lookups
+    # and discard late results so they can never initiate a connection.
+    if not _DNS_SLOTS.acquire(blocking=False):
+        raise DiscoveryTimeoutOrOutageError("Discovery DNS lookup capacity exhausted.")
+    result: Queue = Queue(maxsize=1)
+
+    def resolve() -> None:
+        try:
+            result.put(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+        except Exception as exc:
+            result.put(exc)
+        finally:
+            _DNS_SLOTS.release()
+
+    worker = threading.Thread(target=resolve, daemon=True)
+    try:
+        worker.start()
+    except Exception:
+        _DNS_SLOTS.release()
+        raise
+    try:
+        addresses = result.get(timeout=_bounded_timeout(timeout))
+    except Empty as exc:
+        _bounded_timeout(None)  # Distinguish job deadline from DNS connect timeout.
+        raise DiscoveryTimeoutOrOutageError(f"DNS resolution timed out for '{host}'.") from exc
+    if isinstance(addresses, Exception):
+        raise addresses
+    return addresses
+
+
+class _DeadlineStream(httpcore.NetworkStream):
+    """Recompute the job deadline on every socket operation, including header reads."""
+
+    def __init__(self, stream: httpcore.NetworkStream) -> None:
+        self._stream = stream
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        return self._stream.read(max_bytes, _bounded_timeout(timeout))
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        self._stream.write(buffer, _bounded_timeout(timeout))
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def start_tls(
+        self, ssl_context: ssl.SSLContext, server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.NetworkStream:
+        return _DeadlineStream(
+            self._stream.start_tls(ssl_context, server_hostname, _bounded_timeout(timeout))
+        )
+
+    def get_extra_info(self, info: str) -> Any:
+        return self._stream.get_extra_info(info)
 
 
 def is_public_ip(ip_str: str) -> bool:
@@ -167,8 +241,11 @@ class _PinnedPublicNetworkBackend(httpcore.SyncBackend):
         if int(port) != 443:
             raise UnsafeDiscoveryUrlError(f"TCP connection to non-443 port {port} blocked.")
 
+        connect_deadline = time.monotonic() + (timeout if timeout is not None else 5.0)
         try:
-            addrinfos = socket.getaddrinfo(norm_host, port, type=socket.SOCK_STREAM)
+            addrinfos = _resolve_with_timeout(
+                norm_host, port, _bounded_timeout(None, connect_deadline),
+            )
         except OSError as exc:
             raise DiscoveryTimeoutOrOutageError(f"DNS resolution failed for '{norm_host}': {exc}") from exc
 
@@ -187,16 +264,18 @@ class _PinnedPublicNetworkBackend(httpcore.SyncBackend):
 
         last_exc: Exception | None = None
         for ip_str in validated_ips:
+            remaining = _bounded_timeout(_bounded_timeout(None, connect_deadline))
             try:
                 # Pass numeric IP literal directly so super().connect_tcp performs ZERO second DNS lookup!
-                return super().connect_tcp(
+                stream = super().connect_tcp(
                     host=ip_str,
                     port=port,
-                    timeout=timeout,
+                    timeout=remaining,
                     local_address=local_address,
                     socket_options=socket_options,
                 )
-            except Exception as exc:
+                return _DeadlineStream(stream)
+            except (httpcore.ConnectError, httpcore.ConnectTimeout, OSError) as exc:
                 last_exc = exc
         raise DiscoveryTimeoutOrOutageError(
             f"TCP connection failed to validated IP(s) for '{norm_host}': {last_exc}"
@@ -327,6 +406,7 @@ class SafeDiscoveryHttpClient:
         for hop in range(_MAX_REDIRECT_HOPS + 1):
             self._pace_and_check_cooldown(session, cancellation_check)
             timeout = self._effective_timeout(session)
+            deadline_token = _REQUEST_DEADLINE.set(session.deadline_monotonic)
 
             try:
                 with self._client.stream(
@@ -336,6 +416,7 @@ class SafeDiscoveryHttpClient:
                     headers={"Accept": accept},
                     timeout=timeout,
                 ) as resp:
+                    _bounded_timeout(None)
                     status = resp.status_code
 
                     # Handle redirects manually so EVERY hop is re-validated against SSRF rules
@@ -415,7 +496,7 @@ class SafeDiscoveryHttpClient:
 
                     if dest_file is not None:
                         with open(dest_file, "wb") as out_f:
-                            for chunk in resp.iter_bytes(chunk_size=65536):
+                            for chunk in resp.iter_bytes():
                                 if cancellation_check is not None:
                                     cancellation_check()
                                 if session.deadline_exceeded():
@@ -428,6 +509,7 @@ class SafeDiscoveryHttpClient:
                                         f"Streamed download exceeded limit ({max_bytes} bytes)."
                                     )
                                 out_f.write(chunk)
+                            _bounded_timeout(None)
                             out_f.flush()
                             os.fsync(out_f.fileno())
                         if self.rate_state is not None:
@@ -435,7 +517,7 @@ class SafeDiscoveryHttpClient:
                         return None, headers_lower
 
                     chunks: list[bytes] = []
-                    for chunk in resp.iter_bytes(chunk_size=32768):
+                    for chunk in resp.iter_bytes():
                         if cancellation_check is not None:
                             cancellation_check()
                         if session.deadline_exceeded():
@@ -448,6 +530,7 @@ class SafeDiscoveryHttpClient:
                                 f"API response exceeded limit ({max_bytes} bytes)."
                             )
                         chunks.append(chunk)
+                    _bounded_timeout(None)
                     if self.rate_state is not None:
                         self.rate_state.record_success(self.provider_name)
                     return b"".join(chunks), headers_lower
@@ -455,6 +538,7 @@ class SafeDiscoveryHttpClient:
             except DiscoveryHttpError:
                 raise
             except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+                _bounded_timeout(None)
                 if self.rate_state is not None:
                     self.rate_state.record_failure(
                         self.provider_name,
@@ -466,6 +550,8 @@ class SafeDiscoveryHttpClient:
                 ) from exc
             except httpx.HTTPError as exc:
                 raise DiscoveryHttpError(f"HTTP client error: {exc}") from exc
+            finally:
+                _REQUEST_DEADLINE.reset(deadline_token)
 
         raise UnsafeDiscoveryUrlError("Redirect loop exhausted.")
 

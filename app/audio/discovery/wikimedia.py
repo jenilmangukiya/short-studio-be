@@ -535,7 +535,9 @@ def _compute_file_sha1(path: Path, chunk_size: int = 65536) -> str:
     return h.hexdigest().lower()
 
 
-def parse_wikimedia_search_response(payload: dict[str, Any]) -> list[ExternalAudioCandidate]:
+def parse_wikimedia_search_response(
+    payload: dict[str, Any], rejection_reasons: list[str] | None = None,
+) -> list[ExternalAudioCandidate]:
     """Parse official MediaWiki Action API `formatversion=2` (or v1 dict) `query.pages` safely."""
     query_obj = payload.get("query")
     if not isinstance(query_obj, dict):
@@ -596,8 +598,14 @@ def parse_wikimedia_search_response(payload: dict[str, Any]) -> list[ExternalAud
             except ValueError:
                 pass
 
-        sha1_raw = str(ii.get("sha1") or "").strip().lower()
-        sha1_hex = sha1_raw if _SHA1_HEX_RE.match(sha1_raw) else None
+        sha1_hex = None
+        if "sha1" in ii:
+            supplied = ii["sha1"]
+            if not isinstance(supplied, str) or not _SHA1_HEX_RE.fullmatch(supplied.lower()):
+                if rejection_reasons is not None:
+                    rejection_reasons.append(f"pageid={pageid}: malformed Wikimedia SHA-1.")
+                continue
+            sha1_hex = supplied.lower()
 
         creator = _extmeta_value(extmeta, "Artist")[:160] or None
         desc = _extmeta_value(extmeta, "ImageDescription") or _extmeta_value(extmeta, "ObjectName")
@@ -786,7 +794,7 @@ class WikimediaCommonsDiscoveryProvider:
                     "gsrlimit": str(self.budget.max_candidates_per_search),
                     "gsrsearch": query_str,
                     "prop": "imageinfo|categories",
-                    "iiprop": "url|size|mime|mediatype|sha1|extmetadata|canonicaltitle|duration",
+                    "iiprop": "url|size|mime|mediatype|sha1|extmetadata|canonicaltitle",
                     "iiextmetadatafilter": (
                         "LicenseShortName|LicenseUrl|UsageTerms|AttributionRequired|"
                         "Copyrighted|NonFree|Restrictions|Artist|ImageDescription|ObjectName|Categories"
@@ -871,7 +879,11 @@ class WikimediaCommonsDiscoveryProvider:
                         note=f"Wikimedia API error ({err_code}).",
                     )
 
-                candidates = parse_wikimedia_search_response(payload)
+                rejection_count = len(rejection_reasons)
+                candidates = parse_wikimedia_search_response(payload, rejection_reasons)
+                saw_any_candidate |= len(rejection_reasons) > rejection_count
+                if not candidates and len(rejection_reasons) > rejection_count:
+                    continue
                 if not candidates:
                     neg_cache.set(
                         no_cand_key,
@@ -1075,7 +1087,7 @@ class WikimediaCommonsDiscoveryProvider:
                                 note="Job discovery deadline reached before media inspection.",
                             )
 
-                        inspect_timeout = min(self.budget.read_timeout_seconds, max(2.0, active_session.remaining_seconds()))
+                        inspect_timeout = self.budget.read_timeout_seconds
 
                         sha1_note = f"; provider_sha1={cand.sha1_hex}" if cand.sha1_hex else ""
                         final_license = provisional_license.model_copy(
@@ -1115,6 +1127,7 @@ class WikimediaCommonsDiscoveryProvider:
                             max_duration_seconds=max_dur,
                             max_sample_rate=self.budget.max_sample_rate_hz,
                             inspect_timeout_seconds=inspect_timeout,
+                            inspect_deadline_monotonic=active_session.deadline_monotonic,
                             pre_commit_check=_pre_commit,
                         )
                         active_session.record_acquisition(registered.id)
@@ -1150,6 +1163,17 @@ class WikimediaCommonsDiscoveryProvider:
                         )
                         continue
                     except (CorruptedAudioError, AudioValidationError) as media_exc:
+                        if active_session.deadline_exceeded():
+                            return DiscoveryAttemptResult(
+                                status="budget_exhausted",
+                                provider=self.provider_name,
+                                provider_request_made=True,
+                                searches_used=searches_used,
+                                candidates_inspected=candidates_inspected,
+                                downloads_attempted=downloads_this_intention,
+                                note="Job discovery deadline reached during media inspection.",
+                                rejection_reasons=rejection_reasons[:6],
+                            )
                         rejection_reasons.append(
                             f"pageid={cand.provider_asset_id}: media validation rejected ({media_exc})"
                         )

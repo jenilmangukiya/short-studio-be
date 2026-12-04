@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -85,11 +86,49 @@ def _lin_to_db(val: float) -> float | None:
     return round(20.0 * math.log10(val), 2)
 
 
+# Only allow self-contained audio demuxers for unaudited inputs.
+_ISOLATED_INPUT_OPTIONS = [
+    "-protocol_whitelist", "fd",
+    "-format_whitelist", "wav,mp3,ogg,flac,aac,mov",
+    "-fd", "0",
+]
+
+
+def _run_media(
+    command: list[str],
+    path: Path,
+    *,
+    isolated_input: bool,
+    deadline_monotonic: float | None,
+    timeout: float,
+    **kwargs: Any,
+) -> subprocess.CompletedProcess:
+    if deadline_monotonic is not None:
+        timeout = min(timeout, deadline_monotonic - time.monotonic())
+        if timeout <= 0:
+            raise subprocess.TimeoutExpired(command, 0)
+    if not isolated_input:
+        return subprocess.run(command, timeout=timeout, **kwargs)
+
+    # The child receives a seekable stdin descriptor for this file only. No named
+    # file or network protocols are available, including during format probing.
+    protocol_index = command.index("-protocol_whitelist")
+    input_index = command.index(str(path), protocol_index + 2)
+    command = [
+        *command[:protocol_index], *_ISOLATED_INPUT_OPTIONS,
+        *command[protocol_index + 2:input_index], "fd:", *command[input_index + 1:],
+    ]
+    with path.open("rb") as stream:
+        return subprocess.run(command, stdin=stream, timeout=timeout, **kwargs)
+
+
 def measure_stereo_audio(
     file_path: Path,
     *,
     target_sample_rate: int = 44100,
     timeout_seconds: float = 45.0,
+    isolated_input: bool = False,
+    deadline_monotonic: float | None = None,
 ) -> AudioStreamMeasurements:
     """Measure decoded PCM duration, RMS, per-channel sample peak, 4x oversampled true peak, and LUFS.
 
@@ -113,8 +152,11 @@ def measure_stereo_audio(
         "-acodec", "pcm_f32le",
         "pipe:1",
     ]
-    proc = subprocess.run(
+    proc = _run_media(
         dec_cmd,
+        path,
+        isolated_input=isolated_input,
+        deadline_monotonic=deadline_monotonic,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         timeout=timeout_seconds,
@@ -158,8 +200,11 @@ def measure_stereo_audio(
             "-acodec", "pcm_f32le",
             "pipe:1",
         ]
-        tp_proc = subprocess.run(
+        tp_proc = _run_media(
             tp_cmd,
+            path,
+            isolated_input=isolated_input,
+            deadline_monotonic=deadline_monotonic,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=timeout_seconds,
@@ -189,8 +234,11 @@ def measure_stereo_audio(
             "-f", "null",
             "-",
         ]
-        eb_proc = subprocess.run(
+        eb_proc = _run_media(
             eb_cmd,
+            path,
+            isolated_input=isolated_input,
+            deadline_monotonic=deadline_monotonic,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -287,11 +335,13 @@ class AudioInspector:
         max_duration_seconds: float | None = None,
         max_sample_rate: int | None = None,
         timeout_seconds: float = 30.0,
+        isolated_input: bool = False,
+        deadline_monotonic: float | None = None,
     ) -> AudioTechnicalMetadata:
         """Inspects an audio file and returns validated AudioTechnicalMetadata.
 
-        Restricts ffprobe/ffmpeg input protocols strictly to local `file` descriptors
-        to prevent malicious media playlists from triggering external network access.
+        Isolated inspection exposes only the staged file descriptor and restricts
+        input demuxers before media headers are processed.
         """
         if not file_path.exists() or not file_path.is_file():
             raise CorruptedAudioError(f"Audio file does not exist or is not a file: {file_path}")
@@ -307,7 +357,7 @@ class AudioInspector:
             else file_path.name
         )
 
-        if use_cache and checksum in self._cache:
+        if use_cache and not isolated_input and checksum in self._cache:
             cached_dict = dict(self._cache[checksum])
             cached_dict["path"] = safe_rel_path
             cached_dict["file_size_bytes"] = file_size
@@ -340,8 +390,11 @@ class AudioInspector:
         ]
 
         try:
-            res = subprocess.run(
+            res = _run_media(
                 probe_cmd,
+                file_path,
+                isolated_input=isolated_input,
+                deadline_monotonic=deadline_monotonic,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -433,6 +486,8 @@ class AudioInspector:
                 file_path,
                 duration_seconds=duration_seconds,
                 timeout_seconds=timeout_seconds,
+                isolated_input=isolated_input,
+                deadline_monotonic=deadline_monotonic,
             )
 
         metadata = AudioTechnicalMetadata(
@@ -459,6 +514,8 @@ class AudioInspector:
         file_path: Path,
         duration_seconds: float | None = None,
         timeout_seconds: float = 30.0,
+        isolated_input: bool = False,
+        deadline_monotonic: float | None = None,
     ) -> AudioLoudness | None:
         """Measures integrated loudness (EBU R128), overall RMS, sample peak, and true peak via ffmpeg."""
         cmd = [
@@ -473,8 +530,11 @@ class AudioInspector:
         ]
 
         try:
-            res = subprocess.run(
+            res = _run_media(
                 cmd,
+                file_path,
+                isolated_input=isolated_input,
+                deadline_monotonic=deadline_monotonic,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
