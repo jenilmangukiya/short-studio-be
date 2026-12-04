@@ -62,6 +62,39 @@ def validate_connected_storyboard(
         for cp in (entities.get("concepts") or entities.get("concepts_and_diagrams") or [])
     } - {""}
 
+    # Precompute portable entity tokens (characters & movable objects) and per-environment
+    # own token sets so Check E2 never misclassifies shared story entities or shared
+    # environment features as remote-only landmarks.
+    def _extract_lower_tokens(text: str) -> set[str]:
+        return {tok.lower() for tok in re.findall(r"[A-Za-z]{3,}", text or "")}
+
+    portable_entity_tokens: set[str] = set()
+    for ent_list in (
+        entities.get("characters") or [],
+        entities.get("objects") or entities.get("objects_and_props") or [],
+    ):
+        for ent in ent_list:
+            ent_name = str(ent.get("name") if isinstance(ent, dict) else getattr(ent, "name", "")).strip()
+            portable_entity_tokens.update(_extract_lower_tokens(ent_name))
+
+    env_list = entities.get("environments") or []
+    env_own_tokens: dict[str, set[str]] = {}
+    for env_item in env_list:
+        e_id = str(env_item.get("id") if isinstance(env_item, dict) else getattr(env_item, "id", "")).strip()
+        if not e_id:
+            continue
+        e_name = str(env_item.get("name") if isinstance(env_item, dict) else getattr(env_item, "name", "")).strip()
+        e_desc = str(env_item.get("description") if isinstance(env_item, dict) else getattr(env_item, "description", "") or "").strip()
+        e_spatial = str(env_item.get("spatial_layout") if isinstance(env_item, dict) else getattr(env_item, "spatial_layout", "") or "").strip()
+        e_props = (env_item.get("persistent_props") if isinstance(env_item, dict) else getattr(env_item, "persistent_props", [])) or []
+        tokens = _extract_lower_tokens(e_id)
+        tokens.update(_extract_lower_tokens(e_name))
+        tokens.update(_extract_lower_tokens(e_desc))
+        tokens.update(_extract_lower_tokens(e_spatial))
+        for p in e_props:
+            tokens.update(_extract_lower_tokens(str(p)))
+        env_own_tokens[e_id] = tokens
+
     # 2. Normalize Creative Direction data if present
     cd_dict = None
     if creative_direction:
@@ -191,41 +224,132 @@ def validate_connected_storyboard(
                 ))
             )
             if not allowed_multi_location:
-                for other_env in (entities.get("environments") or []):
+                current_own_tokens = env_own_tokens.get(env_id, set())
+
+                # Generic landscape/common terms that must NOT be treated as remote landmarks
+                generic_landscape_terms = {
+                    "room", "wall", "walls", "floor", "door", "window", "table", "chair", "light", "cloud", "clouds",
+                    "sky", "skies", "field", "fields", "land", "lands", "tree", "trees", "grass", "water", "waters",
+                    "road", "street", "house", "building", "buildings", "roof", "horizon", "ambient", "daylight",
+                    "night", "view", "deck", "upper", "lower", "open", "surface", "band", "narrow", "wide", "simple",
+                    "dirt", "soil", "stone", "stones", "stonewall", "wood", "timber", "fence", "mud", "dust", "smoke",
+                    "haze", "mist", "hill", "hills", "ridge", "ridges", "slope", "slopes", "rock", "rocks", "path",
+                    "crop", "crops", "wheat", "rye", "farm", "farms", "barn", "cart", "wagon", "frost", "snow",
+                    "cold", "sun", "sunlight", "shadow", "shadows", "village", "town", "coast", "shore", "shoreline",
+                    "coastline", "island", "islands", "ocean", "sea", "river", "lake", "valley", "mountain",
+                    "mountains", "terrain", "landscape", "camp", "hull", "ship", "boat", "lifeboat", "deck",
+                }
+                common_title_words = {
+                    "The", "A", "An", "Mount", "Mt", "Island", "Islands", "North", "South", "East", "West",
+                    "Northern", "Southern", "Eastern", "Western", "Upper", "Lower",
+                    "Rural", "Farmland", "Europe", "America", "Interior", "Exterior", "Room", "Valley", "River",
+                    "Ocean", "Sea", "Lake", "Mountain", "Volcano", "Volcanic", "Farm", "Field", "Barn", "House",
+                    "Storeroom", "Peak", "Peaks", "Rim", "Vents", "Vent", "Slope", "Slopes", "Coastline", "Beach",
+                    "Water", "Sky", "Skies", "Crater", "Smoking", "Cloud", "Clouds", "Haze", "Ash", "Cold", "Period",
+                    "Stone", "Dry", "Walls", "Wall", "Damaged", "Wheat", "Fields", "Massive", "Indonesian", "Rolling",
+                    "Agricultural", "Remote", "Distant", "Open", "Small", "Large", "Steep", "Rough", "Rugged",
+                }
+                english_stopwords = {
+                    "against", "around", "behind", "beneath", "between", "beyond", "through", "within", "without",
+                    "toward", "towards", "across", "under", "above", "about", "after", "before", "during", "while",
+                    "where", "which", "whose", "there", "their", "these", "those", "other", "often", "being",
+                    "having", "visible", "covered", "tightly", "temporary", "difficult", "nearby",
+                }
+
+                # Geographic landmark phrase patterns (prefix/suffix structural cues)
+                _GEO_PREFIX_RE = re.compile(
+                    r"\b(?:Mount|Mt\.?|Lake|River|Cape|Fort|Port|Saint|St\.?)\s+([A-Z][a-z]{3,})\b"
+                )
+                _GEO_SUFFIX_RE = re.compile(
+                    r"\b([A-Z][a-z]{3,})\s+(?:Island|Islands|Peninsula|Caldera|Volcano|Mountain|Mountains|"
+                    r"Peak|Peaks|Bay|Gulf|Strait|Sea|Ocean|River|Lake|Valley|Canyon|Desert|Harbor|Harbour|"
+                    r"Glacier|Fjord|Coast|Coastline)\b"
+                )
+
+                for other_env in env_list:
                     other_id = str(other_env.get("id") if isinstance(other_env, dict) else getattr(other_env, "id", "")).strip()
                     if not other_id or other_id == env_id:
                         continue
 
-                    # Extract original name and props to identify proper noun landmarks vs generic features
                     orig_other_name = str(other_env.get("name") if isinstance(other_env, dict) else getattr(other_env, "name", "")).strip()
+                    orig_other_desc = str(other_env.get("description") if isinstance(other_env, dict) else getattr(other_env, "description", "") or "").strip()
+                    orig_other_spatial = str(other_env.get("spatial_layout") if isinstance(other_env, dict) else getattr(other_env, "spatial_layout", "") or "").strip()
                     raw_props = (other_env.get("persistent_props") if isinstance(other_env, dict) else getattr(other_env, "persistent_props", [])) or []
-                    orig_other_props = [str(p).strip() for p in raw_props]
+                    orig_other_props = [str(p).strip() for p in raw_props if str(p).strip()]
 
-                    # Comprehensive generic landscape / object terms that must NOT be treated as remote landmarks
-                    generic_landscape_terms = {
-                        "room", "wall", "walls", "floor", "door", "window", "table", "chair", "light", "cloud", "clouds",
-                        "sky", "skies", "field", "fields", "land", "lands", "tree", "trees", "grass", "water", "road", "street", "house",
-                        "building", "roof", "horizon", "ambient", "daylight", "night", "view", "deck", "upper", "lower",
-                        "open", "surface", "band", "narrow", "wide", "simple", "dirt", "soil", "stone", "stones", "stonewall",
-                        "wood", "timber", "fence", "mud", "dust", "smoke", "haze", "mist", "hill", "hills", "ridge", "slope",
-                        "rock", "rocks", "path", "crop", "crops", "wheat", "rye", "farm", "farms", "barn", "cart", "wagon",
-                        "frost", "snow", "cold", "sun", "sunlight", "shadow", "shadows", "village", "town", "coast", "shore"
+                    other_id_tokens = {
+                        tok.lower()
+                        for tok in re.findall(r"[A-Za-z]{3,}", other_id)
+                        if tok.lower() not in {"env", "loc", "location", "scene"}
                     }
+                    other_physical_tokens: set[str] = set()
+                    for phys_txt in [orig_other_desc, orig_other_spatial] + orig_other_props:
+                        other_physical_tokens.update(_extract_lower_tokens(phys_txt))
 
-                    # 1. Identify confirmed proper noun landmarks (capitalized proper nouns, e.g. "Tambora", "Sumbawa", "Caldera")
-                    common_title_words = {
-                        "The", "A", "An", "Mount", "Mt", "Island", "Islands", "North", "South", "East", "West", "Upper", "Lower",
-                        "Rural", "Farmland", "Europe", "America", "Interior", "Exterior", "Room", "Valley", "River", "Ocean",
-                        "Sea", "Lake", "Mountain", "Volcano", "Volcanic", "Farm", "Field", "Barn", "House", "Storeroom",
-                        "Peak", "Peaks", "Rim", "Vents", "Vent", "Slope", "Slopes", "Coastline", "Beach", "Water", "Sky", "Skies",
-                        "Crater", "Smoking", "Cloud", "Clouds", "Haze", "Ash", "Cold", "Period", "Stone", "Dry", "Walls", "Wall",
-                        "Damaged", "Wheat", "Fields", "Massive", "Indonesian", "Rolling", "Agricultural"
-                    }
+                    def _is_eligible_landmark(word: str) -> bool:
+                        wl = word.lower()
+                        if word in common_title_words or wl in generic_landscape_terms or wl in english_stopwords:
+                            return False
+                        if wl in current_own_tokens or wl in portable_entity_tokens:
+                            return False
+                        return True
+
+                    # 1. Identify confirmed proper-noun remote landmarks structurally:
+                    # (a) Non-sentence-initial capitalized tokens in prose/props (avoids bullet-initial adjectives
+                    #     like "Wooden ...", "Rough ...", "Small ...").
+                    # (b) Standalone single-word capitalized props (e.g. "Caldera").
+                    # (c) Explicit geographic title patterns (e.g. "Mount Tambora", "Elephant Island", "Sumbawa coastline").
+                    # (d) Environment-ID anchored capitalized tokens that also appear in the environment's physical
+                    #     description/props (avoids abstract title words like "Crossing").
                     confirmed_proper_landmarks: set[str] = set()
-                    for text_src in [orig_other_name] + orig_other_props:
-                        for word in re.findall(r"\b[A-Z][a-z]{3,}\b", text_src):
-                            if word not in common_title_words and word.lower() not in generic_landscape_terms:
-                                confirmed_proper_landmarks.add(word)
+
+                    for prop_txt in orig_other_props:
+                        prop_words = re.findall(r"[A-Za-z]+", prop_txt)
+                        if len(prop_words) == 1 and re.fullmatch(r"[A-Z][a-z]{3,}", prop_words[0]):
+                            if _is_eligible_landmark(prop_words[0]):
+                                confirmed_proper_landmarks.add(prop_words[0])
+                        else:
+                            # Scan mid-phrase words (skip index 0 sentence-initial capitalization)
+                            for m in re.finditer(r"\b[A-Z][a-z]{3,}\b", prop_txt):
+                                if m.start() == 0:
+                                    # Only keep index-0 word if anchored in other_id_tokens
+                                    w = m.group(0)
+                                    if w.lower() in other_id_tokens and _is_eligible_landmark(w):
+                                        confirmed_proper_landmarks.add(w)
+                                else:
+                                    w = m.group(0)
+                                    if _is_eligible_landmark(w):
+                                        confirmed_proper_landmarks.add(w)
+
+                    for prose_txt in (orig_other_desc, orig_other_spatial):
+                        if not prose_txt:
+                            continue
+                        # Split into sentences so sentence-initial capitals are excluded
+                        for sentence in re.split(r"[.!?]+\s*", prose_txt):
+                            sentence = sentence.strip()
+                            if not sentence:
+                                continue
+                            for m in re.finditer(r"\b[A-Z][a-z]{3,}\b", sentence):
+                                if m.start() == 0:
+                                    continue
+                                w = m.group(0)
+                                if _is_eligible_landmark(w):
+                                    confirmed_proper_landmarks.add(w)
+
+                    for geo_src in [orig_other_name, orig_other_desc, orig_other_spatial] + orig_other_props:
+                        if not geo_src:
+                            continue
+                        for rx in (_GEO_PREFIX_RE, _GEO_SUFFIX_RE):
+                            for m in rx.finditer(geo_src):
+                                w = m.group(1)
+                                if _is_eligible_landmark(w):
+                                    confirmed_proper_landmarks.add(w)
+
+                    for w in re.findall(r"\b[A-Z][a-z]{3,}\b", orig_other_name):
+                        wl = w.lower()
+                        if wl in other_id_tokens and (wl in other_physical_tokens or not other_physical_tokens):
+                            if _is_eligible_landmark(w):
+                                confirmed_proper_landmarks.add(w)
 
                     contradiction_found = False
                     for prop_word in sorted(confirmed_proper_landmarks, key=len, reverse=True):
@@ -243,14 +367,19 @@ def validate_connected_storyboard(
 
                     # 2. Identify uncertain candidate tokens (non-proper tokens) -> emit [Advisory]
                     uncertain_tokens: set[str] = set()
-                    env_entry = next((e for e in (entities.get("environments") or []) if (str(e.get("id") if isinstance(e, dict) else getattr(e, "id", "")) == env_id)), None)
-                    this_name = str(env_entry.get("name") if isinstance(env_entry, dict) else getattr(env_entry, "name", "")).lower() if env_entry else ""
+                    confirmed_lower = {w.lower() for w in confirmed_proper_landmarks}
                     for prop_str in [orig_other_name.lower()] + [p.lower() for p in orig_other_props]:
                         for word in re.findall(r"\b[a-z]{5,}\b", prop_str):
-                            if word not in generic_landscape_terms and word not in {w.lower() for w in confirmed_proper_landmarks} and word not in this_name:
+                            if (
+                                word not in generic_landscape_terms
+                                and word not in english_stopwords
+                                and word not in confirmed_lower
+                                and word not in current_own_tokens
+                                and word not in portable_entity_tokens
+                            ):
                                 uncertain_tokens.add(word)
 
-                    for ut in uncertain_tokens:
+                    for ut in sorted(uncertain_tokens):
                         if re.search(r"\b" + re.escape(ut) + r"\b", scene_text):
                             warnings.append(
                                 f"[Advisory] Scene {sc_idx} mentions '{ut}', which may relate to remote environment '{other_id}'. "

@@ -6,7 +6,7 @@ import copy
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, inspect as sa_inspect, select
 from sqlalchemy.orm import Session
 
 from .config import settings
@@ -113,11 +113,36 @@ def record_revision(
     change_summary: str | None = None,
     user_prompt: str | None = None,
 ) -> VideoStepRevision | None:
-    """Save an immutable revision snapshot for a step's output."""
+    """Save an immutable revision snapshot for a step's output with concurrency-safe monotonic numbering.
+
+    Locks the parent `VideoStep` row (`FOR UPDATE`, subordinate to `Video` publication lock) so
+    concurrent transactions serialize before reading the authoritative transaction-visible
+    `MAX(version)`, and synchronizes any already-loaded `step.revisions` ORM collection.
+    """
     if not output:
         return None
-    current_versions = [r.version for r in (step.revisions or [])]
-    next_ver = max(current_versions, default=0) + 1
+
+    # Serialize revision version allocation on this VideoStep row across concurrent transactions
+    if step.id is not None:
+        db.execute(
+            select(VideoStep.id).where(VideoStep.id == step.id).with_for_update()
+        ).first()
+        db_max_ver = (
+            db.scalar(
+                select(func.coalesce(func.max(VideoStepRevision.version), 0)).where(
+                    VideoStepRevision.step_id == step.id
+                )
+            )
+            or 0
+        )
+    else:
+        db_max_ver = 0
+
+    step_state = sa_inspect(step)
+    revs_loaded = "revisions" not in step_state.unloaded
+    mem_max_ver = max((r.version for r in (step.revisions or [])), default=0) if revs_loaded else 0
+    next_ver = max(int(db_max_ver), int(mem_max_ver)) + 1
+
     rev = VideoStepRevision(
         step_id=step.id,
         version=next_ver,
@@ -127,6 +152,9 @@ def record_revision(
     )
     db.add(rev)
     db.flush()
+
+    if revs_loaded and rev not in step.revisions:
+        step.revisions.append(rev)
     return rev
 
 
@@ -454,14 +482,25 @@ def _reconcile_storyboard_audio_plan(
     *,
     force_refresh: bool = False,
     reuse_source_plan: dict | None = None,
+    is_rollback: bool = False,
 ) -> None:
-    """Re-resolve storyboard resolved_audio_plan authoritatively on the server.
+    """Re-resolve storyboard resolved_audio_plan and reconcile audio metadata authoritatively on the server.
 
-    Ensures client-supplied `resolved_audio_plan` data can never bypass server-side
-    eligibility, contextual suitability, or SHA-256 disk integrity checks.
-    Leaves legacy storyboards with no audio planning fields untouched.
+    Ensures:
+    - Client-supplied `resolved_audio_plan` data can never bypass server-side eligibility,
+      contextual suitability, or SHA-256 disk integrity checks.
+    - Explicit `intentional_silence` decisions are preserved across motion-only edits,
+      re-resolution, force refresh, and rollback when intentions are unchanged, while
+      adding active intentions or removing all previous active intentions to `[]` never
+      falsely retains or infers `intentional_silence=True`.
+    - Pure motion-only / no-op edits with unchanged intentions and untampered server plans
+      skip unnecessary re-resolution while keeping `classify_storyboard_changes` accurate.
+    - Canonical planning metadata and `audio_plan_identity_hash` stay consistent with the
+      authoritative plan across PATCH, rollback, and audio regeneration operations.
+    - Legacy storyboards with no audio planning fields remain untouched.
     """
-    from .audio.planning import AudioIntention
+    from .audio.ai_planner import reconcile_storyboard_audio_metadata
+    from .audio.planning import AudioIntention, ResolvedAudioPlan
     from .audio.resolver import AudioResolver
 
     old_sb = (
@@ -477,9 +516,9 @@ def _reconcile_storyboard_audio_plan(
     if not isinstance(cand_sb, dict):
         return
 
-    # Always strip any client-provided resolved_audio_plan before server-side resolution
+    # Always strip any client-provided resolved_audio_plan before server-side reconciliation
     had_client_plan = "resolved_audio_plan" in cand_sb
-    cand_sb.pop("resolved_audio_plan", None)
+    client_plan_raw = cand_sb.pop("resolved_audio_plan", None)
 
     has_audio_state = (
         "audio_intentions" in cand_sb
@@ -491,13 +530,23 @@ def _reconcile_storyboard_audio_plan(
     if not has_audio_state:
         return
 
-    raw_intentions = cand_sb.get("audio_intentions")
-    if raw_intentions is None:
-        raw_intentions = old_sb.get("audio_intentions") or []
-    intentions = [
+    raw_old_intentions = old_sb.get("audio_intentions") or []
+    old_intentions = [
         it if isinstance(it, AudioIntention) else AudioIntention.model_validate(it)
-        for it in raw_intentions
+        for it in raw_old_intentions
     ]
+
+    raw_new_intentions = cand_sb.get("audio_intentions")
+    if raw_new_intentions is None:
+        raw_new_intentions = raw_old_intentions
+    new_intentions = [
+        it if isinstance(it, AudioIntention) else AudioIntention.model_validate(it)
+        for it in raw_new_intentions
+    ]
+
+    old_intentions_dump = [it.model_dump(mode="json") for it in old_intentions]
+    new_intentions_dump = [it.model_dump(mode="json") for it in new_intentions]
+    intentions_changed = old_intentions_dump != new_intentions_dump
 
     # Collect global context constraints from authoritative Video Bible step (if present)
     global_constraints: list[str] = []
@@ -511,16 +560,97 @@ def _reconcile_storyboard_audio_plan(
         raw_c = vb_dict["audio_direction"].get("context_constraints") or []
         global_constraints = [str(c).strip() for c in raw_c if c and str(c).strip()]
 
-    prev_plan = reuse_source_plan if reuse_source_plan is not None else old_sb.get("resolved_audio_plan")
-    resolver = AudioResolver()
-    rebuilt = resolver.resolve_plan(
-        intentions=intentions,
-        global_constraints=global_constraints,
-        previous_plan=prev_plan,
-        force_refresh=force_refresh,
+    prev_plan_raw = reuse_source_plan if reuse_source_plan is not None else old_sb.get("resolved_audio_plan")
+    prev_plan_obj: ResolvedAudioPlan | None = None
+    if isinstance(prev_plan_raw, dict):
+        try:
+            prev_plan_obj = ResolvedAudioPlan.model_validate(prev_plan_raw)
+        except Exception:
+            prev_plan_obj = None
+
+    def _norm_plan_cmp(raw_p: Any) -> Any:
+        if not isinstance(raw_p, dict):
+            return raw_p
+        norm = {k: v for k, v in raw_p.items() if k != "resolved_at"}
+        if isinstance(norm.get("items"), list):
+            norm["items"] = [
+                {
+                    ik: iv
+                    for ik, iv in item.items()
+                    if ik not in ("reused_previous_selection", "selection_rationale", "selected_asset_summary")
+                }
+                if isinstance(item, dict)
+                else item
+                for item in norm["items"]
+            ]
+        return norm
+
+    client_plan_tampered = False
+    if had_client_plan:
+        if prev_plan_raw is None:
+            client_plan_tampered = True
+        elif _norm_plan_cmp(client_plan_raw) != _norm_plan_cmp(prev_plan_raw):
+            client_plan_tampered = True
+
+    constraints_unchanged = (
+        prev_plan_obj is not None
+        and sorted(prev_plan_obj.context_constraints) == sorted(global_constraints)
     )
-    cand_sb["audio_intentions"] = [it.model_dump(mode="json") for it in intentions]
-    cand_sb["resolved_audio_plan"] = rebuilt.model_dump(mode="json")
+
+    if (
+        not is_rollback
+        and not force_refresh
+        and not intentions_changed
+        and not client_plan_tampered
+        and prev_plan_obj is not None
+        and constraints_unchanged
+    ):
+        # Unchanged audio intentions and untampered authoritative plan (e.g. motion-only or no-op PATCH):
+        # avoid unnecessary re-resolution and preserve authoritative plan + intentional_silence verbatim.
+        rebuilt = prev_plan_obj
+        cand_sb["audio_intentions"] = new_intentions_dump
+        cand_sb["resolved_audio_plan"] = copy.deepcopy(prev_plan_raw)
+    else:
+        # Determine authoritative intentional_silence flag without ever inferring silence from bare `[]`
+        has_active_non_silent = any(it.playback.behavior != "silence" for it in new_intentions)
+        if has_active_non_silent:
+            target_intentional_silence = False
+        elif new_intentions:
+            # All explicit intentions have playback.behavior == "silence"
+            target_intentional_silence = True
+        elif not intentions_changed and prev_plan_obj is not None:
+            # Unchanged empty intentions [] -> [] (re-resolve, force_refresh, rollback, or spoof cleanup):
+            # preserve prior explicit creative silence decision cleanly.
+            target_intentional_silence = bool(prev_plan_obj.intentional_silence)
+        else:
+            # User removed previously active intentions to bare [] -> NEVER assume intentional silence.
+            target_intentional_silence = False
+
+        # Synchronous HTTP reconciliation (PATCH / rollback / re_resolve / update_intentions)
+        # holds the Video publication lock and MUST remain strictly local-only (zero external network I/O).
+        resolver = AudioResolver(auto_discovery_enabled=False, discovery_provider=None)
+        rebuilt = resolver.resolve_plan(
+            intentions=new_intentions,
+            global_constraints=global_constraints,
+            previous_plan=prev_plan_raw,
+            force_refresh=force_refresh,
+            intentional_silence=target_intentional_silence,
+        )
+        cand_sb["audio_intentions"] = new_intentions_dump
+        cand_sb["resolved_audio_plan"] = rebuilt.model_dump(mode="json")
+
+    script_step = next((s for s in (video.steps or []) if s.name == "script"), None)
+    visual_changed = old_sb.get("scenes") != cand_sb.get("scenes")
+    reconcile_storyboard_audio_metadata(
+        candidate_output=candidate_output,
+        old_intentions=old_intentions,
+        new_intentions=new_intentions,
+        resolved_plan=rebuilt,
+        intentions_changed=intentions_changed,
+        is_rollback=is_rollback,
+        script_output=(script_step.output if (script_step and isinstance(script_step.output, dict)) else None),
+        visual_changed=visual_changed,
+    )
 
 
 def update_step_content(
@@ -557,13 +687,27 @@ def update_step_content(
         else:
             new_output[k] = v
 
-    # Never allow client PATCH to clear server-authoritative audio_direction_stale flag on storyboard
+    # Never trust client-supplied server-owned metadata or warnings on storyboard PATCH
     if target.name == "storyboard":
+        from .audio.ai_planner import SERVER_OWNED_STORYBOARD_META_KEYS
+
         prev_meta = target.output.get("meta") if isinstance(target.output.get("meta"), dict) else {}
-        if prev_meta.get("audio_direction_stale") is True:
-            new_meta = dict(new_output.get("meta")) if isinstance(new_output.get("meta"), dict) else {}
-            new_meta["audio_direction_stale"] = True
-            new_output["meta"] = new_meta
+        if isinstance(new_output.get("meta"), dict):
+            cleaned_meta = {
+                k: v for k, v in new_output["meta"].items()
+                if k not in SERVER_OWNED_STORYBOARD_META_KEYS
+            }
+            for k in SERVER_OWNED_STORYBOARD_META_KEYS:
+                if k in prev_meta:
+                    cleaned_meta[k] = copy.deepcopy(prev_meta[k])
+            new_output["meta"] = cleaned_meta
+        elif prev_meta:
+            new_output["meta"] = copy.deepcopy(prev_meta)
+
+        if "warnings" in target.output:
+            new_output["warnings"] = copy.deepcopy(target.output["warnings"])
+        elif "warnings" in updated_payload:
+            new_output.pop("warnings", None)
 
     change_type: str = "non_motion"
     vb_change_type: str = "non_audio"
@@ -606,7 +750,9 @@ def update_step_content(
                     "Cannot update storyboard: invalid audio intention(s): " + "; ".join(audio_errors)
                 )
 
-        # Authoritatively rebuild resolved_audio_plan server-side (ignoring any client-supplied plan)
+        _preserve_beat_final_prompts(target.output, new_output)
+
+        # Authoritatively rebuild resolved_audio_plan & metadata server-side (ignoring any client-supplied plan/meta)
         _reconcile_storyboard_audio_plan(
             old_output=target.output,
             candidate_output=new_output,
@@ -615,8 +761,6 @@ def update_step_content(
         )
 
         change_type = classify_storyboard_changes(target.output, new_output)
-        if change_type in ("motion_only", "audio_only", "motion_and_audio_only"):
-            _preserve_beat_final_prompts(target.output, new_output)
 
     # Active jobs and running steps handling
     active_jobs = db.scalars(
@@ -808,6 +952,7 @@ def rollback_step(db: Session, video: Video, step_name: str, target_version: int
                 video=video,
                 force_refresh=False,
                 reuse_source_plan=restored_plan_snapshot,
+                is_rollback=True,
             )
 
         change_type = classify_storyboard_changes(target.output, restored_output)

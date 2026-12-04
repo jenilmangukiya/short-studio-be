@@ -1148,6 +1148,12 @@ def test_storyboard_step_integrates_audio_intentions_and_resolves_plan(monkeypat
                 ],
             ),
         ],
+    )
+    from app.audio.ai_planner import AudioPlanningLLMOutput
+
+    mock_audio_plan = AudioPlanningLLMOutput(
+        music_decision="use_video_bible_music",
+        sound_design_decision="planned_cues",
         audio_intentions=[
             AudioIntention(
                 intention_id="amb_ocean",
@@ -1189,18 +1195,22 @@ def test_storyboard_step_integrates_audio_intentions_and_resolves_plan(monkeypat
     )
 
     class _FakeLLMResult:
-        output = mock_sb
-        input_tokens = 120
-        output_tokens = 250
-        thinking_tokens = None
-        latency_seconds = 0.05
+        def __init__(self, out_val):
+            self.output = out_val
+            self.input_tokens = 120
+            self.output_tokens = 250
+            self.thinking_tokens = None
+            self.latency_seconds = 0.05
 
     class _FakeLLM:
         provider_name = "fake_test"
         model = "fake-model"
         def generate_structured(self, prompt, response_model, task):
-            assert "Audio Direction (from Video Bible):" in prompt
-            return _FakeLLMResult()
+            if response_model is AudioPlanningLLMOutput:
+                assert "Authoritative Video Bible Audio Direction" in prompt
+                return _FakeLLMResult(mock_audio_plan)
+            assert "Audio Direction (from Video Bible):" not in prompt
+            return _FakeLLMResult(mock_sb)
 
     monkeypatch.setattr("app.steps.storyboard.get_llm", lambda task=None: _FakeLLM())
 

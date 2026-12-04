@@ -543,7 +543,7 @@ def test_full_storyboard_step_mock(monkeypatch):
     assert meta["revision"] is False
     assert any(
         tag in meta["prompt_version"]
-        for tag in ("storyboard-v8:", "storyboard-v7:", "storyboard-v6:", "storyboard-v5:", "storyboard-v4:")
+        for tag in ("storyboard-v9:", "storyboard-v8:", "storyboard-v7:", "storyboard-v6:", "storyboard-v5:", "storyboard-v4:")
     )
 
 
@@ -929,9 +929,11 @@ def test_find_first_difference_edge_branches():
 
 def test_storyboard_step_retry_on_warning(monkeypatch):
     """Test that a non-mock LLM triggers retry once when checks fail, updating attempts to 2."""
+    from app.audio.ai_planner import AudioPlanningLLMOutput
     from app.llm.base import BaseLLM
 
-    call_count = 0
+    visual_call_count = 0
+    audio_call_count = 0
 
     class FakeLLM(BaseLLM):
         @property
@@ -942,10 +944,23 @@ def test_storyboard_step_retry_on_warning(monkeypatch):
             return "dummy", 10, 10, None, "stop"
 
         def _execute_structured(self, prompt, response_model, system_prompt):
-            nonlocal call_count
-            call_count += 1
+            nonlocal visual_call_count, audio_call_count
+            if response_model is AudioPlanningLLMOutput:
+                audio_call_count += 1
+                return (
+                    AudioPlanningLLMOutput(
+                        music_decision="omit_music",
+                        sound_design_decision="intentional_silence",
+                        audio_intentions=[],
+                    ),
+                    40,
+                    20,
+                    None,
+                    "stop",
+                )
+            visual_call_count += 1
             script = _make_sample_script_dict()
-            if call_count == 1:
+            if visual_call_count == 1:
                 # Attempt 1: 5 scenes (will fail scene count check)
                 scenes = _make_valid_scenes(script["narration"], count=5)
             else:
@@ -983,7 +998,8 @@ def test_storyboard_step_retry_on_warning(monkeypatch):
 
     result = generate_storyboard_step(DummyVideo(), prev, DummyStep())
 
-    assert call_count == 2
+    assert visual_call_count == 2
+    assert audio_call_count == 1
     assert result["meta"]["attempts"] == 2
     assert result["warnings"] == []
     assert len(result["storyboard"]["scenes"]) == 8
@@ -991,9 +1007,11 @@ def test_storyboard_step_retry_on_warning(monkeypatch):
 
 def test_revision_mode_runs_narration_checks_and_retries(monkeypatch):
     """Test that revision mode also executes narration validation and the retry path."""
+    from app.audio.ai_planner import AudioPlanningLLMOutput
     from app.llm.base import BaseLLM
 
-    call_count = 0
+    visual_call_count = 0
+    audio_call_count = 0
 
     class FakeLLM(BaseLLM):
         @property
@@ -1004,10 +1022,23 @@ def test_revision_mode_runs_narration_checks_and_retries(monkeypatch):
             return "dummy", 10, 10, None, "stop"
 
         def _execute_structured(self, prompt, response_model, system_prompt):
-            nonlocal call_count
-            call_count += 1
+            nonlocal visual_call_count, audio_call_count
+            if response_model is AudioPlanningLLMOutput:
+                audio_call_count += 1
+                return (
+                    AudioPlanningLLMOutput(
+                        music_decision="omit_music",
+                        sound_design_decision="intentional_silence",
+                        audio_intentions=[],
+                    ),
+                    40,
+                    20,
+                    None,
+                    "stop",
+                )
+            visual_call_count += 1
             script = _make_sample_script_dict()
-            if call_count == 1:
+            if visual_call_count == 1:
                 # Attempt 1: revised scenes accidentally altered narration
                 scenes = _make_valid_scenes(script["narration"], count=8)
                 scenes[0].narration = "Altered narration text here."
@@ -1053,7 +1084,8 @@ def test_revision_mode_runs_narration_checks_and_retries(monkeypatch):
 
     result = generate_storyboard_step(DummyVideo(), prev, DummyStep())
 
-    assert call_count == 2
+    assert visual_call_count == 2
+    assert audio_call_count == 1
     assert result["meta"]["attempts"] == 2
     assert result["meta"]["revision"] is True
     assert result["warnings"] == []

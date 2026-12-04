@@ -56,6 +56,21 @@ AAC_RETRY_TARGET_DBTP = -1.25
 AAC_MAX_CORRECTION_RETRIES = 1
 DEFAULT_REMUX_TIMEOUT_SECONDS = 120.0
 
+# Physics-derived lossless stream-copy remux integrity tolerances (Phase 3G.2B.1):
+# - AAC-LC frame duration at 44,100 Hz = 1024 / 44100 = 23.21995 ms.
+# - Video stream is authoritative and copied verbatim (-c:v copy, NO -shortest), so video
+#   duration drift must stay within 2 ms (container timescale rounding only).
+# - Encoded AAC container duration naturally quantizes within [-1 AAC frame, +2 AAC frames]
+#   due to 1024-sample framing and MP4 edit-list priming:
+#   * Underflow ceiling: 35 ms (~1.5 AAC frames) accommodates 1 quantization frame + rounding.
+#   * Overflow ceiling:  50 ms (~2.15 AAC frames) accommodates priming + 1 final partial frame.
+#   * A/V start offset:  30 ms (~1.3 AAC frames) verifies start alignment with priming edit list.
+AAC_LC_FRAME_DURATION_SECONDS = 1024.0 / 44100.0
+REMUX_VIDEO_DURATION_TOLERANCE_SECONDS = 0.002
+REMUX_AV_START_TOLERANCE_SECONDS = 0.030
+REMUX_AUDIO_MAX_UNDERFLOW_SECONDS = 0.035
+REMUX_AUDIO_MAX_OVERFLOW_SECONDS = 0.050
+
 
 # ---------------------------------------------------------------------------
 # 1. Canonical Provenance & Eligibility Schemas
@@ -79,6 +94,8 @@ class MP4StreamSummary(BaseModel):
     video_duration_seconds: float = 0.0
     audio_duration_seconds: float = 0.0
     container_duration_seconds: float = 0.0
+    video_start_time_seconds: float = 0.0
+    audio_start_time_seconds: float = 0.0
     audio_sample_rate: int = 0
     audio_channels: int = 0
 
@@ -179,6 +196,7 @@ def compute_audio_plan_identity_hash(storyboard_output: dict[str, Any] | None) -
         norm_plan = {
             "schema_version": raw_plan.get("schema_version", 1),
             "context_constraints": sorted(raw_plan.get("context_constraints") or []),
+            "intentional_silence": bool(raw_plan.get("intentional_silence", False)),
             "items": norm_items,
         }
 
@@ -304,7 +322,7 @@ def probe_mp4_streams(
         "ffprobe",
         "-v", "error",
         "-show_entries",
-        "stream=codec_type,codec_name,width,height,pix_fmt,r_frame_rate,nb_frames,duration,sample_rate,channels",
+        "stream=codec_type,codec_name,width,height,pix_fmt,r_frame_rate,nb_frames,duration,start_time,sample_rate,channels",
         "-show_entries", "format=duration",
         "-of", "json",
         str(p),
@@ -342,9 +360,42 @@ def probe_mp4_streams(
         video_duration_seconds=round(float(v.get("duration") or fmt.get("duration") or 0.0), 4),
         audio_duration_seconds=round(float(a.get("duration") or 0.0), 4),
         container_duration_seconds=round(float(fmt.get("duration") or 0.0), 4),
+        video_start_time_seconds=round(float(v.get("start_time") or 0.0), 4),
+        audio_start_time_seconds=round(float(a.get("start_time") or 0.0), 4),
         audio_sample_rate=int(a.get("sample_rate") or 0),
         audio_channels=int(a.get("channels") or 0),
     )
+
+
+def compute_video_packet_timing_hash(
+    media_path: Path,
+    *,
+    timeout_seconds: float = 45.0,
+) -> str:
+    """Compute SHA-256 over the exact video packet timing table (pts,dts,duration) via ffprobe.
+
+    Proves every video frame timestamp and packet duration was preserved verbatim across remuxing.
+    """
+    p = Path(media_path)
+    if not p.is_file() or p.stat().st_size == 0:
+        raise FileNotFoundError(f"MP4 file missing or empty: '{p}'")
+    proc = subprocess.run(
+        [
+            "ffprobe",
+            "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "packet=pts,dts,duration",
+            "-of", "csv=p=0",
+            str(p),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+        timeout=timeout_seconds,
+    )
+    if not proc.stdout:
+        raise RuntimeError(f"No video packet timing records returned by ffprobe for '{p}'.")
+    return hashlib.sha256(proc.stdout).hexdigest()
 
 
 def compute_encoded_stream_hash(
@@ -709,7 +760,14 @@ class AudioRemuxService:
             if (eligibility.captioned_eligible and eligibility.captioned_source_path and output_captioned_path is not None)
             else None
         )
-        exp_dur = float(eligibility.expected_video_duration_seconds or narration_duration_seconds)
+        # Keep the authoritative source video stream duration as the exact visual reference
+        uncap_src_sum = probe_mp4_streams(uncap_src, timeout_seconds=self.timeout_seconds)
+        uncap_src_pkt_hash = compute_video_packet_timing_hash(uncap_src, timeout_seconds=self.timeout_seconds)
+        exp_dur = (
+            float(uncap_src_sum.video_duration_seconds)
+            if uncap_src_sum.video_duration_seconds > 0
+            else float(eligibility.expected_video_duration_seconds or narration_duration_seconds)
+        )
 
         warnings: list[str] = []
         ws = Path(tempfile.mkdtemp(prefix="shorts_audio_remux_"))
@@ -754,24 +812,22 @@ class AudioRemuxService:
             # 3. Lossless stream-copy remux of uncaptioned MP4 (-map 0:v:0 -map 1:a:0 -c:v copy -c:a copy)
             output_uncaptioned_path = Path(output_uncaptioned_path)
             output_uncaptioned_path.parent.mkdir(parents=True, exist_ok=True)
+            staged_uncap = ws / "remuxed_uncaptioned.mp4"
             self._remux_single_mp4(
                 source_mp4=uncap_src,
                 encoded_audio_m4a=encoded_m4a,
-                output_mp4=output_uncaptioned_path,
+                output_mp4=staged_uncap,
                 context="remux_uncaptioned",
             )
 
-            # Verify uncaptioned stream preservation (exact H.264 packet hash + 1 video + 1 audio stream!)
-            uncap_sum = probe_mp4_streams(output_uncaptioned_path)
-            if uncap_sum.video_stream_count != 1 or uncap_sum.audio_stream_count != 1:
-                raise RuntimeError(
-                    f"Remuxed uncaptioned MP4 has unexpected streams "
-                    f"(video={uncap_sum.video_stream_count}, audio={uncap_sum.audio_stream_count})."
-                )
-            out_uncap_v_sha = compute_encoded_stream_hash(output_uncaptioned_path, stream_kind="video")
-            if out_uncap_v_sha != eligibility.uncaptioned_video_stream_hash:
-                raise RuntimeError("Remuxed uncaptioned MP4 failed lossless H.264 video stream preservation check.")
-            uncap_a_sha = compute_encoded_stream_hash(output_uncaptioned_path, stream_kind="audio")
+            # Strictly verify lossless H.264 stream, frame count, packet timing, visual duration & A/V sync
+            uncap_sum, out_uncap_v_sha, uncap_a_sha = self._verify_remuxed_mp4(
+                output_mp4=staged_uncap,
+                source_summary=uncap_src_sum,
+                expected_video_stream_hash=str(eligibility.uncaptioned_video_stream_hash or ""),
+                expected_video_packet_timing_hash=uncap_src_pkt_hash,
+                label="uncaptioned",
+            )
 
             # 4. Lossless stream-copy remux of captioned MP4 using the EXACT SAME encoded AAC stream (Section 7)
             reused_cap = False
@@ -779,31 +835,37 @@ class AudioRemuxService:
             cap_v_preserved: bool | None = None
             cap_a_identical: bool | None = None
             cap_skip_reason: str | None = None if cap_src is not None else eligibility.captioned_reason
+            staged_cap: Path | None = None
 
             if cap_src is not None and output_captioned_path is not None:
                 output_captioned_path = Path(output_captioned_path)
                 output_captioned_path.parent.mkdir(parents=True, exist_ok=True)
+                cap_src_sum = probe_mp4_streams(cap_src, timeout_seconds=self.timeout_seconds)
+                cap_src_pkt_hash = compute_video_packet_timing_hash(cap_src, timeout_seconds=self.timeout_seconds)
+                staged_cap = ws / "remuxed_captioned.mp4"
                 self._remux_single_mp4(
                     source_mp4=cap_src,
                     encoded_audio_m4a=encoded_m4a,
-                    output_mp4=output_captioned_path,
+                    output_mp4=staged_cap,
                     context="remux_captioned",
                 )
-                cap_sum = probe_mp4_streams(output_captioned_path)
-                if cap_sum.video_stream_count != 1 or cap_sum.audio_stream_count != 1:
-                    raise RuntimeError(
-                        f"Remuxed captioned MP4 has unexpected streams "
-                        f"(video={cap_sum.video_stream_count}, audio={cap_sum.audio_stream_count})."
-                    )
-                out_cap_v_sha = compute_encoded_stream_hash(output_captioned_path, stream_kind="video")
-                if out_cap_v_sha != eligibility.captioned_video_stream_hash:
-                    raise RuntimeError("Remuxed captioned MP4 failed lossless H.264 video stream preservation check.")
-                cap_a_sha = compute_encoded_stream_hash(output_captioned_path, stream_kind="audio")
+                cap_sum, _out_cap_v_sha, cap_a_sha = self._verify_remuxed_mp4(
+                    output_mp4=staged_cap,
+                    source_summary=cap_src_sum,
+                    expected_video_stream_hash=str(eligibility.captioned_video_stream_hash or ""),
+                    expected_video_packet_timing_hash=cap_src_pkt_hash,
+                    label="captioned",
+                )
                 if cap_a_sha != uncap_a_sha:
                     raise RuntimeError("Remuxed captioned and uncaptioned MP4s do not contain identical encoded audio streams.")
                 reused_cap = True
                 cap_v_preserved = True
                 cap_a_identical = True
+
+            # Move verified staged outputs to requested target paths ONLY after all checks pass!
+            shutil.move(str(staged_uncap), str(output_uncaptioned_path))
+            if staged_cap is not None and output_captioned_path is not None:
+                shutil.move(str(staged_cap), str(output_captioned_path))
 
             return AudioRemuxResult(
                 execution_mode="audio_only_remux",
@@ -869,7 +931,23 @@ class AudioRemuxService:
 
         # Narration-only / intentionally silent target
         if plan is None or not plan.items or not plan.resolved_items:
-            all_silent = bool(plan and plan.items and all(it.status == "omitted_silence" for it in plan.items))
+            all_silent = bool(
+                plan
+                and (
+                    plan.intentional_silence
+                    or (plan.items and all(it.status == "omitted_silence" for it in plan.items))
+                )
+            )
+            if strict_optional_audio and plan is not None and plan.items and not all_silent:
+                reasons = "; ".join(
+                    f"{it.intention.intention_id}: {it.status}"
+                    for it in plan.items
+                    if it.status != "omitted_silence"
+                )
+                raise RuntimeError(
+                    f"None of the {len(plan.items)} planned audio intention(s) resolved to an eligible local asset "
+                    f"({reasons}); keeping previous soundtrack."
+                )
             shutil.copy2(narration_wav_path, output_wav)
             nar_meas = measure_stereo_audio(output_wav, timeout_seconds=self.timeout_seconds)
             omissions = (
@@ -902,6 +980,8 @@ class AudioRemuxService:
             return (
                 {
                     "status": status_val,
+                    "outcome_code": exec_tl.outcome_code,
+                    "outcome_summary": exec_tl.outcome_summary,
                     "planned_count": len(plan.items) if plan else 0,
                     "resolved_count": 0,
                     "processed_count": 0,
@@ -959,6 +1039,8 @@ class AudioRemuxService:
             return (
                 {
                     "status": tl_status,
+                    "outcome_code": exec_tl.outcome_code,
+                    "outcome_summary": exec_tl.outcome_summary,
                     "planned_count": len(plan.items),
                     "resolved_count": len(plan.resolved_items),
                     "processed_count": 0,
@@ -995,6 +1077,8 @@ class AudioRemuxService:
                 return (
                     {
                         "status": "fallback_narration_only",
+                        "outcome_code": exec_tl.outcome_code,
+                        "outcome_summary": exec_tl.outcome_summary,
                         "planned_count": len(plan.items),
                         "resolved_count": len(plan.resolved_items),
                         "processed_count": 0,
@@ -1073,6 +1157,76 @@ class AudioRemuxService:
 
         return meas, correction_db, attempts, warnings
 
+    def _verify_remuxed_mp4(
+        self,
+        *,
+        output_mp4: Path,
+        source_summary: MP4StreamSummary,
+        expected_video_stream_hash: str,
+        expected_video_packet_timing_hash: str,
+        label: str,
+    ) -> tuple[MP4StreamSummary, str, str]:
+        """Strictly verify lossless H.264 preservation, packet timing, and A/V duration integrity."""
+        out_sum = probe_mp4_streams(output_mp4, timeout_seconds=self.timeout_seconds)
+        if out_sum.video_stream_count != 1 or out_sum.audio_stream_count != 1:
+            raise RuntimeError(
+                f"Remuxed {label} MP4 has unexpected streams "
+                f"(video={out_sum.video_stream_count}, audio={out_sum.audio_stream_count})."
+            )
+        if source_summary.frame_count > 0 and out_sum.frame_count != source_summary.frame_count:
+            raise RuntimeError(
+                f"Remuxed {label} MP4 video frame count mismatch "
+                f"(expected={source_summary.frame_count}, actual={out_sum.frame_count})."
+            )
+        if (
+            out_sum.width != source_summary.width
+            or out_sum.height != source_summary.height
+            or out_sum.video_codec != source_summary.video_codec
+            or abs(out_sum.fps - source_summary.fps) > 0.05
+        ):
+            raise RuntimeError(
+                f"Remuxed {label} MP4 visual stream geometry/codec changed "
+                f"({source_summary.width}x{source_summary.height}@{source_summary.fps} {source_summary.video_codec} -> "
+                f"{out_sum.width}x{out_sum.height}@{out_sum.fps} {out_sum.video_codec})."
+            )
+        if (
+            source_summary.video_duration_seconds > 0
+            and abs(out_sum.video_duration_seconds - source_summary.video_duration_seconds)
+            > REMUX_VIDEO_DURATION_TOLERANCE_SECONDS
+        ):
+            raise RuntimeError(
+                f"Remuxed {label} MP4 visual duration drifted "
+                f"(expected={source_summary.video_duration_seconds:.4f}s, actual={out_sum.video_duration_seconds:.4f}s)."
+            )
+        out_v_sha = compute_encoded_stream_hash(output_mp4, stream_kind="video", timeout_seconds=self.timeout_seconds)
+        if out_v_sha != expected_video_stream_hash:
+            raise RuntimeError(f"Remuxed {label} MP4 failed lossless H.264 video stream preservation check.")
+        out_pkt_hash = compute_video_packet_timing_hash(output_mp4, timeout_seconds=self.timeout_seconds)
+        if out_pkt_hash != expected_video_packet_timing_hash:
+            raise RuntimeError(f"Remuxed {label} MP4 video packet timing (PTS/DTS/duration) was altered.")
+        if out_sum.audio_codec != "aac" or out_sum.audio_duration_seconds <= 0:
+            raise RuntimeError(
+                f"Remuxed {label} MP4 has invalid audio stream "
+                f"(codec='{out_sum.audio_codec}', duration={out_sum.audio_duration_seconds:.4f}s)."
+            )
+        start_diff = abs(out_sum.audio_start_time_seconds - out_sum.video_start_time_seconds)
+        if start_diff > REMUX_AV_START_TOLERANCE_SECONDS:
+            raise RuntimeError(
+                f"Remuxed {label} MP4 A/V start alignment exceeded tolerance "
+                f"(video_start={out_sum.video_start_time_seconds:.4f}s, "
+                f"audio_start={out_sum.audio_start_time_seconds:.4f}s, diff={start_diff:.4f}s)."
+            )
+        audio_delta = out_sum.audio_duration_seconds - out_sum.video_duration_seconds
+        if audio_delta < -REMUX_AUDIO_MAX_UNDERFLOW_SECONDS or audio_delta > REMUX_AUDIO_MAX_OVERFLOW_SECONDS:
+            raise RuntimeError(
+                f"Remuxed {label} MP4 audio/video end duration mismatch exceeded tolerance "
+                f"(video={out_sum.video_duration_seconds:.4f}s, audio={out_sum.audio_duration_seconds:.4f}s, "
+                f"delta={audio_delta:+.4f}s; allowed=[-{REMUX_AUDIO_MAX_UNDERFLOW_SECONDS:.3f}s, "
+                f"+{REMUX_AUDIO_MAX_OVERFLOW_SECONDS:.3f}s])."
+            )
+        out_a_sha = compute_encoded_stream_hash(output_mp4, stream_kind="audio", timeout_seconds=self.timeout_seconds)
+        return out_sum, out_v_sha, out_a_sha
+
     def _remux_single_mp4(
         self,
         *,
@@ -1081,7 +1235,13 @@ class AudioRemuxService:
         output_mp4: Path,
         context: str,
     ) -> None:
-        """Lossless FFmpeg stream-copy remux replacing old audio with exact single encoded AAC stream."""
+        """Lossless FFmpeg stream-copy remux replacing old audio with exact single encoded AAC stream.
+
+        Intentionally omits `-shortest` so AAC-LC frame-quantization duration deltas (1–23 ms
+        below the authoritative video duration) can never truncate the final H.264 video frame;
+        audio duration is already bounded to the authoritative video duration prior to AAC
+        encoding and strictly verified post-remux by `_verify_remuxed_mp4`.
+        """
         cmd = [
             "ffmpeg",
             "-y",
@@ -1092,7 +1252,6 @@ class AudioRemuxService:
             "-map", "1:a:0",
             "-c:v", "copy",
             "-c:a", "copy",
-            "-shortest",
             "-movflags", "+faststart",
             str(output_mp4),
         ]

@@ -18,11 +18,24 @@ Resolves canonical AudioIntention objects against the shared local AudioLibraryC
 
 from __future__ import annotations
 
+import inspect
 import logging
 import re
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Callable, Literal, Protocol, runtime_checkable
 
-from app.audio.catalog import AudioLibraryCatalog, _extract_query_tokens, _extract_tokens
+from app.audio.catalog import (
+    AudioLibraryCatalog,
+    _extract_query_tokens,
+    _extract_tokens,
+    _normalize_token,
+    split_positive_and_negated_terms,
+)
+from app.audio.discovery.http_client import DiscoveryHttpError
+from app.audio.discovery.types import (
+    DiscoveryAttemptResult,
+    DiscoveryBudget,
+    DiscoverySessionTracker,
+)
 from app.audio.planning import (
     AudioIntention,
     AudioProminence,
@@ -46,11 +59,13 @@ logger = logging.getLogger(__name__)
 
 @runtime_checkable
 class AudioDiscoveryProvider(Protocol):
-    """Protocol for future approved online audio discovery providers.
+    """Protocol for approved local-first automatic audio discovery providers.
 
-    Not implemented in Phase 3C. When `AUDIO_AUTO_DISCOVERY_ENABLED=true` and a provider
-    is supplied, it may search, license-verify, download, and register a new local asset
-    into `AudioLibraryCatalog` for permanent reuse.
+    When `AUDIO_AUTO_DISCOVERY_ENABLED=true` and an authorized background provider is
+    supplied, `discover_and_register` may search, strictly license-verify, download into
+    private staging, inspect, and atomically register a new local asset into
+    `AudioLibraryCatalog`. The caller `AudioResolver` always re-runs canonical local
+    resolution afterward rather than bypassing scoring, contextual, or playback checks.
     """
 
     provider_name: str
@@ -59,7 +74,12 @@ class AudioDiscoveryProvider(Protocol):
         self,
         intention: AudioIntention,
         catalog: AudioLibraryCatalog,
-    ) -> AudioAsset | None:
+        *,
+        global_constraints: list[str] | None = None,
+        session: DiscoverySessionTracker | None = None,
+        fit_check: Callable[[AudioAsset], tuple[bool, str | None]] | None = None,
+        cancellation_check: Callable[[], None] | None = None,
+    ) -> DiscoveryAttemptResult | AudioAsset | None:
         ...
 
 
@@ -112,13 +132,114 @@ _PRE_MODERN_CONTEXT_TOKENS: frozenset[str] = frozenset({
     "17th",
     "18th",
     "19th",
+    "early_20th_century",
+    "1915",
+    "1916",
     "sailing",
     "sail",
     "wooden_cabin",
     "no_modern",
     "no_modern_traffic",
+    "no_modern_machinery",
     "no_electricity",
     "period",
+})
+
+_PROHIBITABLE_MUSIC_CONCEPTS: frozenset[str] = frozenset({
+    "vocal",
+    "voice",
+    "choir",
+    "singer",
+    "sing",
+    "percussion",
+    "drum",
+    "brass",
+    "synthesizer",
+    "synth",
+    "electronic",
+    "guitar",
+    "piano",
+    "orchestral",
+    "classical",
+    "rock",
+    "jazz",
+    "lofi",
+})
+
+_MUSIC_PROSE_NON_IDENTITY_TOKENS: frozenset[str] = frozenset({
+    "story", "account", "narrative", "narration", "voiceover",
+    "video", "scene", "beat", "section", "chapter",
+    "open", "opening", "middle", "end", "ending", "resolution", "rescue", "survival",
+    "journey", "expedition", "viewer", "audience", "throughout",
+    "entire", "overall", "gradual", "gradually", "lift", "shift",
+    "progression", "pacing", "pace", "pac", "measure", "measur",
+    "support", "overpower", "compete", "leave", "space", "brief", "moment",
+    "hard", "won", "tone", "score", "underscore", "soundtrack",
+    "piece", "composition", "character", "characteristic", "texture", "feel", "style",
+    "explain", "explanation", "educational", "documentary", "historical",
+    "scientific", "science", "everyday", "human", "life",
+})
+
+_GENERIC_MUSIC_TOKENS: frozenset[str] = frozenset({
+    "instrumental", "minimal", "low", "high", "slow", "fast",
+    "soft", "subtle", "gentle", "simple", "modern", "classic", "sustain", "steady",
+})
+
+_EXPLICIT_GENRE_OR_INSTRUMENT_TOKENS: frozenset[str] = frozenset({
+    "jazz", "funk", "funky", "rock", "metal", "hiphop", "rap", "reggae",
+    "ukulele", "banjo", "saxophone", "sax", "trumpet", "violin", "harp",
+    "accordion", "bagpipe", "dubstep", "techno", "house", "edm", "country",
+    "salsa", "flamenco", "samba", "opera", "choral", "disco", "blues",
+    "punk", "bluegrass", "mariachi", "trap", "bossa", "tropical",
+    "piano", "cello", "guitar", "orchestral", "classical", "baroque",
+    "synthesizer", "synth", "electronic", "lofi", "drone",
+})
+
+_STRICT_UNSUPPORTED_GENRE_TOKENS: frozenset[str] = frozenset({
+    "jazz", "funk", "funky", "rock", "metal", "hiphop", "rap", "reggae",
+    "ukulele", "banjo", "saxophone", "sax", "dubstep", "techno", "edm",
+    "country", "salsa", "flamenco", "samba", "opera", "disco", "blues",
+    "punk", "bluegrass", "mariachi", "trap", "bossa", "tropical",
+})
+
+_MOOD_FAMILIES: tuple[frozenset[str], ...] = (
+    frozenset({
+        "tense", "tension", "suspense", "suspens", "ominous", "dark",
+        "brood", "eerie", "cautious", "dramat", "intense", "investigative",
+        "mysterious", "myster", "haunt", "somber", "melanchol", "grim", "bleak",
+    }),
+    frozenset({
+        "calm", "reflective", "contemplative", "peace", "serene", "gentle",
+        "thought", "quiet", "melanchol", "nostalgic", "emotional", "warm",
+        "hopeful", "hope", "reliev", "ethereal", "focus", "somber",
+    }),
+    frozenset({
+        "curious", "curiosity", "wondrous", "wonder", "investigative",
+        "mysterious", "myster", "focus", "contemplative", "ethereal",
+        "thought", "atmospheric", "calm",
+    }),
+    frozenset({
+        "uplift", "hopeful", "hope", "warm", "emotional", "reliev",
+        "resolute", "triumphant", "inspir", "gentle",
+    }),
+    frozenset({
+        "upbeat", "joy", "happy", "play", "cheer", "party",
+        "funk", "funky", "comedy", "comedic", "comic", "festive", "celebratory",
+    }),
+)
+
+_UPBEAT_MOOD_TOKENS: frozenset[str] = frozenset({
+    "upbeat", "joy", "happy", "play", "cheer", "party", "funk", "funky",
+    "comedy", "comedic", "comic", "festive", "celebratory", "bubbly",
+})
+
+_DARK_TENSE_MOOD_TOKENS: frozenset[str] = frozenset({
+    "dark", "ominous", "tense", "tension", "suspense", "suspens",
+    "eerie", "brood", "haunt", "grim", "bleak", "horror", "dread",
+})
+
+_SERENE_BRIGHT_MOOD_TOKENS: frozenset[str] = frozenset({
+    "serene", "peace", "uplift", "cheer", "joy", "happy", "play", "warm", "bright",
 })
 
 _ASSET_MODERN_ARTIFACT_TOKENS: frozenset[str] = frozenset({
@@ -204,7 +325,75 @@ _OUTDOOR_ONLY_CONTEXT_TOKENS: frozenset[str] = frozenset({
     "ship",
     "deck",
     "open_sea",
+    "open_ocean",
     "coast",
+    "polar",
+    "polar_environment",
+    "antarctic",
+    "arctic",
+    "glacier",
+    "tundra",
+    "floe",
+    "pack_ice",
+    "desert",
+    "open_field",
+    "plains",
+})
+
+_NON_WOODLAND_CONTEXT_TOKENS: frozenset[str] = frozenset({
+    "polar",
+    "polar_environment",
+    "antarctic",
+    "arctic",
+    "glacier",
+    "tundra",
+    "ice",
+    "floe",
+    "pack_ice",
+    "open_ocean",
+    "open_sea",
+    "deep_sea",
+    "desert",
+    "barren",
+    "arid",
+    "volcanic",
+    "lunar",
+    "space",
+})
+
+_WOODLAND_OR_TEMPERATE_WILDLIFE_TOKENS: frozenset[str] = frozenset({
+    "forest",
+    "woodland",
+    "woods",
+    "trees",
+    "countryside",
+    "garden",
+    "park",
+    "meadow",
+    "cricket",
+    "crickets",
+    "bird",
+    "birds",
+    "birdsong",
+    "crow",
+    "crows",
+    "wrens",
+})
+
+_ENCLOSED_UNDERGROUND_OR_WINDOW_ASSET_TOKENS: frozenset[str] = frozenset({
+    "cavern",
+    "cave",
+    "dungeon",
+    "underground",
+    "vault",
+    "basement",
+    "indoor",
+    "large_indoor",
+    "interior",
+    "window",
+    "room",
+    "hall",
+    "corridor",
 })
 
 _INDOOR_APPLIANCE_ASSET_TOKENS: frozenset[str] = frozenset({
@@ -252,6 +441,17 @@ _SMALL_DELICATE_ASSET_TOKENS: frozenset[str] = frozenset({
     "button",
     "switch",
 })
+
+_PHYSICAL_MATERIAL_FAMILIES: dict[str, frozenset[str]] = {
+    "wood": frozenset({"wood", "wooden", "timber", "plank", "log", "branch", "twig", "bamboo"}),
+    "ice": frozenset({"ice", "glacial", "glacier", "icicle", "frost"}),
+    "glass": frozenset({"glass", "crystal", "windowpane", "mirror", "bottle"}),
+    "metal": frozenset({"metal", "metallic", "iron", "steel", "brass", "copper", "bronze", "aluminum", "tin", "chain"}),
+    "stone": frozenset({"stone", "rock", "boulder", "gravel", "brick", "concrete", "marble"}),
+    "paper": frozenset({"paper", "parchment", "page", "book", "cardboard"}),
+    "fire": frozenset({"fire", "flame", "blaze", "ember", "campfire", "hearth"}),
+    "water": frozenset({"water", "ocean", "sea", "wave", "waves", "river", "stream", "brook", "rain", "splash", "surf", "waterfall", "drip"}),
+}
 
 RecordingStructure = Literal[
     "single_event",
@@ -474,18 +674,38 @@ def check_contextual_suitability(
         + list(intention.context_constraints or [])
         + list(intention.environments or [])
     )
-    req_raw = _raw_tokens(
+    req_texts = (
         [intention.description]
         + list(intention.identity_tags or [])
         + list(intention.events or [])
         + list(intention.environments or [])
     )
+    pos_req_list, neg_req_terms = split_positive_and_negated_terms(
+        req_texts,
+        strip_media_filler=False,
+    )
+    _, neg_ctx_terms = split_positive_and_negated_terms(
+        list(global_constraints or []) + list(intention.context_constraints or []),
+        strip_media_filler=False,
+    )
+    all_negated = neg_req_terms | neg_ctx_terms
+    req_raw = set(pos_req_list) | _raw_tokens(
+        [t for t in (intention.events or []) + (intention.environments or []) if t]
+    ) - all_negated
 
     asset_factual_raw = _raw_tokens(
         [asset.name, asset.description]
         + list(asset.tags or [])
         + list(asset.environments or [])
         + list(asset.events or [])
+    )
+    asset_factual_norm = _extract_tokens(
+        " ".join(
+            [asset.name, asset.description]
+            + list(asset.tags or [])
+            + list(asset.environments or [])
+            + list(asset.events or [])
+        )
     )
     region_limit_notes: list[str] = []
     if asset.technical.usable_region:
@@ -495,26 +715,47 @@ def check_contextual_suitability(
     asset_notes_raw = _raw_tokens(list(asset.technical.quality_notes or []) + region_limit_notes)
     asset_all_raw = asset_factual_raw | asset_notes_raw
 
-    # 1. Human voices / chatter / crowd incompatibility
+    # 1. Human voices / vocals / chatter / crowd incompatibility (negation-safe!)
     notes_lower = " ".join(list(asset.technical.quality_notes or []) + region_limit_notes).lower()
     asset_has_voices = bool(asset_all_raw & _ASSET_VOICE_TOKENS) or (
         "people talking" in notes_lower
         or "background muttering" in notes_lower
         or "human voices" in notes_lower
     )
-    user_wants_voices = bool(req_raw & {"voice", "voices", "crowd", "people", "talking", "choir", "walla"})
+    explicitly_forbids_vocals = bool(
+        all_negated & {"vocal", "vocals", "voice", "voices", "choir", "sing", "singer", "lyric", "dialogue", "speech"}
+    )
+    user_wants_voices = (
+        not explicitly_forbids_vocals
+        and bool(set(pos_req_list) & {"voice", "crowd", "people", "talk", "choir", "walla", "vocal", "singer", "sing"})
+    )
     if asset_has_voices and not user_wants_voices:
         if asset.asset_type == "music":
-            return False, "Music candidate contains vocals/choir that compete with spoken narration."
-        if ctx_raw & _NO_VOICES_CONTEXT_TOKENS or "no_voices" in ctx_raw:
+            return False, "Music candidate contains vocals/choir that compete with spoken narration or violate no-vocals restriction."
+        if ctx_raw & _NO_VOICES_CONTEXT_TOKENS or "no_voices" in ctx_raw or explicitly_forbids_vocals:
             return False, "Candidate contains background human voices incompatible with uninhabited/no-voices context."
+
+    # 1b. Explicit negative musical/instrumentation restrictions (e.g. 'no drums', 'no brass', 'without percussion')
+    if asset.asset_type == "music":
+        prohibited_music = {
+            _normalize_token(t) for t in all_negated
+        } & _PROHIBITABLE_MUSIC_CONCEPTS
+        if prohibited_music:
+            violated = prohibited_music & asset_factual_norm
+            if violated:
+                return (
+                    False,
+                    f"Music candidate violates explicit negative restriction(s): {', '.join(sorted(violated))}.",
+                )
 
     # 2. Modern mechanical / motorized / electric artifacts in pre-modern or historical settings
     # Checks asset_all_raw (factual metadata + quality_notes) so noted artifacts like 'distant motorboat'
     # or 'overhead planes' are caught for historical/no-modern contexts without globally excluding the asset.
     if asset.asset_type in ("ambience", "sfx"):
         is_pre_modern = bool(ctx_raw & _PRE_MODERN_CONTEXT_TOKENS)
-        explicit_no_modern = bool(ctx_raw & {"no_modern", "no_modern_traffic", "no_electricity"})
+        explicit_no_modern = bool(
+            ctx_raw & {"no_modern", "no_modern_traffic", "no_modern_machinery", "no_electricity"}
+        ) or bool(all_negated & {"modern", "traffic", "machinery"})
         if is_pre_modern or explicit_no_modern:
             modern_hits = asset_all_raw & _ASSET_MODERN_ARTIFACT_TOKENS
             if not explicit_no_modern:
@@ -525,8 +766,11 @@ def check_contextual_suitability(
                     f"Candidate contains modern artifacts ({', '.join(sorted(modern_hits))}) incompatible with historical/pre-modern setting.",
                 )
 
-    # 3. Enclosed indoor vs. outdoor wildlife mismatch
+    # 3. Enclosed indoor vs. outdoor / biome / weather acoustic compatibility
     if asset.asset_type == "ambience":
+        asset_env_raw = _raw_tokens(list(asset.environments or []))
+        asset_name_event_raw = _raw_tokens([asset.name] + list(asset.events or []))
+
         wants_outdoor_cue = bool(req_raw & (_OUTDOOR_WILDLIFE_ASSET_TOKENS | {"window", "outside", "exterior", "rain", "storm", "wind"}))
         is_enclosed_indoor = bool(ctx_raw & _INDOOR_ENCLOSED_CONTEXT_TOKENS) and not bool(ctx_raw & _OUTDOOR_ONLY_CONTEXT_TOKENS)
         if is_enclosed_indoor and not wants_outdoor_cue:
@@ -538,16 +782,56 @@ def check_contextual_suitability(
                 )
 
         is_pure_outdoor = bool(ctx_raw & _OUTDOOR_ONLY_CONTEXT_TOKENS) and not bool(ctx_raw & _INDOOR_ENCLOSED_CONTEXT_TOKENS)
-        wants_appliance = bool(req_raw & _INDOOR_APPLIANCE_ASSET_TOKENS)
-        if is_pure_outdoor and not wants_appliance:
+        wants_enclosed_or_window = bool(
+            req_raw & (_ENCLOSED_UNDERGROUND_OR_WINDOW_ASSET_TOKENS | _INDOOR_APPLIANCE_ASSET_TOKENS)
+        )
+        if is_pure_outdoor and not wants_enclosed_or_window:
             indoor_app_hits = asset_factual_raw & _INDOOR_APPLIANCE_ASSET_TOKENS
             if indoor_app_hits:
                 return (
                     False,
                     f"Indoor appliance/interior candidate ({', '.join(sorted(indoor_app_hits))}) incompatible with outdoor/maritime setting.",
                 )
+            # Reject strictly underground/enclosed/indoor-window recordings (not tagged outdoor) for open outdoor settings
+            enclosed_hits = (asset_env_raw | _raw_tokens(asset.name)) & _ENCLOSED_UNDERGROUND_OR_WINDOW_ASSET_TOKENS
+            if enclosed_hits and ("outdoor" not in asset_env_raw or "window" in enclosed_hits):
+                return (
+                    False,
+                    f"Underground/enclosed or indoor-window candidate ({', '.join(sorted(enclosed_hits))}) incompatible with open outdoor setting.",
+                )
 
-    # 4. Physical scale mismatch for SFX (e.g., tiny click/clink for massive structural collapse)
+        # 3b. Reject prominent rain/storm recordings for unrelated dry wind/airflow requests
+        rain_storm_hits = asset_name_event_raw & {"rain", "storm", "thunder"}
+        wants_precipitation = bool(
+            req_raw & {"rain", "storm", "thunder", "drizzle", "downpour", "wet", "shower", "monsoon", "tempest"}
+        )
+        wants_wind_only = bool(req_raw & {"wind", "breeze", "air", "airflow"}) and not wants_precipitation
+        if rain_storm_hits and wants_wind_only:
+            return (
+                False,
+                f"Precipitation/storm candidate ({', '.join(sorted(rain_storm_hits))}) incompatible with dry wind/airflow request.",
+            )
+
+        # 3c. Reject woodland/forest/temperate-wildlife recordings in barren/polar/open-sea contexts
+        # unless the intention explicitly requests birds, wildlife, forest, or trees.
+        is_non_woodland = bool(ctx_raw & _NON_WOODLAND_CONTEXT_TOKENS) and not bool(
+            ctx_raw & {"forest", "woodland", "woods", "countryside", "garden", "park", "meadow"}
+        )
+        wants_woodland_or_wildlife = bool(
+            req_raw & (
+                _WOODLAND_OR_TEMPERATE_WILDLIFE_TOKENS
+                | {"wildlife", "seagull", "seagulls", "seabird", "seabirds", "animal", "animals", "jungle", "tree"}
+            )
+        )
+        if is_non_woodland and not wants_woodland_or_wildlife:
+            woodland_hits = asset_all_raw & _WOODLAND_OR_TEMPERATE_WILDLIFE_TOKENS
+            if woodland_hits:
+                return (
+                    False,
+                    f"Woodland/temperate-wildlife candidate ({', '.join(sorted(woodland_hits))}) incompatible with non-woodland/open environment.",
+                )
+
+    # 4. Physical scale & explicit material compatibility for SFX
     if asset.asset_type == "sfx":
         if req_raw & _LARGE_SCALE_EVENT_TOKENS:
             small_hits = (asset_factual_raw & _SMALL_DELICATE_ASSET_TOKENS) - req_raw
@@ -555,6 +839,32 @@ def check_contextual_suitability(
                 return (
                     False,
                     f"Small/lightweight SFX ({', '.join(sorted(small_hits))}) is scale-incompatible with large-scale event.",
+                )
+
+        # 4b. Reject incompatible explicit physical material substitution (e.g., wood breaking
+        # for an ice fracture or glass shatter SFX) unless creative substitution is enabled.
+        if not intention.allow_creative_substitution:
+            req_primary_raw = _raw_tokens(
+                [intention.description]
+                + list(intention.identity_tags or [])
+                + list(intention.events or [])
+            )
+            asset_core_raw = _raw_tokens(
+                [asset.name]
+                + list(asset.tags or [])
+                + list(asset.events or [])
+            )
+            req_materials = {
+                fam for fam, toks in _PHYSICAL_MATERIAL_FAMILIES.items() if req_primary_raw & toks
+            }
+            asset_materials = {
+                fam for fam, toks in _PHYSICAL_MATERIAL_FAMILIES.items() if asset_core_raw & toks
+            }
+            if req_materials and asset_materials and not (req_materials & asset_materials):
+                return (
+                    False,
+                    f"SFX physical material mismatch: candidate is {', '.join(sorted(asset_materials))} "
+                    f"but intention specifies {', '.join(sorted(req_materials))}.",
                 )
 
     return True, None
@@ -602,36 +912,54 @@ class AudioResolver:
         global_constraints: list[str] | None = None,
         previous_plan: ResolvedAudioPlan | dict | None = None,
         force_refresh: bool = False,
+        intentional_silence: bool | None = None,
+        cancellation_check: Callable[[], None] | None = None,
+        discovery_budget: DiscoveryBudget | None = None,
     ) -> ResolvedAudioPlan:
         """Resolve a list of AudioIntentions into a canonical ResolvedAudioPlan."""
         constraints = [c.strip() for c in (global_constraints or []) if c and c.strip()]
         prev_by_fp: dict[str, ResolvedAudioItem] = {}
+        prev_obj: ResolvedAudioPlan | None = None
 
-        if not force_refresh and previous_plan is not None:
+        if previous_plan is not None:
             prev_obj = (
                 previous_plan
                 if isinstance(previous_plan, ResolvedAudioPlan)
                 else ResolvedAudioPlan.model_validate(previous_plan)
             )
-            for item in prev_obj.items:
-                if item.status == "resolved" and item.selected_asset_id:
-                    fp = intention_fingerprint(item.intention, prev_obj.context_constraints)
-                    prev_by_fp[fp] = item
+            if not force_refresh:
+                for item in prev_obj.items:
+                    if item.status == "resolved" and item.selected_asset_id:
+                        fp = intention_fingerprint(item.intention, prev_obj.context_constraints)
+                        prev_by_fp[fp] = item
 
-        mode = (
-            "local_first_no_provider"
-            if (self.auto_discovery_enabled and self.discovery_provider is None)
-            else "local_only"
-        )
+        if self.auto_discovery_enabled and self.discovery_provider is not None:
+            mode: Literal["local_only", "local_first_no_provider", "local_first_auto_discovery"] = (
+                "local_first_auto_discovery"
+            )
+            active_provider_name: str | None = getattr(self.discovery_provider, "provider_name", None)
+        elif self.auto_discovery_enabled and self.discovery_provider is None:
+            mode = "local_first_no_provider"
+            active_provider_name = None
+        else:
+            mode = "local_only"
+            active_provider_name = None
+
         plan_warnings: list[str] = []
         if self.auto_discovery_enabled and self.discovery_provider is None:
             plan_warnings.append(
-                "AUDIO_AUTO_DISCOVERY_ENABLED is true, but no online discovery provider is implemented; "
+                "AUDIO_AUTO_DISCOVERY_ENABLED is true, but no online discovery provider is configured; "
                 "operating local-only without external requests."
             )
 
+        # Shared job-scoped discovery budget across all unresolved intentions in this plan
+        effective_budget = discovery_budget or getattr(self.discovery_provider, "budget", None) or DiscoveryBudget.from_settings()
+        discovery_session = DiscoverySessionTracker(budget=effective_budget)
+
         resolved_items: list[ResolvedAudioItem] = []
         for intention in intentions:
+            if cancellation_check is not None:
+                cancellation_check()
             fp = intention_fingerprint(intention, constraints)
             prev_item = prev_by_fp.get(fp)
             item, item_warnings = self.resolve_intention(
@@ -639,15 +967,39 @@ class AudioResolver:
                 global_constraints=constraints,
                 previous_item=prev_item,
                 force_refresh=force_refresh,
+                cancellation_check=cancellation_check,
+                discovery_session=discovery_session,
             )
             plan_warnings.extend(item_warnings)
             resolved_items.append(item)
+
+        # Canonical intentional_silence ownership:
+        # 1. Any active non-silent intention ALWAYS invalidates intentional_silence -> False.
+        # 2. Non-empty plans where every item is explicitly behavior="silence" -> True.
+        # 3. Empty intention list []:
+        #    - Honor explicit intentional_silence argument when provided.
+        #    - Otherwise preserve prior explicit empty intentional_silence across re-resolution/refresh
+        #      ONLY when previous_plan also had items == [] and intentional_silence == True.
+        #    - Never infer intentional_silence merely from an empty intention list.
+        has_active_non_silent = any(it.status != "omitted_silence" for it in resolved_items)
+        if has_active_non_silent:
+            resolved_intentional_silence = False
+        elif resolved_items:
+            resolved_intentional_silence = True
+        elif intentional_silence is not None:
+            resolved_intentional_silence = bool(intentional_silence)
+        elif prev_obj is not None and not prev_obj.items and prev_obj.intentional_silence:
+            resolved_intentional_silence = True
+        else:
+            resolved_intentional_silence = False
 
         return ResolvedAudioPlan(
             schema_version=1,
             resolution_mode=mode,
             auto_discovery_enabled=self.auto_discovery_enabled,
+            discovery_provider=active_provider_name,
             context_constraints=constraints,
+            intentional_silence=resolved_intentional_silence,
             items=resolved_items,
             warnings=plan_warnings,
         )
@@ -658,6 +1010,8 @@ class AudioResolver:
         global_constraints: list[str] | None = None,
         previous_item: ResolvedAudioItem | None = None,
         force_refresh: bool = False,
+        cancellation_check: Callable[[], None] | None = None,
+        discovery_session: DiscoverySessionTracker | None = None,
     ) -> tuple[ResolvedAudioItem, list[str]]:
         """Resolve one AudioIntention deterministically against the local library."""
         warnings: list[str] = []
@@ -682,7 +1036,12 @@ class AudioResolver:
             if reuse_issue:
                 warnings.append(reuse_issue)
                 # Try fresh local resolution; if nothing valid exists, report explicit unavailable status
-                fresh, fresh_warnings = self._resolve_fresh(intention, constraints)
+                fresh, fresh_warnings = self._resolve_fresh(
+                    intention,
+                    constraints,
+                    cancellation_check=cancellation_check,
+                    discovery_session=discovery_session,
+                )
                 warnings.extend(fresh_warnings)
                 if fresh.status != "resolved":
                     return (
@@ -699,7 +1058,12 @@ class AudioResolver:
                 return fresh, warnings
 
         # 3. Fresh local-first resolution
-        fresh, fresh_warnings = self._resolve_fresh(intention, constraints)
+        fresh, fresh_warnings = self._resolve_fresh(
+            intention,
+            constraints,
+            cancellation_check=cancellation_check,
+            discovery_session=discovery_session,
+        )
         warnings.extend(fresh_warnings)
         return fresh, warnings
 
@@ -762,12 +1126,54 @@ class AudioResolver:
             None,
         )
 
-    def _resolve_fresh(
+    def _evaluate_single_candidate_fit(
+        self,
+        asset: AudioAsset,
+        intention: AudioIntention,
+        constraints: list[str],
+    ) -> tuple[bool, str | None]:
+        """Evaluate one candidate asset against the canonical local scoring, contextual, and playback rules.
+
+        For auto-discovered assets without curated `creative_uses`, enforces strict physical
+        material compatibility even when `allow_creative_substitution=True`.
+        """
+        if asset.asset_type != intention.asset_type:
+            return False, f"Asset type '{asset.asset_type}' does not match '{intention.asset_type}'."
+        if not asset.is_eligible_for_production:
+            return False, "Asset is not eligible for automated production."
+
+        score_info = self._score_candidate(asset, intention)
+        if score_info is None:
+            return False, "Candidate did not meet lexical/factual relevance threshold."
+
+        # Auto-discovered assets without verified creative_uses must never bypass physical material checks
+        effective_intention = intention
+        if (
+            asset.license.acquisition_method == "auto_discovery"
+            and not asset.creative_uses
+            and intention.allow_creative_substitution
+        ):
+            effective_intention = intention.model_copy(update={"allow_creative_substitution": False})
+
+        suitable, incompat_reason = check_contextual_suitability(asset, effective_intention, constraints)
+        if not suitable:
+            return False, incompat_reason or "Contextually incompatible."
+
+        _playback_plan, _qw, region_error = self._build_playback_plan(asset, intention)
+        if region_error is not None:
+            return False, region_error
+
+        return True, None
+
+    def _resolve_local_pool(
         self,
         intention: AudioIntention,
         constraints: list[str],
-    ) -> tuple[ResolvedAudioItem, list[str]]:
-        """Score all eligible local candidates matching asset_type and pick the best suitable match."""
+    ) -> tuple[ResolvedAudioItem | None, list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]], list[str]]:
+        """Run one canonical pass over the eligible local catalog.
+
+        Returns (resolved_item_or_none, context_rejected, region_rejected, integrity_rejected, warnings).
+        """
         warnings: list[str] = []
         cat = self.catalog.load_catalog()
 
@@ -790,7 +1196,15 @@ class AudioResolver:
             if score_info is None:
                 continue
 
-            suitable, incompat_reason = check_contextual_suitability(asset, intention, constraints)
+            effective_intention = intention
+            if (
+                asset.license.acquisition_method == "auto_discovery"
+                and not asset.creative_uses
+                and intention.allow_creative_substitution
+            ):
+                effective_intention = intention.model_copy(update={"allow_creative_substitution": False})
+
+            suitable, incompat_reason = check_contextual_suitability(asset, effective_intention, constraints)
             if not suitable:
                 context_rejected.append((asset.id, incompat_reason or "Contextually incompatible"))
                 continue
@@ -800,14 +1214,13 @@ class AudioResolver:
                 region_rejected.append((asset.id, region_error))
                 continue
 
-            # Playback-fit adjustments grounded in recording structure (duration is supporting signal only)
             final_score = score_info["score"]
             structure = classify_recording_structure(asset)
             if intention.playback.behavior in ("one_shot", "repeated_events"):
                 if structure == "single_event":
                     final_score += 1.5
                 elif structure == "repeated_action":
-                    final_score -= 1.0  # prefer isolated event over continuous sequence for single hits
+                    final_score -= 1.0
                 elif structure == "multi_take_compilation":
                     final_score -= 2.5
             elif intention.playback.behavior == "partial_excerpt":
@@ -826,7 +1239,6 @@ class AudioResolver:
                     elif asset.technical.loop_verified:
                         final_score += 0.4
 
-            # Mild penalty for quality caveats (voices / clipping / hot level)
             notes_low = " ".join(asset.technical.quality_notes or []).lower()
             if "people talking" in notes_low or "muttering" in notes_low:
                 final_score -= 1.0
@@ -850,7 +1262,6 @@ class AudioResolver:
 
         integrity_rejected: list[tuple[str, str]] = []
         if scored:
-            # Deterministic ranking & tie-break by asset.id ascending
             scored.sort(
                 key=lambda c: (
                     -c["score"],
@@ -859,7 +1270,6 @@ class AudioResolver:
                     c["asset"].id,
                 )
             )
-            # Full SHA-256 checksum & disk validation on ranked candidates; fall through if top candidate is tampered!
             for candidate in scored:
                 asset = candidate["asset"]
                 val = self.catalog.validator.validate_asset(asset, check_file_on_disk=True)
@@ -890,9 +1300,85 @@ class AudioResolver:
                         playback_plan=candidate["playback_plan"],
                         quality_warnings=candidate["quality_warnings"],
                     ),
+                    context_rejected,
+                    region_rejected,
+                    integrity_rejected,
                     warnings,
                 )
 
+        return None, context_rejected, region_rejected, integrity_rejected, warnings
+
+    def _invoke_discovery_provider(
+        self,
+        *,
+        intention: AudioIntention,
+        constraints: list[str],
+        discovery_session: DiscoverySessionTracker | None,
+        cancellation_check: Callable[[], None] | None,
+    ) -> DiscoveryAttemptResult:
+        """Invoke the configured discovery provider safely without swallowing cancellation or bugs."""
+        provider = self.discovery_provider
+        assert provider is not None
+
+        fn = provider.discover_and_register
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+        kwargs: dict[str, Any] = {}
+        if has_var_kw or "global_constraints" in params:
+            kwargs["global_constraints"] = constraints
+        if has_var_kw or "session" in params:
+            kwargs["session"] = discovery_session
+        if has_var_kw or "fit_check" in params:
+            kwargs["fit_check"] = lambda cand: self._evaluate_single_candidate_fit(cand, intention, constraints)
+        if has_var_kw or "cancellation_check" in params:
+            kwargs["cancellation_check"] = cancellation_check
+
+        try:
+            raw_res = fn(intention, self.catalog, **kwargs)
+        except DiscoveryHttpError as exc:
+            return DiscoveryAttemptResult(
+                status="provider_unavailable",
+                provider=getattr(provider, "provider_name", None),
+                provider_request_made=True,
+                note=f"Discovery provider failed safely: {exc}",
+            )
+
+        if isinstance(raw_res, DiscoveryAttemptResult):
+            return raw_res
+        if isinstance(raw_res, AudioAsset):
+            return DiscoveryAttemptResult(
+                status="acquired",
+                provider=getattr(provider, "provider_name", None),
+                asset_id=raw_res.id,
+                provider_request_made=True,
+                note=f"Discovered and registered '{raw_res.id}' via '{getattr(provider, 'provider_name', 'provider')}'.",
+            )
+        return DiscoveryAttemptResult(
+            status="no_candidates",
+            provider=getattr(provider, "provider_name", None),
+            provider_request_made=True,
+            note=f"No suitable recording discovered via '{getattr(provider, 'provider_name', 'provider')}'.",
+        )
+
+    def _resolve_fresh(
+        self,
+        intention: AudioIntention,
+        constraints: list[str],
+        *,
+        cancellation_check: Callable[[], None] | None = None,
+        discovery_session: DiscoverySessionTracker | None = None,
+    ) -> tuple[ResolvedAudioItem, list[str]]:
+        """Local-first resolution with optional bounded discovery followed by canonical local re-resolution."""
+        # Pass 1: Local-first canonical resolution
+        local_item, context_rejected, region_rejected, integrity_rejected, warnings = self._resolve_local_pool(
+            intention, constraints
+        )
+        if local_item is not None:
+            return local_item, warnings
+
+        if integrity_rejected and not context_rejected and not region_rejected:
             details = "; ".join(f"{aid}: {msg}" for aid, msg in integrity_rejected[:3])
             return (
                 ResolvedAudioItem(
@@ -903,35 +1389,44 @@ class AudioResolver:
                 warnings,
             )
 
-        # No suitable local asset found — check discovery boundary honestly (never fabricate!)
+        # Pass 2: Bounded discovery ONLY when genuinely unresolved locally
         discovery_attempted = False
         discovery_note: str | None = None
         if self.auto_discovery_enabled:
             if self.discovery_provider is not None:
-                discovery_attempted = True
-                discovered = self.discovery_provider.discover_and_register(intention, self.catalog)
-                if discovered is not None and discovered.is_eligible_for_production:
-                    playback_plan, quality_warnings, region_error = self._build_playback_plan(discovered, intention)
-                    if region_error is None:
-                        return (
-                            ResolvedAudioItem(
-                                intention=intention,
-                                status="resolved",
-                                selected_asset_id=discovered.id,
-                                selected_asset_path=discovered.technical.path,
-                                selected_asset_checksum=discovered.technical.checksum,
-                                selected_asset_duration_seconds=discovered.technical.duration_seconds,
-                                selected_asset_summary=_build_asset_summary(discovered),
-                                selection_rationale=f"Discovered and registered via '{self.discovery_provider.provider_name}'.",
-                                playback_plan=playback_plan,
-                                quality_warnings=quality_warnings,
-                                discovery_attempted=True,
-                            ),
-                            warnings,
-                        )
+                if cancellation_check is not None:
+                    cancellation_check()
+                attempt = self._invoke_discovery_provider(
+                    intention=intention,
+                    constraints=constraints,
+                    discovery_session=discovery_session,
+                    cancellation_check=cancellation_check,
+                )
+                discovery_attempted = bool(attempt.provider_request_made)
+                discovery_note = attempt.note or None
+
+                if attempt.status in ("rate_limited", "provider_unavailable", "budget_exhausted"):
+                    warnings.append(
+                        f"[AudioDiscovery][{attempt.status}] {attempt.note or 'External discovery did not complete.'}"
+                    )
+
+                # Pass 3: Re-run canonical local resolution (NEVER bypass scoring/context/checksum/playback!)
+                if attempt.status in ("acquired", "duplicate_reused"):
+                    re_item, re_ctx, re_reg, re_int, re_warns = self._resolve_local_pool(intention, constraints)
+                    warnings.extend(re_warns)
+                    if re_item is not None:
+                        re_item.discovery_attempted = discovery_attempted
+                        re_item.discovery_note = discovery_note
+                        return re_item, warnings
+                    context_rejected = re_ctx or context_rejected
+                    region_rejected = re_reg or region_rejected
+                    integrity_rejected = re_int or integrity_rejected
+                    discovery_note = (
+                        f"{discovery_note or 'Acquired asset'} (re-resolution against canonical local rules rejected candidate)."
+                    )
             else:
                 discovery_note = (
-                    "Automatic audio discovery is enabled, but no online discovery provider is implemented; "
+                    "Automatic audio discovery is enabled, but no online discovery provider is configured; "
                     "omitting cue gracefully without external requests."
                 )
 
@@ -976,7 +1471,210 @@ class AudioResolver:
         )
 
     def _score_candidate(self, asset: AudioAsset, intention: AudioIntention) -> dict | None:
-        """Compute structured relevance score across factual identity, environment, event, mood, and opt-in creative_uses."""
+        """Compute category-aware structured relevance score across factual identity, environment, event, mood, energy, and opt-in creative_uses."""
+        if intention.asset_type == "music":
+            return self._score_music_candidate(asset, intention)
+        return self._score_non_music_candidate(asset, intention)
+
+    def _score_music_candidate(self, asset: AudioAsset, intention: AudioIntention) -> dict | None:
+        """Category-aware music scoring prioritizing mood, energy, and meaningful musical characteristics.
+
+        - Does NOT inflate a mandatory lexical denominator with narrative prose sentences.
+        - Supports emotional progressions (does not require every listed mood simultaneously).
+        - Respects explicit genre/instrument specificity and prevents unrelated low-energy
+          tracks from matching incompatible requests.
+        """
+        a_name = _extract_tokens(asset.name)
+        a_tags = _extract_tokens(" ".join(asset.tags))
+        a_moods = _extract_tokens(" ".join(asset.moods))
+        a_desc = _extract_tokens(asset.description)
+        a_creative = _extract_tokens(" ".join(asset.creative_uses))
+        a_mood_and_tags = a_moods | a_tags
+        a_identity = a_name | a_tags
+
+        q_mood_list, _ = split_positive_and_negated_terms(
+            list(intention.moods or []),
+            preserve_tokens={"ambient"},
+            strip_media_filler=True,
+        )
+        q_moods = set(q_mood_list)
+
+        q_id_pos, _ = split_positive_and_negated_terms(
+            list(intention.identity_tags or []),
+            preserve_tokens={"ambient"},
+            strip_media_filler=True,
+        )
+        q_desc_pos, _ = split_positive_and_negated_terms(
+            intention.description or "",
+            preserve_tokens={"ambient"},
+            strip_media_filler=True,
+        )
+
+        # Keep concise meaningful musical characteristics; drop narrative prose from mandatory matching
+        q_id_musical = [t for t in q_id_pos if t not in _MUSIC_PROSE_NON_IDENTITY_TOKENS]
+        q_desc_musical = [t for t in q_desc_pos if t not in _MUSIC_PROSE_NON_IDENTITY_TOKENS]
+        q_musical_all: set[str] = set(q_id_musical) | (
+            set(q_desc_musical) if not q_id_musical else (set(q_desc_musical) & _EXPLICIT_GENRE_OR_INSTRUMENT_TOKENS)
+        )
+        q_creative_terms = set(q_id_pos) | set(q_desc_pos) | q_moods
+
+        if not (q_moods or q_musical_all or q_creative_terms):
+            return None
+
+        # 1. Genre / signature instrument specificity check
+        req_specific = (q_musical_all | q_moods) & _EXPLICIT_GENRE_OR_INSTRUMENT_TOKENS
+        if req_specific:
+            specific_hits = req_specific & (a_identity | a_desc)
+            if not specific_hits:
+                if not intention.allow_creative_substitution:
+                    return None
+                if req_specific & _STRICT_UNSUPPORTED_GENRE_TOKENS:
+                    return None
+
+        # 2. Mood polarity clash guard (prevent dark/tense matching purely cheerful/serene and vice versa)
+        if q_moods:
+            if q_moods <= _UPBEAT_MOOD_TOKENS and not (q_moods & a_mood_and_tags):
+                if not (a_mood_and_tags & _UPBEAT_MOOD_TOKENS):
+                    return None
+            if q_moods <= _DARK_TENSE_MOOD_TOKENS and not (q_moods & a_mood_and_tags):
+                if (a_moods & _SERENE_BRIGHT_MOOD_TOKENS) and not (a_moods & _DARK_TENSE_MOOD_TOKENS):
+                    return None
+
+        score = 0.0
+        factual_score = 0.0
+        matched_terms: list[str] = []
+        matched_seen: set[str] = set()
+        used_creative = False
+
+        def _add_match(term: str) -> None:
+            if term not in matched_seen:
+                matched_seen.add(term)
+                matched_terms.append(term)
+
+        # 3. Direct mood matching (progression-friendly: 1+ matching mood is strong; multiple rank higher)
+        direct_mood_hits = sorted(q_moods & a_mood_and_tags)
+        if direct_mood_hits:
+            score += 3.5 + 1.8 * (len(direct_mood_hits) - 1)
+            factual_score += 3.5 + 1.8 * (len(direct_mood_hits) - 1)
+            for m in direct_mood_hits:
+                _add_match(m)
+
+        # 4. Related mood-family affinity (only when creative substitution is permitted or reinforcing direct hits)
+        related_mood_hits: list[str] = []
+        unmatched_q_moods = q_moods - set(direct_mood_hits)
+        if unmatched_q_moods and a_mood_and_tags:
+            for fam in _MOOD_FAMILIES:
+                q_in = unmatched_q_moods & fam
+                a_in = a_mood_and_tags & fam
+                if q_in and a_in:
+                    for m in sorted(a_in):
+                        if m not in related_mood_hits and m not in matched_seen:
+                            related_mood_hits.append(m)
+        if related_mood_hits:
+            if direct_mood_hits:
+                bonus = min(1.6, 0.8 * len(related_mood_hits))
+                score += bonus
+                factual_score += bonus * 0.5
+            elif intention.allow_creative_substitution:
+                score += min(2.4, 1.5 + 0.45 * (len(related_mood_hits) - 1))
+                factual_score += 1.5
+                used_creative = True
+                for m in related_mood_hits[:2]:
+                    _add_match(m)
+
+        # 5. Musical characteristics boost (never inflates a mandatory denominator!)
+        substantive_char_hits: list[str] = []
+        generic_char_bonus = 0.0
+        for tok in sorted(q_musical_all - set(direct_mood_hits)):
+            in_id = tok in a_identity
+            in_desc = tok in a_desc
+            if not (in_id or in_desc):
+                continue
+            if tok in _GENERIC_MUSIC_TOKENS:
+                add = 0.8 if in_id else 0.4
+                if generic_char_bonus < 2.4:
+                    step = min(add, 2.4 - generic_char_bonus)
+                    generic_char_bonus += step
+                    score += step
+                    factual_score += step
+                    _add_match(tok)
+            else:
+                add = 2.5 if in_id else 1.0
+                score += add
+                factual_score += add
+                substantive_char_hits.append(tok)
+                _add_match(tok)
+
+        # 6. Opt-in creative_uses alignment (secondary to factual grounding)
+        creative_hits = sorted(q_creative_terms & a_creative) if intention.allow_creative_substitution else []
+        if creative_hits:
+            score += min(2.2, 1.4 + 0.4 * (len(creative_hits) - 1))
+            used_creative = True
+            for c in creative_hits[:3]:
+                _add_match(c)
+
+        # 7. Energy alignment (differentiates suitable tracks; penalizes severe mismatches)
+        req_energy = (intention.energy or "").lower().strip()
+        asset_energy = (asset.energy or "").lower().strip()
+        energy_compatible = True
+        if req_energy and asset_energy:
+            if req_energy == asset_energy:
+                score += 1.6
+                factual_score += 1.6
+            elif (req_energy == "low" and asset_energy == "high") or (req_energy == "high" and asset_energy == "low"):
+                score -= 3.5
+                energy_compatible = False
+            elif req_energy == "low" and asset_energy == "rising":
+                score -= 2.0
+                energy_compatible = False
+            elif req_energy == "low" and asset_energy == "medium":
+                score -= 0.6
+            elif req_energy == "medium" and asset_energy == "high":
+                score -= 1.5
+            elif (req_energy == "medium" and asset_energy in ("low", "rising")) or (
+                req_energy == "high" and asset_energy == "rising"
+            ):
+                score += 0.3
+
+        # 8. Strict anti-false-positive gating (energy or generic descriptors alone NEVER qualify a track!)
+        if q_moods:
+            has_direct_mood = bool(direct_mood_hits)
+            has_strong_char = len(substantive_char_hits) >= 2 and energy_compatible
+            has_valid_sub = (
+                intention.allow_creative_substitution
+                and bool(related_mood_hits)
+                and energy_compatible
+                and (bool(substantive_char_hits) or bool(creative_hits) or generic_char_bonus >= 0.8)
+            )
+            if not (has_direct_mood or has_strong_char or has_valid_sub):
+                return None
+        else:
+            # No moods given: require substantive musical characteristics (or explicit creative match with anchor)
+            if not substantive_char_hits:
+                return None
+
+        if score < 3.5 or factual_score < 2.2:
+            return None
+
+        # Compute meaningful normalized signal coverage (progression-aware: 1 mood hit satisfies mood axis)
+        axes_total = (1 if q_moods else 0) + (1 if req_energy else 0) + min(3, len([t for t in q_musical_all if t not in _GENERIC_MUSIC_TOKENS]))
+        axes_hit = (
+            (1.0 if direct_mood_hits else (0.65 if related_mood_hits else 0.0))
+            + (1.0 if (req_energy and req_energy == asset_energy) else (0.5 if (req_energy and energy_compatible) else 0.0))
+            + min(3, len(substantive_char_hits))
+        )
+        coverage = min(1.0, axes_hit / max(1, axes_total))
+
+        return {
+            "score": round(score, 4),
+            "factual_score": round(factual_score, 4),
+            "coverage": round(coverage, 4),
+            "used_creative": used_creative,
+            "matched_terms": matched_terms,
+        }
+
+    def _score_non_music_candidate(self, asset: AudioAsset, intention: AudioIntention) -> dict | None:
+        """Strict factual identity & environment scoring for ambience and SFX."""
         # Build normalized token sets for asset fields
         a_name = _extract_tokens(asset.name)
         a_tags = _extract_tokens(" ".join(asset.tags))
@@ -986,23 +1684,36 @@ class AudioResolver:
         a_desc = _extract_tokens(asset.description)
         a_creative = _extract_tokens(" ".join(asset.creative_uses))
         a_core = a_name | a_tags | a_events | a_envs
-        a_factual_all = a_core | a_moods
 
-        # Build structured query token buckets from intention
-        q_identity = _extract_tokens(" ".join(intention.identity_tags))
-        q_envs = _extract_tokens(" ".join(intention.environments))
-        q_events = _extract_tokens(" ".join(intention.events))
-        q_moods = _extract_tokens(" ".join(intention.moods))
-        q_desc = set(_extract_query_tokens(intention.description))
+        # Build negation-safe, stopword-filtered structured query token buckets
+        q_identity = set(split_positive_and_negated_terms(list(intention.identity_tags or []), strip_media_filler=True)[0])
+        q_envs = set(split_positive_and_negated_terms(list(intention.environments or []), strip_media_filler=True)[0])
+        q_events = set(split_positive_and_negated_terms(list(intention.events or []), strip_media_filler=True)[0])
+        q_moods = set(split_positive_and_negated_terms(list(intention.moods or []), strip_media_filler=True)[0])
+        q_desc = set(_extract_query_tokens(intention.description or ""))
 
-        structured_terms = q_identity | q_envs | q_events | q_moods
-        all_query_terms = structured_terms if structured_terms else q_desc
+        # Separate primary physical sound identity/events from supporting environment modifiers
+        # so verbose geographic/scene environment context boosts ranking without inflating the
+        # mandatory factual identity denominator.
+        primary_identity = q_identity | q_events
+        if primary_identity:
+            all_query_terms = primary_identity
+            supporting_envs = q_envs - primary_identity
+        elif q_envs:
+            all_query_terms = q_envs
+            supporting_envs = set()
+        elif q_moods:
+            all_query_terms = q_moods
+            supporting_envs = set()
+        else:
+            all_query_terms = q_desc
+            supporting_envs = set()
+
         if not all_query_terms:
             return None
 
-        # Also include up to core descriptive nouns if structured tags are sparse
-        if len(structured_terms) < 2 and q_desc:
-            all_query_terms = structured_terms | q_desc
+        if not primary_identity and len(all_query_terms) < 2 and q_desc:
+            all_query_terms = all_query_terms | q_desc
 
         score = 0.0
         factual_score = 0.0
@@ -1031,9 +1742,9 @@ class AudioResolver:
                 hit_score = max(hit_score, 3.2)
                 hit_factual = max(hit_factual, 3.2)
                 core_hits += 1
-            if tok in a_moods and (tok in q_moods or intention.asset_type == "music" or tok in q_desc):
-                hit_score = max(hit_score, 2.8 if intention.asset_type == "music" else 2.2)
-                hit_factual = max(hit_factual, 2.8 if intention.asset_type == "music" else 2.2)
+            if tok in a_moods and (tok in q_moods or tok in q_desc):
+                hit_score = max(hit_score, 2.0)
+                hit_factual = max(hit_factual, 2.0)
             if hit_score == 0.0 and tok in a_desc:
                 hit_score = 1.0
             if hit_score == 0.0 and intention.allow_creative_substitution and tok in a_creative:
@@ -1050,10 +1761,20 @@ class AudioResolver:
         if not matched_terms:
             return None
 
-        # Energy alignment bonus for music/ambience
-        if intention.energy and asset.energy and intention.energy.lower() == asset.energy.lower():
-            score += 1.2
-            factual_score += 1.2
+        # Supporting environment ranking bonus (never bypasses primary identity grounding)
+        if supporting_envs:
+            env_direct_hits = sorted(supporting_envs & a_envs)
+            env_tag_hits = sorted((supporting_envs - set(env_direct_hits)) & (a_name | a_tags))
+            if env_direct_hits:
+                score += min(3.2, 1.6 * len(env_direct_hits))
+            if env_tag_hits:
+                score += min(1.6, 0.8 * len(env_tag_hits))
+
+        # Mild mood/energy alignment bonus ONLY after physical/environmental core grounding
+        if intention.asset_type == "ambience" and q_moods and (q_moods & a_moods):
+            score += 0.8
+        if intention.asset_type == "ambience" and intention.energy and asset.energy and intention.energy.lower() == asset.energy.lower():
+            score += 0.8
 
         coverage = len(matched_terms) / len(all_query_terms)
 
@@ -1064,26 +1785,20 @@ class AudioResolver:
             return None
 
         # Require core identity grounding for SFX and ambience (mood alone cannot match an SFX/ambience)
-        if intention.asset_type in ("sfx", "ambience"):
-            if core_hits == 0:
+        if core_hits == 0:
+            return None
+        key_factual_req = q_identity | q_events
+        if key_factual_req:
+            factual_identity_hits = key_factual_req & (a_core | (a_creative if intention.allow_creative_substitution else set()))
+            if not factual_identity_hits:
                 return None
-            # If explicit identity_tags or events were given, require at least one factual hit on them
-            key_factual_req = q_identity | q_events
-            if key_factual_req:
-                factual_identity_hits = key_factual_req & (a_core | (a_creative if intention.allow_creative_substitution else set()))
-                if not factual_identity_hits:
-                    return None
-                # Also require at least 1 pure factual core hit (not solely creative)
-                if not (key_factual_req & a_core) and not (q_envs & a_envs):
-                    return None
-            min_cov = 0.50 if len(all_query_terms) >= 3 else 0.60
-            if coverage < min_cov:
+            # Require at least 1 pure factual core hit (not solely creative)
+            if not (key_factual_req & a_core) and not (q_envs & a_envs):
                 return None
-        else:
-            # Music relies heavily on moods + musical characteristics
-            min_cov = 0.45 if (q_moods and (q_moods & (a_moods | a_tags))) else 0.60
-            if coverage < min_cov:
-                return None
+
+        min_cov = (0.45 if intention.asset_type == "ambience" else 0.50) if len(all_query_terms) >= 3 else 0.60
+        if coverage < min_cov:
+            return None
 
         # Multi-term guard: reject single incidental token match on >= 3-term query
         if len(all_query_terms) >= 3 and len(matched_terms) < 2:

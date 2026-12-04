@@ -31,16 +31,18 @@ from app.audio.exceptions import (
     DuplicateContentError,
     DuplicateProviderAssetError,
 )
-from app.audio.inspector import AudioInspector
+from app.audio.inspector import AudioInspector, measure_stereo_audio
 from app.audio.types import (
     AssetType,
     AudioAsset,
     AudioCatalog,
     AudioLicense,
     AudioLoopPoints,
+    AudioLoudness,
     AudioSearchResult,
     AudioTechnicalMetadata,
     AudioTimeRegion,
+    SUPPORTED_AUDIO_EXTENSIONS,
 )
 from app.audio.validator import AudioValidator
 from app.config import settings
@@ -52,7 +54,24 @@ _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _STOPWORDS: frozenset[str] = frozenset({
     "a", "an", "the", "on", "in", "of", "to", "for", "with", "at", "by", "from",
     "and", "or", "as", "is", "are", "was", "were", "be", "into", "over", "under",
-    "near", "around", "through", "between", "very", "some", "that", "this",
+    "near", "around", "through", "between", "very", "some", "that", "this", "it",
+    "its", "their", "them", "they", "which", "who", "when", "where", "while",
+    "but", "than", "then", "also", "just", "only", "more", "most", "much", "many",
+    "can", "could", "should", "would", "may", "might", "will", "shall", "must",
+    "about", "after", "before", "during", "until", "within", "across", "along", "beneath",
+})
+
+_NEGATION_TRIGGERS: frozenset[str] = frozenset({
+    "no", "without", "avoid", "avoiding", "never", "not", "exclude", "excluding", "zero",
+})
+
+_SINGLE_WORD_NEGATION_TRIGGERS: frozenset[str] = frozenset({
+    "non",
+})
+
+_NEGATION_BREAK_WORDS: frozenset[str] = frozenset({
+    "but", "instead", "with", "using", "prefer", "preferring", "featuring",
+    "only", "keep", "keeping", "use", "support", "supporting", "allow",
 })
 
 _MEDIA_FILLER_WORDS: frozenset[str] = frozenset({
@@ -60,6 +79,8 @@ _MEDIA_FILLER_WORDS: frozenset[str] = frozenset({
     "recording", "recordings", "effect", "effects", "sfx", "noise", "noises",
     "background", "bed", "beds", "music", "ambience", "ambient",
 })
+
+_VOWELS = frozenset("aeiouy")
 
 _FACTUAL_IDENTITY_FIELDS: frozenset[str] = frozenset({
     "name", "tags", "events", "environments", "moods", "energy",
@@ -81,21 +102,38 @@ _FIELD_WEIGHTS: dict[str, float] = {
 }
 
 
+_TOKEN_CANONICAL_OVERRIDES: dict[str, str] = {
+    "woods": "woods",   # Lexicalized plural meaning forest/woodland, distinct from material 'wood'
+    "moving": "move",   # Avoid broken consonant stem 'mov'
+    "moved": "move",
+}
+
+
 def _normalize_token(token: str) -> str:
-    """Applies light, general English inflectional normalization for lexical matching."""
+    """Applies light, general English inflectional normalization for lexical matching.
+
+    Avoids chained plural->participial over-stemming (e.g., 'strings' -> 'string',
+    never 'str') and ensures stripped participial stems retain at least one vowel.
+    """
     w = token.lower().strip()
+    if w in _TOKEN_CANONICAL_OVERRIDES:
+        return _TOKEN_CANONICAL_OVERRIDES[w]
     if len(w) <= 3:
         return w
 
-    # Plurals
+    # 1. Plurals (do not chain plural noun stripping into participial -ing/-ed/-en stripping)
+    was_plural = False
     if len(w) > 4 and w.endswith("ies"):
         w = w[:-3] + "y"
+        was_plural = True
     elif len(w) > 4 and w.endswith(("shes", "ches", "xes", "zes", "sses")):
         w = w[:-2]
+        was_plural = True
     elif len(w) > 3 and w.endswith("s") and not w.endswith(("ss", "us", "is", "os")):
         w = w[:-1]
+        was_plural = True
 
-    # Common derivational / participial suffixes (kept conservative to avoid unrelated collisions)
+    # 2. Common derivational / participial suffixes (kept conservative to avoid unrelated collisions)
     if len(w) > 7 and w.endswith("ically"):
         w = w[:-4]  # -> ends in -ic
     elif len(w) > 6 and w.endswith("ical"):
@@ -113,19 +151,19 @@ def _normalize_token(token: str) -> str:
             w = w[:-1]
     elif len(w) > 5 and w.endswith("ful"):
         w = w[:-3]
-    elif len(w) > 5 and w.endswith("ing"):
+    elif not was_plural and len(w) > 5 and w.endswith("ing"):
         stem = w[:-3]
-        if len(stem) >= 3:
+        if len(stem) >= 3 and any(ch in _VOWELS for ch in stem):
             if len(stem) >= 4 and stem[-1] == stem[-2] and stem[-1] not in ("s", "l"):
                 stem = stem[:-1]
             w = stem
-    elif len(w) > 5 and w.endswith("ed") and not w.endswith("eed"):
+    elif not was_plural and len(w) > 5 and w.endswith("ed") and not w.endswith("eed"):
         stem = w[:-2]
-        if len(stem) >= 3:
+        if len(stem) >= 3 and any(ch in _VOWELS for ch in stem):
             if len(stem) >= 4 and stem[-1] == stem[-2] and stem[-1] not in ("s", "l"):
                 stem = stem[:-1]
             w = stem
-    elif len(w) > 5 and w.endswith("en") and w[-3] in ("d", "l") and w[-3] != w[-4]:
+    elif not was_plural and len(w) > 5 and w.endswith("en") and w[-3] in ("d", "l") and w[-3] != w[-4]:
         # wooden -> wood, golden -> gold, woolen -> wool
         w = w[:-2]
 
@@ -133,35 +171,109 @@ def _normalize_token(token: str) -> str:
 
 
 def _extract_tokens(text: str) -> set[str]:
-    """Extracts word-boundary normalized tokens from free text or underscore-delimited labels."""
+    """Extracts word-boundary normalized tokens from free text or underscore/hyphen-delimited labels."""
     if not text:
         return set()
     return {_normalize_token(tok) for tok in _TOKEN_RE.findall(text.lower()) if tok}
 
 
-def _extract_query_tokens(query: str) -> list[str]:
-    """Extracts ordered unique substantive normalized query tokens.
+_CLAUSE_SPLIT_RE = re.compile(r"[,;:.()/\n]+")
 
-    Removes stopwords and generic media-category filler words when substantive
-    terms are present, falling back to non-stopword tokens if the entire query
-    consists solely of generic media words.
+
+def split_positive_and_negated_terms(
+    texts: list[str] | str,
+    *,
+    preserve_tokens: frozenset[str] | set[str] | None = None,
+    strip_media_filler: bool = True,
+) -> tuple[list[str], set[str]]:
+    """Parse free text or structured tags into (positive_normalized_tokens, negated_normalized_tokens).
+
+    Preserves negation semantics so phrases such as 'No vocals', 'no_vocals',
+    'without percussion', 'non-vocal', or 'avoid modern traffic' NEVER become
+    positive search terms and are returned explicitly in `negated_normalized_tokens`.
     """
-    raw = _TOKEN_RE.findall(query.lower())
-    if not raw:
-        return []
+    items = [texts] if isinstance(texts, str) else [str(t) for t in (texts or []) if t]
+    keep = {t.lower() for t in (preserve_tokens or ())}
 
-    non_stop = [tok for tok in raw if tok not in _STOPWORDS]
-    substantive = [tok for tok in non_stop if tok not in _MEDIA_FILLER_WORDS]
-    chosen = substantive if substantive else (non_stop if non_stop else raw)
+    pos_ordered: list[str] = []
+    pos_seen: set[str] = set()
+    neg_terms: set[str] = set()
 
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for tok in chosen:
-        norm = _normalize_token(tok)
-        if norm and norm not in seen:
-            seen.add(norm)
-            ordered.append(norm)
-    return ordered
+    for item in items:
+        for clause in _CLAUSE_SPLIT_RE.split(item.lower()):
+            raw_tokens = _TOKEN_RE.findall(clause)
+            if not raw_tokens:
+                continue
+
+            neg_budget = 0
+            for tok in raw_tokens:
+                if tok in _SINGLE_WORD_NEGATION_TRIGGERS:
+                    neg_budget = 1
+                    continue
+                if tok in _NEGATION_TRIGGERS:
+                    neg_budget = 3
+                    continue
+
+                if neg_budget > 0:
+                    if tok in _NEGATION_BREAK_WORDS:
+                        neg_budget = 0
+                    elif tok in ("and", "or"):
+                        # Keep negation active across short prohibited lists ('no vocals or choir')
+                        neg_budget = max(neg_budget, 2)
+                        continue
+                    elif tok in _STOPWORDS:
+                        continue
+                    else:
+                        norm = _normalize_token(tok)
+                        if norm:
+                            neg_terms.add(norm)
+                            neg_terms.add(tok)
+                        neg_budget -= 1
+                        continue
+
+                if tok in _STOPWORDS:
+                    continue
+                if strip_media_filler and tok in _MEDIA_FILLER_WORDS and tok not in keep:
+                    continue
+                norm = _normalize_token(tok)
+                if norm and norm not in pos_seen:
+                    pos_seen.add(norm)
+                    pos_ordered.append(norm)
+
+    # Remove any token from positives if it was explicitly negated in the same text block
+    if neg_terms:
+        pos_ordered = [t for t in pos_ordered if t not in neg_terms]
+
+    return pos_ordered, neg_terms
+
+
+def _extract_query_tokens(
+    query: str,
+    *,
+    preserve_tokens: frozenset[str] | set[str] | None = None,
+) -> list[str]:
+    """Extracts ordered unique substantive normalized positive query tokens.
+
+    Respects negation clauses (e.g. 'no vocals' never becomes a positive query token)
+    and removes stopwords and generic media-category filler words when substantive
+    terms are present, falling back to non-stopword positive tokens if the entire
+    query consists solely of generic media words.
+    """
+    pos, _ = split_positive_and_negated_terms(
+        query,
+        preserve_tokens=preserve_tokens,
+        strip_media_filler=True,
+    )
+    if pos:
+        return pos
+
+    # Fallback when query consists only of media words (e.g. 'background music')
+    pos_with_filler, _ = split_positive_and_negated_terms(
+        query,
+        preserve_tokens=preserve_tokens,
+        strip_media_filler=False,
+    )
+    return pos_with_filler
 
 
 class AudioLibraryCatalog:
@@ -539,53 +651,92 @@ class AudioLibraryCatalog:
         creative_uses: list[str] | None = None,
         loop_suitable: bool = False,
         loop_points: AudioLoopPoints | None = None,
+        quality_notes: list[str] | None = None,
         measure_loudness: bool = True,
+        strict_licensing: bool = False,
+        reject_silent: bool = False,
+        max_duration_seconds: float | None = None,
+        max_sample_rate: int | None = None,
+        inspect_timeout_seconds: float = 30.0,
+        pre_commit_check: Any | None = None,
     ) -> AudioAsset:
-        """Safely stages an audio file, inspects it, validates bounds, and atomically commits it.
+        """Safely stages an audio file, inspects it outside the lock, validates bounds,
+        and atomically promotes + commits it under the exclusive catalog lock.
 
-        Guarantees that partially downloaded or corrupted files never become selectable.
+        Guarantees:
+        - Slow media inspection never holds the catalog lock.
+        - Concurrent workers cannot overwrite or delete each other's committed files.
+        - Partially downloaded, silent, corrupt, or unlicensed files never become selectable.
         """
         if not src_file.exists() or not src_file.is_file():
             raise AudioValidationError(f"Source file does not exist: {src_file}")
 
         self.validator.validate_asset_id(asset_id)
         suffix = src_file.suffix.lower()
-
-        # 1. Stage in .staging directory
-        self.staging_dir.mkdir(parents=True, exist_ok=True)
-        staged_name = f"{uuid4().hex}_{asset_id}{suffix}"
-        staged_file = self.staging_dir / staged_name
-        shutil.copy2(src_file, staged_file)
+        if suffix not in SUPPORTED_AUDIO_EXTENSIONS:
+            raise AudioValidationError(
+                f"Unsupported audio file extension '{suffix}'. Supported: {sorted(SUPPORTED_AUDIO_EXTENSIONS)}"
+            )
 
         dest_subpath = f"{asset_type}/{asset_id}{suffix}"
-        dest_file = self.library_dir / dest_subpath
+        dest_file = self.validator.verify_safe_path(dest_subpath)
+
+        # 1. Stage in private .staging directory (outside exclusive catalog lock)
+        self.staging_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.staging_dir, 0o700)
+        except OSError:
+            pass
+        staged_name = f"{uuid4().hex}_{asset_id}{suffix}"
+        staged_file = self.staging_dir / staged_name
+        moved_dest = False
 
         try:
-            # 2. Inspect staged file
+            shutil.copy2(src_file, staged_file)
+            try:
+                os.chmod(staged_file, 0o600)
+            except OSError:
+                pass
+
+            # 2. Inspect staged file outside the exclusive catalog lock
             technical = self.inspector.inspect_file(
                 staged_file,
                 relative_to=self.library_dir,
-                measure_loudness=measure_loudness,
+                measure_loudness=measure_loudness and not reject_silent,
                 use_cache=True,
+                max_duration_seconds=max_duration_seconds,
+                max_sample_rate=max_sample_rate,
+                timeout_seconds=inspect_timeout_seconds,
             )
-            # Update path to final destination subpath
+
+            # Accurate 4x true-peak + silence check for untrusted/auto-discovered media
+            if reject_silent:
+                meas = measure_stereo_audio(
+                    staged_file,
+                    timeout_seconds=inspect_timeout_seconds,
+                )
+                if meas.is_effectively_silent:
+                    raise AudioValidationError(
+                        f"Audio file '{asset_id}' is effectively silent (peak={meas.sample_peak_dbfs} dBFS)."
+                    )
+                if max_duration_seconds is not None and meas.duration_seconds > max_duration_seconds + 0.1:
+                    raise AudioValidationError(
+                        f"Decoded audio duration ({meas.duration_seconds:.2f}s) exceeds maximum allowed ({max_duration_seconds:.2f}s)."
+                    )
+                technical.loudness = AudioLoudness(
+                    integrated_lufs=meas.integrated_lufs,
+                    rms_dbfs=meas.rms_dbfs,
+                    sample_peak_dbfs=meas.sample_peak_dbfs,
+                    true_peak_dbtp=meas.true_peak_dbtp,
+                )
+
             technical.path = dest_subpath
             technical.loop_suitable = loop_suitable
             technical.loop_points = loop_points
+            if quality_notes:
+                technical.quality_notes = list(quality_notes)
 
-            # 3. Check for duplicate checksum before moving
-            existing_match = self.find_by_checksum(technical.checksum)
-            if existing_match:
-                raise DuplicateContentError(
-                    f"Content checksum '{technical.checksum}' already exists under ID '{existing_match.id}'",
-                    existing_asset_id=existing_match.id,
-                )
-
-            # 4. Move to canonical destination
-            dest_file.parent.mkdir(parents=True, exist_ok=True)
-            staged_file.replace(dest_file)
-
-            # 5. Build canonical asset
+            # 3. Build canonical asset & validate metadata before acquiring exclusive lock
             asset = AudioAsset(
                 id=asset_id,
                 name=name,
@@ -600,18 +751,87 @@ class AudioLibraryCatalog:
                 technical=technical,
                 license=license_info,
             )
+            pre_val = self.validator.validate_asset(
+                asset,
+                check_file_on_disk=False,
+                strict_licensing=strict_licensing,
+            )
+            if not pre_val.is_valid:
+                raise AudioValidationError(
+                    f"Asset '{asset.id}' failed pre-commit validation: {'; '.join(pre_val.errors)}",
+                    errors=pre_val.errors,
+                )
+            if strict_licensing and not asset.is_eligible_for_production:
+                raise AudioValidationError(
+                    f"Asset '{asset.id}' is not eligible for automated production under strict licensing."
+                )
 
-            # 6. Register atomically
-            return self.register_asset(asset, check_file_on_disk=True)
+            # 4. Optional pre-commit hook (e.g., cancellation check & resolver suitability check)
+            if pre_commit_check is not None:
+                pre_commit_check(asset)
+
+            # 5. Atomic critical section: deduplicate, promote file, validate on disk, commit catalog
+            with self._lock(exclusive=True):
+                catalog = self._read_catalog_file()
+
+                if any(a.id == asset.id for a in catalog.assets):
+                    raise DuplicateAssetIdError(f"Asset with ID '{asset.id}' already exists in catalog")
+
+                for existing in catalog.assets:
+                    if existing.technical.checksum == asset.technical.checksum:
+                        raise DuplicateContentError(
+                            f"Asset content already registered under ID '{existing.id}' with checksum '{asset.technical.checksum}'",
+                            existing_asset_id=existing.id,
+                        )
+
+                if asset.license.original_asset_id:
+                    prov_lower = asset.license.source_provider.strip().lower()
+                    orig_id_str = str(asset.license.original_asset_id).strip()
+                    for existing in catalog.assets:
+                        if (
+                            existing.license.source_provider.strip().lower() == prov_lower
+                            and existing.license.original_asset_id
+                            and str(existing.license.original_asset_id).strip() == orig_id_str
+                        ):
+                            raise DuplicateProviderAssetError(
+                                f"Provider '{asset.license.source_provider}' asset '{asset.license.original_asset_id}' "
+                                f"already registered under ID '{existing.id}'",
+                                existing_asset_id=existing.id,
+                            )
+
+                if dest_file.exists():
+                    raise DuplicateAssetIdError(
+                        f"Destination audio file '{dest_subpath}' already exists on disk; refusing to overwrite."
+                    )
+
+                dest_file.parent.mkdir(parents=True, exist_ok=True)
+                staged_file.replace(dest_file)
+                moved_dest = True
+
+                disk_val = self.validator.validate_asset(
+                    asset,
+                    check_file_on_disk=True,
+                    strict_licensing=strict_licensing,
+                )
+                if not disk_val.is_valid:
+                    raise AudioValidationError(
+                        f"Asset '{asset.id}' failed disk validation: {'; '.join(disk_val.errors)}",
+                        errors=disk_val.errors,
+                    )
+
+                catalog.assets.append(asset)
+                self._save_catalog(catalog)
+                logger.info(f"Successfully registered audio asset '{asset.id}' ({asset.asset_type})")
+                return asset
 
         except Exception:
-            # Clean up staged or destination file if registration fails
             if staged_file.exists():
                 try:
                     staged_file.unlink()
                 except OSError:
                     pass
-            if dest_file.exists():
+            # Only delete dest_file if THIS call exclusively created it inside the lock
+            if moved_dest and dest_file.exists():
                 try:
                     dest_file.unlink()
                 except OSError:

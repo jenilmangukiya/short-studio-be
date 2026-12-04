@@ -37,6 +37,22 @@ _RE_RMS_LEVEL = re.compile(r"RMS level dB:\s+([-\d\.]+)", re.IGNORECASE)
 # Shorter transients cause ffmpeg ebur128 to emit its -70.0 LUFS floor value even for full-level audio.
 _EBUR128_MIN_DURATION_SEC = 0.40
 
+# Playlist, streaming, and non-audio container formats that must never be accepted as local audio files.
+_UNSAFE_FFPROBE_FORMATS: frozenset[str] = frozenset({
+    "hls",
+    "applehttp",
+    "concat",
+    "dash",
+    "sdp",
+    "rtp",
+    "rtsp",
+    "tty",
+    "bin",
+    "image2",
+    "mjpeg",
+    "gif",
+})
+
 
 class AudioStreamMeasurements(BaseModel):
     """Comprehensive dual-channel audio measurements with independent 4x oversampled true peak.
@@ -87,7 +103,9 @@ def measure_stereo_audio(
     # 1. Decode to canonical stereo float32 PCM for exact sample count, RMS, and per-channel sample peak
     dec_cmd = [
         "ffmpeg",
+        "-nostdin",
         "-v", "error",
+        "-protocol_whitelist", "file",
         "-i", str(path),
         "-map", "0:a:0",
         "-af", f"aresample={target_sample_rate}:resampler=soxr:precision=28,aformat=sample_fmts=flt:channel_layouts=stereo",
@@ -130,7 +148,9 @@ def measure_stereo_audio(
     if not is_silent:
         tp_cmd = [
             "ffmpeg",
+            "-nostdin",
             "-v", "error",
+            "-protocol_whitelist", "file",
             "-i", str(path),
             "-map", "0:a:0",
             "-af", f"aresample={oversample_rate}:resampler=soxr:precision=28,aformat=sample_fmts=flt:channel_layouts=stereo",
@@ -160,7 +180,9 @@ def measure_stereo_audio(
     if not is_silent and duration_seconds >= _EBUR128_MIN_DURATION_SEC:
         eb_cmd = [
             "ffmpeg",
+            "-nostdin",
             "-nostats",
+            "-protocol_whitelist", "file",
             "-i", str(path),
             "-map", "0:a:0",
             "-af", "ebur128=framelog=quiet",
@@ -262,14 +284,14 @@ class AudioInspector:
         relative_to: Path | None = None,
         measure_loudness: bool = True,
         use_cache: bool = True,
+        max_duration_seconds: float | None = None,
+        max_sample_rate: int | None = None,
+        timeout_seconds: float = 30.0,
     ) -> AudioTechnicalMetadata:
         """Inspects an audio file and returns validated AudioTechnicalMetadata.
 
-        Args:
-            file_path: Path to the audio file on disk.
-            relative_to: Optional base path to compute the safe relative path.
-            measure_loudness: Whether to run EBU R128 loudness analysis via ffmpeg.
-            use_cache: Whether to use and update the checksum cache.
+        Restricts ffprobe/ffmpeg input protocols strictly to local `file` descriptors
+        to prevent malicious media playlists from triggering external network access.
         """
         if not file_path.exists() or not file_path.is_file():
             raise CorruptedAudioError(f"Audio file does not exist or is not a file: {file_path}")
@@ -290,15 +312,27 @@ class AudioInspector:
             cached_dict["path"] = safe_rel_path
             cached_dict["file_size_bytes"] = file_size
             try:
-                return AudioTechnicalMetadata.model_validate(cached_dict)
+                cached_meta = AudioTechnicalMetadata.model_validate(cached_dict)
+                if max_duration_seconds is not None and cached_meta.duration_seconds > max_duration_seconds:
+                    raise CorruptedAudioError(
+                        f"Audio duration ({cached_meta.duration_seconds}s) exceeds maximum allowed ({max_duration_seconds}s)."
+                    )
+                if max_sample_rate is not None and cached_meta.sample_rate > max_sample_rate:
+                    raise CorruptedAudioError(
+                        f"Audio sample rate ({cached_meta.sample_rate} Hz) exceeds maximum allowed ({max_sample_rate} Hz)."
+                    )
+                return cached_meta
+            except CorruptedAudioError:
+                raise
             except Exception:
                 # If cached data is somehow stale or invalid schema, re-probe
                 pass
 
-        # 1. Run ffprobe
+        # 1. Run ffprobe strictly restricted to local file protocol
         probe_cmd = [
             "ffprobe",
             "-v", "error",
+            "-protocol_whitelist", "file",
             "-show_entries", "stream=codec_type,codec_name,channels,sample_rate,duration",
             "-show_entries", "format=format_name,duration,size",
             "-of", "json",
@@ -312,7 +346,7 @@ class AudioInspector:
                 stderr=subprocess.PIPE,
                 text=True,
                 check=True,
-                timeout=30.0,
+                timeout=timeout_seconds,
             )
             probe_data = json.loads(res.stdout)
         except subprocess.CalledProcessError as exc:
@@ -324,6 +358,17 @@ class AudioInspector:
                 f"Failed to inspect audio file with ffprobe: {exc}"
             ) from exc
 
+        format_info = probe_data.get("format", {})
+        fmt_names = {
+            part.strip().lower()
+            for part in str(format_info.get("format_name", "")).split(",")
+            if part.strip()
+        }
+        if fmt_names & _UNSAFE_FFPROBE_FORMATS:
+            raise CorruptedAudioError(
+                f"Rejected unsafe/non-audio media container format(s): {sorted(fmt_names & _UNSAFE_FFPROBE_FORMATS)}"
+            )
+
         streams = probe_data.get("streams", [])
         audio_stream = next(
             (s for s in streams if s.get("codec_type") == "audio"),
@@ -331,8 +376,6 @@ class AudioInspector:
         )
         if not audio_stream:
             raise CorruptedAudioError(f"No audio stream found in '{file_path}'")
-
-        format_info = probe_data.get("format", {})
 
         # Extract duration
         duration_str = audio_stream.get("duration") or format_info.get("duration")
@@ -345,6 +388,11 @@ class AudioInspector:
         except ValueError as exc:
             raise CorruptedAudioError(f"Invalid duration '{duration_str}' for '{file_path}'") from exc
 
+        if max_duration_seconds is not None and duration_seconds > max_duration_seconds:
+            raise CorruptedAudioError(
+                f"Audio duration ({duration_seconds}s) exceeds maximum allowed ({max_duration_seconds}s)."
+            )
+
         # Extract sample rate
         sample_rate_str = audio_stream.get("sample_rate")
         try:
@@ -356,15 +404,20 @@ class AudioInspector:
                 f"Invalid sample rate '{sample_rate_str}' for '{file_path}'"
             ) from exc
 
+        if max_sample_rate is not None and sample_rate > max_sample_rate:
+            raise CorruptedAudioError(
+                f"Audio sample rate ({sample_rate} Hz) exceeds maximum allowed ({max_sample_rate} Hz)."
+            )
+
         # Extract channels
         channels_val = audio_stream.get("channels")
         try:
             channels = int(channels_val or 0)
-            if channels <= 0:
-                raise ValueError("Channels must be > 0")
+            if channels < 1 or channels > 2:
+                raise ValueError(f"Unsupported channel count {channels}; must be 1 or 2")
         except (ValueError, TypeError) as exc:
             raise CorruptedAudioError(
-                f"Invalid channel count '{channels_val}' for '{file_path}'"
+                f"Invalid channel count '{channels_val}' for '{file_path}': {exc}"
             ) from exc
 
         # Extract format
@@ -376,7 +429,11 @@ class AudioInspector:
         # 2. Run EBU R128 loudness & RMS analysis if requested
         loudness: AudioLoudness | None = None
         if measure_loudness:
-            loudness = self._measure_loudness(file_path, duration_seconds=duration_seconds)
+            loudness = self._measure_loudness(
+                file_path,
+                duration_seconds=duration_seconds,
+                timeout_seconds=timeout_seconds,
+            )
 
         metadata = AudioTechnicalMetadata(
             path=safe_rel_path,
@@ -397,11 +454,18 @@ class AudioInspector:
 
         return metadata
 
-    def _measure_loudness(self, file_path: Path, duration_seconds: float | None = None) -> AudioLoudness | None:
+    def _measure_loudness(
+        self,
+        file_path: Path,
+        duration_seconds: float | None = None,
+        timeout_seconds: float = 30.0,
+    ) -> AudioLoudness | None:
         """Measures integrated loudness (EBU R128), overall RMS, sample peak, and true peak via ffmpeg."""
         cmd = [
             "ffmpeg",
+            "-nostdin",
             "-nostats",
+            "-protocol_whitelist", "file",
             "-i", str(file_path),
             "-af", "ebur128=peak=true+sample,astats=metadata=0:reset=0",
             "-f", "null",
@@ -415,7 +479,7 @@ class AudioInspector:
                 stderr=subprocess.PIPE,
                 text=True,
                 check=True,
-                timeout=30.0,
+                timeout=timeout_seconds,
             )
             stderr_text = res.stderr
 

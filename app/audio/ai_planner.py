@@ -1,49 +1,161 @@
-"""Dedicated AI Audio-Only Planning Regeneration for Shorts Studio (Phase 3F.1).
+"""Canonical Dedicated AI Audio Planner for Shorts Studio (Phase 3F.1 / Phase 3G.1C).
 
-Generates ONLY canonical `AudioIntention` entries using the existing LLM infrastructure,
-Video Bible `audio_direction`, script narration, visual storyboard context, and optional
-authoritative voiceover timing metadata — without ever regenerating or modifying script,
-scenes, visual beats, image prompts, generated images, motion plans, narration WAV,
+Single canonical AI audio planning implementation shared by BOTH:
+1. Initial automatic storyboard generation (`generate_storyboard_step`, Stage 2 after visual
+   storyboard finalization — `strict_mode=False`, degraded Video Bible music fallback on
+   optional audio planning failure without ever retrying visual storyboard generation).
+2. Independent AI audio-only planning regeneration (`POST /videos/{video_id}/audio/plan/regenerate`
+   -> `generate_audio_plan_only` — `strict_mode=True`, fails loudly on error and preserves the
+   previous valid plan).
+
+Generates ONLY canonical audio planning decisions (`music_decision`, `sound_design_decision`,
+`audio_intentions`) and resolves them locally via `AudioResolver` without ever modifying
+script, scenes, visual beats, image prompts, generated images, motion plans, narration WAV,
 word alignment, or subtitle styling.
 """
 
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Literal
+import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.orm import object_session
 
 from app.audio.catalog import AudioLibraryCatalog
+from app.audio.discovery.registry import get_configured_discovery_provider
 from app.audio.planning import (
     AudioIntention,
+    ResolvedAudioPlan,
     build_effective_audio_intentions,
     validate_audio_intentions,
 )
 from app.audio.remux import compute_audio_plan_identity_hash
-from app.audio.resolver import AudioResolver
+from app.audio.resolver import AudioDiscoveryProvider, AudioResolver
+from app.config import settings
 from app.exceptions import PipelineError
 from app.llm import BaseLLM, LLMError, get_llm
-from app.models import Video, VideoStep
+from app.models import PipelineJob, Video, VideoStep
+
+logger = logging.getLogger(__name__)
 
 AUDIO_PLAN_PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "audio_plan.md"
 
+AudioMusicDecision = Literal["use_video_bible_music", "custom_music", "omit_music"]
+AudioSoundDesignDecision = Literal["planned_cues", "music_only", "intentional_silence"]
+AudioPlanOutcome = Literal["planned", "intentional_silence", "music_only", "degraded_fallback"]
+AudioPlanSource = Literal["ai_planner", "manual_edit"]
+
+# Server-authoritative storyboard meta keys that client PATCH payloads must never spoof or overwrite.
+SERVER_OWNED_STORYBOARD_META_KEYS: frozenset[str] = frozenset({
+    "audio_direction_stale",
+    "audio_direction_hash",
+    "storyboard_visual_context_hash",
+    "audio_plan_identity_hash",
+    "audio_plan_source",
+    "audio_plan_outcome",
+    "audio_plan_music_decision",
+    "audio_plan_sound_design_decision",
+    "audio_plan_fallback_reason",
+    "audio_plan_only",
+    "audio_plan_prompt_version",
+    "audio_plan_provider",
+    "audio_plan_model",
+    "audio_plan_attempts",
+    "audio_plan_input_tokens",
+    "audio_plan_output_tokens",
+    "audio_plan_reasoning_tokens",
+    "audio_plan_latency_seconds",
+    "audio_plan_force_refresh",
+    "audio_plan_change_summary",
+    "prompt_version",
+    "provider",
+    "model",
+    "task",
+    "input_tokens",
+    "output_tokens",
+    "last_attempt_output_tokens",
+    "reasoning_tokens",
+    "latency_seconds",
+    "attempts",
+    "revision",
+    "visual_storyboard_prompt_version",
+    "visual_storyboard_provider",
+    "visual_storyboard_model",
+    "visual_storyboard_attempts",
+    "visual_storyboard_input_tokens",
+    "visual_storyboard_output_tokens",
+    "visual_storyboard_reasoning_tokens",
+    "visual_storyboard_latency_seconds",
+})
+
+
+class StepExecutionSupersededError(PipelineError):
+    """Raised when an active step job was cancelled, superseded, stale, or lost its queue lease.
+
+    Must NEVER be caught and downgraded into an optional degraded audio planning fallback.
+    """
+
 
 class AudioPlanningLLMOutput(BaseModel):
-    """Focused structured LLM response containing ONLY canonical audio intentions."""
+    """Focused structured LLM response containing ONLY canonical audio planning decisions."""
 
     model_config = ConfigDict(extra="ignore")
 
+    music_decision: AudioMusicDecision = Field(
+        default="use_video_bible_music",
+        description=(
+            "Explicit music choice: 'use_video_bible_music' delegates the overall music bed to "
+            "Video Bible music_cues (when enabled); 'custom_music' means you emitted explicit "
+            "music intention(s) in audio_intentions; 'omit_music' means you explicitly chose NO "
+            "background music (suppressing Video Bible music cue promotion)."
+        ),
+    )
+    sound_design_decision: AudioSoundDesignDecision = Field(
+        default="planned_cues",
+        description=(
+            "Explicit sound design choice: 'planned_cues' when audio_intentions contains motivated "
+            "ambience, SFX, and/or custom music cues; 'music_only' when intentionally using only "
+            "background music; 'intentional_silence' when intentionally choosing a completely "
+            "narration-only soundtrack with no music, ambience, or SFX."
+        ),
+    )
     audio_intentions: list[AudioIntention] = Field(
         default_factory=list,
         description=(
-            "Canonical creative audio intentions for this storyboard. "
-            "An empty list [] is valid for intentional restraint or silence."
+            "Canonical creative audio intentions for this storyboard. Empty [] is expected ONLY "
+            "when sound_design_decision is 'intentional_silence' or 'music_only' (delegating "
+            "music to Video Bible cues)."
         ),
     )
+
+
+@dataclass
+class AudioPlanningExecutionResult:
+    """Structured output of canonical `plan_and_resolve_audio_for_storyboard`."""
+
+    effective_intentions: list[AudioIntention]
+    resolved_plan: ResolvedAudioPlan
+    outcome: AudioPlanOutcome
+    music_decision: AudioMusicDecision
+    sound_design_decision: AudioSoundDesignDecision
+    prompt_version: str
+    provider: str
+    model: str
+    attempts: int
+    input_tokens: int
+    output_tokens: int
+    reasoning_tokens: int | None
+    latency_seconds: float
+    fallback_reason: str | None = None
+    warnings: list[str] = field(default_factory=list)
 
 
 def _sha256_canonical(payload: Any) -> str:
@@ -94,6 +206,104 @@ def compute_storyboard_visual_context_hash(
     )
 
 
+def check_step_execution_active(
+    *,
+    video: Video | None,
+    step: VideoStep | None,
+    initial_style_id: str | None = None,
+    initial_snapshot_hash: str | None = None,
+) -> None:
+    """Verify that the current queue job/step has not been cancelled, superseded, or lost its lease.
+
+    Raises `StepExecutionSupersededError` immediately when the execution is no longer valid,
+    preventing wasted secondary LLM calls and stale publication.
+    """
+    if step is None:
+        return
+
+    step_status = getattr(step, "status", None)
+    if step_status in ("stale", "cancelled"):
+        raise StepExecutionSupersededError(
+            f"Step '{getattr(step, 'name', 'storyboard')}' became '{step_status}' before audio planning began."
+        )
+
+    sess = None
+    try:
+        sess = object_session(step)
+    except Exception:
+        sess = None
+    if sess is None and video is not None:
+        try:
+            sess = object_session(video)
+        except Exception:
+            sess = None
+
+    if sess is None:
+        return
+
+    try:
+        # 1. Verify active VideoStep status in DB
+        step_id = getattr(step, "id", None)
+        if step_id is not None:
+            curr_step = sess.get(VideoStep, step_id)
+            if curr_step is not None:
+                sess.refresh(curr_step)
+                if curr_step.status in ("stale", "cancelled") or (
+                    step_status == "running" and curr_step.status != "running"
+                ):
+                    raise StepExecutionSupersededError(
+                        f"Step '{curr_step.name}' status changed to '{curr_step.status}'; aborting audio planning."
+                    )
+
+        # 2. Verify visual style snapshot has not changed mid-flight
+        if video is not None and getattr(video, "id", None) is not None:
+            from app.styles.registry import canonical_snapshot_hash
+
+            curr_vid = sess.get(Video, video.id)
+            if curr_vid is not None:
+                sess.refresh(curr_vid)
+                curr_style_id = getattr(curr_vid, "visual_style_id", None)
+                curr_snap_hash = canonical_snapshot_hash(getattr(curr_vid, "visual_style_snapshot", None))
+                if initial_style_id is not None and curr_style_id != initial_style_id:
+                    raise StepExecutionSupersededError(
+                        f"Video visual style changed from '{initial_style_id}' to '{curr_style_id}'; aborting audio planning."
+                    )
+                if initial_snapshot_hash is not None and curr_snap_hash != initial_snapshot_hash:
+                    raise StepExecutionSupersededError(
+                        "Video visual style snapshot changed mid-execution; aborting audio planning."
+                    )
+
+        # 3. Verify PipelineJob status, lease token, and lease expiration when running under QueueWorker
+        job_id = getattr(step, "_job_id", None)
+        lease_token = getattr(step, "_lease_token", None)
+        if job_id is not None:
+            parsed_job_id = uuid.UUID(str(job_id)) if isinstance(job_id, str) else job_id
+            job = sess.get(PipelineJob, parsed_job_id)
+            if job is not None:
+                sess.refresh(job)
+                if job.status != "running":
+                    raise StepExecutionSupersededError(
+                        f"Queue job {job.id} is no longer running (status='{job.status}'); aborting audio planning."
+                    )
+                if lease_token is not None and str(job.lease_token) != str(lease_token):
+                    raise StepExecutionSupersededError(
+                        f"Queue job {job.id} lost lease ownership; aborting audio planning."
+                    )
+                if job.lease_expires_at is not None:
+                    now = datetime.now(timezone.utc)
+                    exp = job.lease_expires_at
+                    if exp.tzinfo is None:
+                        exp = exp.replace(tzinfo=timezone.utc)
+                    if exp < now:
+                        raise StepExecutionSupersededError(
+                            f"Queue job {job.id} lease expired at {exp.isoformat()}; aborting audio planning."
+                        )
+    except StepExecutionSupersededError:
+        raise
+    except Exception as exc:
+        logger.debug("Non-fatal error inspecting DB lease state before audio planning: %s", exc)
+
+
 def load_audio_plan_prompt_template(path: Path = AUDIO_PLAN_PROMPT_PATH) -> tuple[str, str]:
     """Load `app/prompts/audio_plan.md` and return (content, version_with_hash)."""
     if not path.exists():
@@ -101,7 +311,7 @@ def load_audio_plan_prompt_template(path: Path = AUDIO_PLAN_PROMPT_PATH) -> tupl
     content = path.read_text(encoding="utf-8")
     digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:8]
     first_line = content.splitlines()[0].strip() if content.splitlines() else ""
-    label = "audio-plan-v1"
+    label = "audio-plan-v3"
     if first_line.lower().startswith("version:"):
         label = first_line.split(":", 1)[1].strip()
     return content, f"{label}:{digest}"
@@ -117,7 +327,7 @@ def build_audio_plan_prompt(
     voiceover_data: dict[str, Any] | None,
     user_prompt: str | None = None,
 ) -> tuple[str, str]:
-    """Assemble a concise, catalog-free prompt for regenerating ONLY audio intentions."""
+    """Assemble a concise, catalog-free prompt for canonical storyboard audio planning."""
     template, prompt_version = load_audio_plan_prompt_template()
     parts: list[str] = [template, "\n---\n## Current Video Context"]
     parts.append(f"- **Topic**: {topic or 'Untitled Video'}")
@@ -129,6 +339,7 @@ def build_audio_plan_prompt(
             ("central_thesis", "Central Thesis"),
             ("storytelling_angle", "Storytelling Angle"),
             ("narrative_arc", "Narrative Arc"),
+            ("format_archetype", "Format Archetype"),
         ):
             val = creative_direction_data.get(key)
             if val:
@@ -140,7 +351,7 @@ def build_audio_plan_prompt(
             parts.append("\n### Authoritative Video Bible Audio Direction")
             parts.append("```json\n" + json.dumps(audio_dir, indent=2, sort_keys=True) + "\n```")
 
-        # Compact entity & environment context (no image prompts!)
+        # Compact entity & environment context (no image prompts or audio catalog!)
         entities = video_bible_data.get("entities") if isinstance(video_bible_data.get("entities"), dict) else video_bible_data
         envs = entities.get("environments") or []
         objs = entities.get("objects") or entities.get("objects_and_props") or []
@@ -148,11 +359,22 @@ def build_audio_plan_prompt(
         if envs or objs or chars:
             parts.append("\n### Setting & Entities Context")
             if envs:
-                env_lines = [
-                    f"  - {e.get('name') or e.get('id')}: {e.get('spatial_layout') or e.get('description') or ''}"
-                    for e in envs
-                    if isinstance(e, dict)
-                ]
+                env_lines: list[str] = []
+                for e in envs:
+                    if not isinstance(e, dict):
+                        continue
+                    e_name = e.get("name") or e.get("id") or "environment"
+                    e_layout = e.get("spatial_layout") or e.get("description") or ""
+                    e_extras: list[str] = []
+                    if e.get("time_of_day"):
+                        e_extras.append(f"time_of_day: {e['time_of_day']}")
+                    props = e.get("persistent_props") or []
+                    if isinstance(props, list) and props:
+                        clean_props = [str(p).strip() for p in props if p and str(p).strip()]
+                        if clean_props:
+                            e_extras.append(f"persistent_props: {', '.join(clean_props)}")
+                    extra_suffix = f" ({'; '.join(e_extras)})" if e_extras else ""
+                    env_lines.append(f"  - {e_name}: {e_layout}{extra_suffix}")
                 if env_lines:
                     parts.append("- **Environments**:\n" + "\n".join(env_lines))
             if objs:
@@ -168,7 +390,7 @@ def build_audio_plan_prompt(
                 if char_names:
                     parts.append(f"- **Characters**: {', '.join(char_names)}")
 
-    # Authoritative voiceover pacing summary (read-only context; never ask LLM to output timestamps)
+    # Authoritative voiceover pacing summary when available; estimated pacing pre-voiceover
     vo_by_scene: dict[int, dict[str, Any]] = {}
     if isinstance(voiceover_data, dict):
         vo_inner = voiceover_data.get("voiceover") if isinstance(voiceover_data.get("voiceover"), dict) else voiceover_data
@@ -178,11 +400,21 @@ def build_audio_plan_prompt(
                 vo_by_scene[int(it["index"])] = it
         total_dur = vo_inner.get("total_duration_seconds") or voiceover_data.get("duration_seconds")
         if total_dur:
-            parts.append(f"\n### Authoritative Voiceover Duration (Read-Only Pacing Context)\n- Total narration duration: {round(float(total_dur), 2)}s (use symbolic anchors only, never output raw timestamps).")
+            parts.append(
+                f"\n### Authoritative Voiceover Duration (Read-Only Pacing Context)\n"
+                f"- Total narration duration: {round(float(total_dur), 2)}s (use symbolic anchors only, never output raw timestamps)."
+            )
+    else:
+        est_total = sum(float(sc.get("est_seconds") or 0.0) for sc in scenes if isinstance(sc, dict))
+        if est_total > 0:
+            parts.append(
+                f"\n### Estimated Pacing Context (Pre-Voiceover)\n"
+                f"- Estimated narration duration: ~{round(est_total, 1)}s (voiceover not yet generated; use symbolic anchors only)."
+            )
 
     parts.append(f"\n### Complete Verbatim Script Narration\n{script_narration.strip()}")
 
-    parts.append("\n### Existing Visual Storyboard (Read-Only — Do NOT Modify)")
+    parts.append("\n### Finalized Visual Storyboard (Read-Only — Do NOT Modify)")
     for sc in scenes:
         if not isinstance(sc, dict):
             continue
@@ -202,15 +434,604 @@ def build_audio_plan_prompt(
                 continue
             b_id = b.get("id")
             b_nar = b.get("narration_text") or ""
-            b_desc = b.get("visual_description") or b.get("visual_purpose") or ""
+            b_desc = (b.get("visual_description") or b.get("visual_purpose") or "").strip()
             b_intent = b.get("visual_intent") or ""
-            parts.append(f"  - Beat `{b_id}` ({b_intent}): \"{b_nar}\" — {b_desc[:180]}")
+            motion_hint = ""
+            motion = b.get("motion")
+            if isinstance(motion, dict) and motion.get("movement"):
+                mv = str(motion.get("movement")).strip()
+                mi = str(motion.get("intensity") or "").strip()
+                motion_hint = f" [camera: {mv}, {mi}]" if mi else f" [camera: {mv}]"
+            parts.append(f"  - Beat `{b_id}` ({b_intent}){motion_hint}: \"{b_nar}\" — {b_desc}")
 
     if user_prompt and user_prompt.strip():
         parts.append(f"\n### User Audio Direction Guidance\n{user_prompt.strip()}")
 
-    parts.append("\nReturn ONLY JSON matching `AudioPlanningLLMOutput` (`audio_intentions`).")
+    parts.append(
+        "\nReturn ONLY JSON matching `AudioPlanningLLMOutput` "
+        "(`music_decision`, `sound_design_decision`, `audio_intentions`)."
+    )
     return "\n".join(parts), prompt_version
+
+
+def _validate_planner_decisions(
+    *,
+    music_decision: AudioMusicDecision,
+    sound_design_decision: AudioSoundDesignDecision,
+    raw_intentions: list[AudioIntention],
+    explicit_sound_design_set: bool,
+    vb_audio_dir: dict[str, Any] | None,
+) -> list[str]:
+    """Validate coherence between explicit planner decisions and emitted audio_intentions."""
+    errors: list[str] = []
+    has_non_silent_music = any(
+        it.asset_type == "music" and it.playback.behavior != "silence" for it in raw_intentions
+    )
+
+    if music_decision == "custom_music" and not has_non_silent_music:
+        errors.append(
+            "music_decision='custom_music' requires at least one non-silence music AudioIntention "
+            "(or choose 'use_video_bible_music' or 'omit_music')."
+        )
+    if music_decision == "omit_music" and has_non_silent_music:
+        errors.append(
+            "music_decision='omit_music' conflicts with explicit music AudioIntention(s) in audio_intentions."
+        )
+    if sound_design_decision == "intentional_silence" and any(
+        it.playback.behavior != "silence" for it in raw_intentions
+    ):
+        errors.append(
+            "sound_design_decision='intentional_silence' cannot include non-silence audio_intentions."
+        )
+
+    # Guard against ambiguous empty `audio_intentions: []` claiming `planned_cues`
+    if sound_design_decision == "planned_cues" and not raw_intentions:
+        vb_wants_music = bool(
+            isinstance(vb_audio_dir, dict)
+            and vb_audio_dir.get("use_background_music", False)
+            and vb_audio_dir.get("music_cues")
+        )
+        if explicit_sound_design_set or vb_wants_music:
+            errors.append(
+                "sound_design_decision='planned_cues' returned an empty audio_intentions list; "
+                "either provide story-motivated audio_intentions or explicitly set "
+                "sound_design_decision to 'music_only' or 'intentional_silence'."
+            )
+
+    return errors
+
+
+def reconcile_storyboard_audio_metadata(
+    *,
+    candidate_output: dict[str, Any],
+    old_intentions: list[AudioIntention],
+    new_intentions: list[AudioIntention],
+    resolved_plan: ResolvedAudioPlan,
+    intentions_changed: bool,
+    is_rollback: bool = False,
+    script_output: dict[str, Any] | None = None,
+    visual_changed: bool = False,
+) -> None:
+    """Canonical server-side reconciliation of storyboard audio planning metadata and hashes.
+
+    Shared across `update_step_content`, `rollback_step`, and `request_audio_regeneration` so
+    planning metadata always truthfully reflects the current authoritative audio plan while:
+    - Preserving historical AI generation telemetry (provider, model, tokens, latency, attempts).
+    - Preserving unchanged AI decisions on no-op, motion-only, remix, and re-resolve operations.
+    - Marking manually edited intentions with `audio_plan_source='manual_edit'` and updating
+      outcome/music/sound-design decisions honestly (using `None` rather than fabricating an
+      inaccurate decision when all intentions are removed without explicit silence).
+    - Clearing obsolete degraded fallback reasons/warnings ONLY when a manual edit actually
+      produces a valid resolved soundtrack or explicit intentional silence, and keeping degraded
+      conditions intact when unresolved active cues or an empty non-silent fallback remain.
+    - Recomputing authoritative `audio_plan_identity_hash` via the canonical hash implementation
+      and preserving unchanged `storyboard_visual_context_hash`.
+    """
+    if not isinstance(candidate_output, dict):
+        return
+
+    meta = dict(candidate_output.get("meta")) if isinstance(candidate_output.get("meta"), dict) else {}
+
+    # Always stamp canonical audio plan identity hash for current authoritative plan
+    meta["audio_plan_identity_hash"] = compute_audio_plan_identity_hash(candidate_output)
+
+    # Preserve unchanged visual context hash; recompute only when visual scenes changed
+    if visual_changed and script_output is not None:
+        meta["storyboard_visual_context_hash"] = compute_storyboard_visual_context_hash(
+            candidate_output,
+            script_output,
+        )
+
+    if is_rollback or not intentions_changed:
+        candidate_output["meta"] = meta
+        return
+
+    # Manual audio intention mutation: preserve historical AI telemetry, mark manual provenance,
+    # and reconcile planning decisions truthfully against the rebuilt authoritative plan.
+    meta["audio_plan_source"] = "manual_edit"
+
+    active_music = [
+        it for it in new_intentions
+        if it.asset_type == "music" and it.playback.behavior != "silence"
+    ]
+    active_non_music = [
+        it for it in new_intentions
+        if it.asset_type in ("ambience", "sfx") and it.playback.behavior != "silence"
+    ]
+    has_active_music = bool(active_music)
+    has_active_non_music = bool(active_non_music)
+    has_active_any = has_active_music or has_active_non_music
+    is_intentional_silence = bool(resolved_plan.intentional_silence)
+    has_unresolved_active = any(
+        item.status not in ("resolved", "omitted_silence")
+        for item in resolved_plan.items
+    )
+
+    prev_outcome = meta.get("audio_plan_outcome")
+    prev_music_decision = meta.get("audio_plan_music_decision")
+    old_music_dump = [it.model_dump(mode="json") for it in old_intentions if it.asset_type == "music"]
+    new_music_dump = [it.model_dump(mode="json") for it in new_intentions if it.asset_type == "music"]
+    music_intentions_unchanged = old_music_dump == new_music_dump
+
+    # 1. Reconcile music decision
+    if is_intentional_silence:
+        meta["audio_plan_music_decision"] = "omit_music"
+    elif has_active_music:
+        if prev_music_decision == "use_video_bible_music" and music_intentions_unchanged:
+            meta["audio_plan_music_decision"] = "use_video_bible_music"
+        else:
+            meta["audio_plan_music_decision"] = "custom_music"
+    elif has_active_non_music:
+        meta["audio_plan_music_decision"] = "omit_music"
+    else:
+        meta["audio_plan_music_decision"] = None
+
+    # 2. Reconcile sound design decision
+    if is_intentional_silence:
+        meta["audio_plan_sound_design_decision"] = "intentional_silence"
+    elif has_active_non_music:
+        meta["audio_plan_sound_design_decision"] = "planned_cues"
+    elif has_active_music:
+        meta["audio_plan_sound_design_decision"] = "music_only"
+    else:
+        meta["audio_plan_sound_design_decision"] = None
+
+    # 3. Reconcile outcome, fallback reason, and obsolete degraded fallback warnings
+    keep_degraded = (
+        prev_outcome == "degraded_fallback"
+        and (has_unresolved_active or (not has_active_any and not is_intentional_silence))
+    )
+
+    if keep_degraded:
+        meta["audio_plan_outcome"] = "degraded_fallback"
+        if not meta.get("audio_plan_fallback_reason"):
+            meta["audio_plan_fallback_reason"] = (
+                "Manual audio edit left unresolved or empty audio plan after degraded AI planning fallback."
+            )
+    else:
+        if is_intentional_silence:
+            meta["audio_plan_outcome"] = "intentional_silence"
+        elif has_active_non_music:
+            meta["audio_plan_outcome"] = "planned"
+        elif has_active_music:
+            meta["audio_plan_outcome"] = "music_only"
+        else:
+            meta["audio_plan_outcome"] = None
+        meta["audio_plan_fallback_reason"] = None
+
+        # Clear obsolete degraded fallback warnings once manual edit genuinely resolved the soundtrack
+        if isinstance(candidate_output.get("warnings"), list):
+            candidate_output["warnings"] = [
+                w for w in candidate_output["warnings"]
+                if not str(w).startswith("[AudioPlan][Degraded]")
+            ]
+
+    candidate_output["meta"] = meta
+
+
+def _build_authorized_resolver(
+    *,
+    audio_catalog: AudioLibraryCatalog | None,
+    allow_auto_discovery: bool,
+    cancellation_check: Callable[[], None] | None,
+    discovery_provider: AudioDiscoveryProvider | None,
+) -> tuple[AudioResolver, list[str]]:
+    """Construct AudioResolver enforcing leased background authorization for automatic discovery."""
+    extra_warnings: list[str] = []
+    if discovery_provider is not None and allow_auto_discovery:
+        return (
+            AudioResolver(
+                catalog=audio_catalog,
+                auto_discovery_enabled=True,
+                discovery_provider=discovery_provider,
+            ),
+            extra_warnings,
+        )
+
+    if allow_auto_discovery and cancellation_check is not None and settings.audio_auto_discovery_enabled:
+        cache_dir = audio_catalog.cache_dir if audio_catalog is not None else None
+        provider, cfg_warn = get_configured_discovery_provider(
+            allow_network_discovery=True,
+            cache_dir=cache_dir,
+        )
+        if cfg_warn:
+            extra_warnings.append(f"[AudioDiscovery][Config] {cfg_warn}")
+        return (
+            AudioResolver(
+                catalog=audio_catalog,
+                auto_discovery_enabled=True,
+                discovery_provider=provider,
+            ),
+            extra_warnings,
+        )
+
+    return (
+        AudioResolver(
+            catalog=audio_catalog,
+            auto_discovery_enabled=False,
+            discovery_provider=None,
+        ),
+        extra_warnings,
+    )
+
+
+def _build_degraded_fallback_result(
+    *,
+    reason: str,
+    vb_audio_dir: dict[str, Any] | None,
+    scenes: list[dict[str, Any]],
+    script_narration: str,
+    previous_resolved_plan: dict[str, Any] | None,
+    force_refresh: bool,
+    audio_catalog: AudioLibraryCatalog | None,
+    prompt_version: str,
+    provider: str,
+    model: str,
+    attempts: int,
+    input_tokens: int,
+    output_tokens: int,
+    reasoning_tokens: int | None,
+    latency_seconds: float,
+    allow_auto_discovery: bool = False,
+    cancellation_check: Callable[[], None] | None = None,
+    discovery_provider: AudioDiscoveryProvider | None = None,
+) -> AudioPlanningExecutionResult:
+    """Build explicit degraded initial-generation fallback using valid Video Bible music cues."""
+    eff_intentions, global_constraints = build_effective_audio_intentions(
+        storyboard_intentions=[],
+        video_bible_audio_direction=vb_audio_dir,
+        allow_video_bible_music_promotion=True,
+    )
+    anchor_errs = validate_audio_intentions(
+        eff_intentions,
+        scenes=scenes,
+        script_narration=script_narration,
+    )
+    if anchor_errs:
+        eff_intentions = []
+
+    resolver, cfg_warnings = _build_authorized_resolver(
+        audio_catalog=audio_catalog,
+        allow_auto_discovery=allow_auto_discovery,
+        cancellation_check=cancellation_check,
+        discovery_provider=discovery_provider,
+    )
+    resolved_plan = resolver.resolve_plan(
+        intentions=eff_intentions,
+        global_constraints=global_constraints,
+        previous_plan=None if force_refresh else previous_resolved_plan,
+        force_refresh=force_refresh,
+        intentional_silence=False,
+        cancellation_check=cancellation_check,
+    )
+    warnings = [
+        f"[AudioPlan][Degraded] Dedicated AI audio planning could not complete ({reason}); "
+        f"preserved finalized visual storyboard and fell back to {len(eff_intentions)} Video Bible music cue(s) "
+        f"({len(resolved_plan.resolved_items)} resolved)."
+    ] + cfg_warnings + list(resolved_plan.warnings)
+
+    return AudioPlanningExecutionResult(
+        effective_intentions=eff_intentions,
+        resolved_plan=resolved_plan,
+        outcome="degraded_fallback",
+        music_decision="use_video_bible_music" if eff_intentions else "omit_music",
+        sound_design_decision="music_only" if eff_intentions else "planned_cues",
+        prompt_version=prompt_version,
+        provider=provider,
+        model=model,
+        attempts=attempts,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        reasoning_tokens=reasoning_tokens,
+        latency_seconds=round(latency_seconds, 4),
+        fallback_reason=reason,
+        warnings=warnings,
+    )
+
+
+def plan_and_resolve_audio_for_storyboard(
+    *,
+    topic: str,
+    script_narration: str,
+    scenes: list[dict[str, Any]],
+    video_bible_data: dict[str, Any] | None,
+    creative_direction_data: dict[str, Any] | None = None,
+    voiceover_data: dict[str, Any] | None = None,
+    previous_resolved_plan: dict[str, Any] | None = None,
+    user_prompt: str | None = None,
+    force_refresh: bool = False,
+    strict_mode: bool = False,
+    cancellation_check: Callable[[], None] | None = None,
+    llm: BaseLLM | None = None,
+    audio_catalog: AudioLibraryCatalog | None = None,
+    allow_auto_discovery: bool = False,
+    discovery_provider: AudioDiscoveryProvider | None = None,
+) -> AudioPlanningExecutionResult:
+    """Single canonical AI audio planning + deterministic local asset resolution orchestrator.
+
+    Used by BOTH:
+    - Initial/revision storyboard generation (`strict_mode=False`, degraded Video Bible fallback
+      on optional planner LLM/validation failure; never triggers visual storyboard retry).
+    - Explicit `POST /videos/{id}/audio/plan/regenerate` (`strict_mode=True`, raises
+      `PipelineError` on failure and preserves the previous valid audio plan).
+
+    `StepExecutionSupersededError` raised by `cancellation_check` ALWAYS propagates loudly in
+    both modes so cancelled, superseded, or lease-expired executions abort cleanly.
+    """
+    if cancellation_check is not None:
+        cancellation_check()
+
+    prompt_text, prompt_version = build_audio_plan_prompt(
+        topic=topic,
+        script_narration=script_narration,
+        scenes=scenes,
+        video_bible_data=video_bible_data,
+        creative_direction_data=creative_direction_data,
+        voiceover_data=voiceover_data,
+        user_prompt=user_prompt,
+    )
+
+    active_llm = llm or get_llm("storyboard")
+    vb_audio_dir = video_bible_data.get("audio_direction") if isinstance(video_bible_data, dict) else None
+
+    total_in_tokens = 0
+    total_out_tokens = 0
+    total_think_tokens: int | None = None
+    total_latency = 0.0
+    attempts = 0
+
+    effective_intentions: list[AudioIntention] = []
+    global_constraints: list[str] = []
+    final_music_decision: AudioMusicDecision = "use_video_bible_music"
+    final_sound_design_decision: AudioSoundDesignDecision = "planned_cues"
+    validation_errors: list[str] = []
+
+    current_prompt = prompt_text
+    for attempt_idx in (1, 2):
+        if cancellation_check is not None:
+            cancellation_check()
+
+        attempts = attempt_idx
+        try:
+            llm_res = active_llm.generate_structured(
+                prompt=current_prompt,
+                response_model=AudioPlanningLLMOutput,
+                task="storyboard",
+            )
+        except StepExecutionSupersededError:
+            raise
+        except LLMError as exc:
+            if strict_mode:
+                raise PipelineError(f"AI audio planning LLM failed (attempt {attempt_idx}): {exc}") from exc
+            return _build_degraded_fallback_result(
+                reason=f"LLM provider error on attempt {attempt_idx}: {exc}",
+                vb_audio_dir=vb_audio_dir,
+                scenes=scenes,
+                script_narration=script_narration,
+                previous_resolved_plan=previous_resolved_plan,
+                force_refresh=force_refresh,
+                audio_catalog=audio_catalog,
+                prompt_version=prompt_version,
+                provider=active_llm.provider_name,
+                model=active_llm.model,
+                attempts=attempts,
+                input_tokens=total_in_tokens,
+                output_tokens=total_out_tokens,
+                reasoning_tokens=total_think_tokens,
+                latency_seconds=total_latency,
+                allow_auto_discovery=allow_auto_discovery,
+                cancellation_check=cancellation_check,
+                discovery_provider=discovery_provider,
+            )
+        except Exception as exc:
+            if strict_mode:
+                raise PipelineError(f"Unexpected AI audio planning error (attempt {attempt_idx}): {exc}") from exc
+            return _build_degraded_fallback_result(
+                reason=f"Unexpected planner error on attempt {attempt_idx}: {exc}",
+                vb_audio_dir=vb_audio_dir,
+                scenes=scenes,
+                script_narration=script_narration,
+                previous_resolved_plan=previous_resolved_plan,
+                force_refresh=force_refresh,
+                audio_catalog=audio_catalog,
+                prompt_version=prompt_version,
+                provider=active_llm.provider_name,
+                model=active_llm.model,
+                attempts=attempts,
+                input_tokens=total_in_tokens,
+                output_tokens=total_out_tokens,
+                reasoning_tokens=total_think_tokens,
+                latency_seconds=total_latency,
+                allow_auto_discovery=allow_auto_discovery,
+                cancellation_check=cancellation_check,
+                discovery_provider=discovery_provider,
+            )
+
+        total_in_tokens += llm_res.input_tokens or 0
+        total_out_tokens += llm_res.output_tokens or 0
+        if llm_res.thinking_tokens is not None:
+            total_think_tokens = (total_think_tokens or 0) + llm_res.thinking_tokens
+        total_latency += float(llm_res.latency_seconds or 0.0)
+
+        out_obj = llm_res.output
+        explicit_sd_set = False
+        if isinstance(out_obj, AudioPlanningLLMOutput):
+            raw_intentions = list(out_obj.audio_intentions or [])
+            final_music_decision = out_obj.music_decision
+            final_sound_design_decision = out_obj.sound_design_decision
+            explicit_sd_set = "sound_design_decision" in out_obj.model_fields_set
+        elif isinstance(out_obj, dict):
+            explicit_sd_set = "sound_design_decision" in out_obj
+            parsed = AudioPlanningLLMOutput.model_validate(out_obj)
+            raw_intentions = list(parsed.audio_intentions or [])
+            final_music_decision = parsed.music_decision
+            final_sound_design_decision = parsed.sound_design_decision
+        else:
+            raw_intentions = []
+            final_music_decision = "use_video_bible_music"
+            final_sound_design_decision = "music_only"
+
+        # MockLLM returns a generic dummy AudioIntention with invalid beat/scene -> normalize cleanly
+        if active_llm.provider_name == "mock":
+            if raw_intentions:
+                cand_eff, _ = build_effective_audio_intentions(
+                    storyboard_intentions=raw_intentions,
+                    video_bible_audio_direction=vb_audio_dir,
+                    allow_video_bible_music_promotion=True,
+                )
+                if validate_audio_intentions(cand_eff, scenes=scenes, script_narration=script_narration):
+                    raw_intentions = []
+            if not raw_intentions:
+                final_sound_design_decision = (
+                    "music_only"
+                    if (isinstance(vb_audio_dir, dict) and vb_audio_dir.get("use_background_music") and vb_audio_dir.get("music_cues"))
+                    else "intentional_silence"
+                )
+                if final_sound_design_decision == "intentional_silence":
+                    final_music_decision = "omit_music"
+                explicit_sd_set = False
+
+        # Infer `custom_music` cleanly if caller returned explicit music intention(s) without changing default field
+        if (
+            final_music_decision == "use_video_bible_music"
+            and any(it.asset_type == "music" and it.playback.behavior != "silence" for it in raw_intentions)
+        ):
+            final_music_decision = "custom_music"
+
+        # Infer `intentional_silence` cleanly when every explicit intention is behavior='silence'
+        if raw_intentions and all(it.playback.behavior == "silence" for it in raw_intentions):
+            final_sound_design_decision = "intentional_silence"
+            final_music_decision = "omit_music"
+
+        decision_errors = _validate_planner_decisions(
+            music_decision=final_music_decision,
+            sound_design_decision=final_sound_design_decision,
+            raw_intentions=raw_intentions,
+            explicit_sound_design_set=explicit_sd_set,
+            vb_audio_dir=vb_audio_dir,
+        )
+
+        allow_vb_music = (
+            final_music_decision == "use_video_bible_music"
+            and final_sound_design_decision != "intentional_silence"
+        )
+        effective_intentions, global_constraints = build_effective_audio_intentions(
+            storyboard_intentions=raw_intentions,
+            video_bible_audio_direction=vb_audio_dir,
+            allow_video_bible_music_promotion=allow_vb_music,
+        )
+        anchor_errors = validate_audio_intentions(
+            effective_intentions,
+            scenes=scenes,
+            script_narration=script_narration,
+        )
+        validation_errors = decision_errors + anchor_errors
+        if not validation_errors:
+            break
+
+        if attempt_idx == 1:
+            current_prompt = (
+                f"{prompt_text}\n\n"
+                "[IMPORTANT VALIDATION FEEDBACK: Your previous audio plan failed validation:\n"
+                + "\n".join(f"- {err}" for err in validation_errors)
+                + "\nPlease regenerate ONLY `AudioPlanningLLMOutput` (`music_decision`, "
+                "`sound_design_decision`, `audio_intentions`) fixing every validation error above, "
+                "using ONLY valid existing scene indices, beat IDs, and verbatim narration phrases.]"
+            )
+
+    if validation_errors:
+        err_summary = "; ".join(validation_errors)
+        if strict_mode:
+            raise PipelineError(
+                f"AI audio planning produced invalid audio intention(s) after retry: {err_summary}"
+            )
+        return _build_degraded_fallback_result(
+            reason=f"Validation failed after {attempts} attempts: {err_summary}",
+            vb_audio_dir=vb_audio_dir,
+            scenes=scenes,
+            script_narration=script_narration,
+            previous_resolved_plan=previous_resolved_plan,
+            force_refresh=force_refresh,
+            audio_catalog=audio_catalog,
+            prompt_version=prompt_version,
+            provider=active_llm.provider_name,
+            model=active_llm.model,
+            attempts=attempts,
+            input_tokens=total_in_tokens,
+            output_tokens=total_out_tokens,
+            reasoning_tokens=total_think_tokens,
+            latency_seconds=total_latency,
+            allow_auto_discovery=allow_auto_discovery,
+            cancellation_check=cancellation_check,
+            discovery_provider=discovery_provider,
+        )
+
+    if cancellation_check is not None:
+        cancellation_check()
+
+    # Deterministic local-first asset resolution (automatic discovery strictly gated on worker authorization)
+    explicit_silence_flag = final_sound_design_decision == "intentional_silence"
+    resolver, cfg_warnings = _build_authorized_resolver(
+        audio_catalog=audio_catalog,
+        allow_auto_discovery=allow_auto_discovery,
+        cancellation_check=cancellation_check,
+        discovery_provider=discovery_provider,
+    )
+    resolved_plan = resolver.resolve_plan(
+        intentions=effective_intentions,
+        global_constraints=global_constraints,
+        previous_plan=None if force_refresh else previous_resolved_plan,
+        force_refresh=force_refresh,
+        intentional_silence=explicit_silence_flag,
+        cancellation_check=cancellation_check,
+    )
+
+    is_intentional_silence = bool(resolved_plan.intentional_silence)
+
+    if is_intentional_silence:
+        outcome: AudioPlanOutcome = "intentional_silence"
+    elif final_sound_design_decision == "music_only":
+        outcome = "music_only"
+    else:
+        outcome = "planned"
+
+    return AudioPlanningExecutionResult(
+        effective_intentions=effective_intentions,
+        resolved_plan=resolved_plan,
+        outcome=outcome,
+        music_decision=final_music_decision,
+        sound_design_decision=final_sound_design_decision,
+        prompt_version=prompt_version,
+        provider=active_llm.provider_name,
+        model=active_llm.model,
+        attempts=attempts,
+        input_tokens=total_in_tokens,
+        output_tokens=total_out_tokens,
+        reasoning_tokens=total_think_tokens,
+        latency_seconds=round(total_latency, 4),
+        fallback_reason=None,
+        warnings=cfg_warnings + list(resolved_plan.warnings),
+    )
 
 
 def generate_audio_plan_only(
@@ -221,11 +1042,12 @@ def generate_audio_plan_only(
     pending_request: dict[str, Any],
     llm: BaseLLM | None = None,
     audio_catalog: AudioLibraryCatalog | None = None,
+    discovery_provider: AudioDiscoveryProvider | None = None,
 ) -> dict[str, Any]:
-    """Execute AI audio-only planning regeneration while keeping all visual storyboard data immutable.
+    """Execute explicit AI audio-only planning regeneration while keeping visual storyboard immutable.
 
-    Uses bounded validation + 1 retry (max 2 LLM attempts). Raises PipelineError on invalid
-    or failed generation so the caller/queue worker preserves the previous storyboard safely.
+    Delegates to canonical `plan_and_resolve_audio_for_storyboard(..., strict_mode=True)` so
+    failures raise `PipelineError` cleanly and preserve the previous valid audio plan.
     """
     if not isinstance(step.output, dict):
         raise PipelineError("Cannot regenerate audio plan: existing storyboard output is missing.")
@@ -242,7 +1064,6 @@ def generate_audio_plan_only(
     if not isinstance(existing_scenes, list) or not existing_scenes:
         raise PipelineError("Cannot regenerate audio plan: existing storyboard has no scenes.")
 
-    # Resolve upstream read-only context from prev or video.steps
     def _step_out(name: str) -> dict[str, Any] | None:
         if isinstance(prev, dict) and isinstance(prev.get(name), dict):
             return prev[name]
@@ -279,107 +1100,39 @@ def generate_audio_plan_only(
 
     current_audio_dir_hash = compute_audio_direction_hash(vb_out)
     current_visual_ctx_hash = compute_storyboard_visual_context_hash(existing_output, script_out)
+    from app.styles.registry import canonical_snapshot_hash
 
-    prompt_text, prompt_version = build_audio_plan_prompt(
+    initial_style_id = getattr(video, "visual_style_id", None)
+    initial_snapshot_hash = canonical_snapshot_hash(getattr(video, "visual_style_snapshot", None))
+
+    prev_resolved_plan = (
+        sb_existing.get("resolved_audio_plan")
+        if isinstance(sb_existing, dict)
+        else None
+    )
+
+    has_worker_lease = bool(getattr(step, "_job_id", None) and getattr(step, "_lease_token", None))
+    plan_res = plan_and_resolve_audio_for_storyboard(
         topic=str(getattr(video, "topic", "") or ""),
         script_narration=script_narration,
         scenes=existing_scenes,
         video_bible_data=vb_data,
         creative_direction_data=cd_data,
         voiceover_data=vo_out,
+        previous_resolved_plan=prev_resolved_plan,
         user_prompt=user_prompt,
-    )
-
-    active_llm = llm or get_llm("storyboard")
-
-    vb_audio_dir = vb_data.get("audio_direction") if isinstance(vb_data, dict) else None
-
-    total_in_tokens = 0
-    total_out_tokens = 0
-    total_think_tokens: int | None = None
-    total_latency = 0.0
-    attempts = 0
-    effective_intentions: list[AudioIntention] = []
-    global_constraints: list[str] = []
-    validation_errors: list[str] = []
-
-    current_prompt = prompt_text
-    for attempt_idx in (1, 2):
-        attempts = attempt_idx
-        try:
-            llm_res = active_llm.generate_structured(
-                prompt=current_prompt,
-                response_model=AudioPlanningLLMOutput,
-                task="storyboard",
-            )
-        except LLMError as exc:
-            raise PipelineError(f"AI audio planning LLM failed (attempt {attempt_idx}): {exc}") from exc
-
-        total_in_tokens += llm_res.input_tokens or 0
-        total_out_tokens += llm_res.output_tokens or 0
-        if llm_res.thinking_tokens is not None:
-            total_think_tokens = (total_think_tokens or 0) + llm_res.thinking_tokens
-        total_latency += float(llm_res.latency_seconds or 0.0)
-
-        out_obj = llm_res.output
-        if isinstance(out_obj, AudioPlanningLLMOutput):
-            raw_intentions = list(out_obj.audio_intentions or [])
-        elif isinstance(out_obj, dict):
-            parsed = AudioPlanningLLMOutput.model_validate(out_obj)
-            raw_intentions = list(parsed.audio_intentions or [])
-        else:
-            raw_intentions = []
-
-        # MockLLM returns a generic dummy AudioIntention with invalid beat/scene -> normalize cleanly
-        if active_llm.provider_name == "mock" and raw_intentions:
-            # Keep deterministic valid mock intention only if valid; otherwise fallback cleanly to []
-            cand_eff, cand_cons = build_effective_audio_intentions(
-                storyboard_intentions=raw_intentions,
-                video_bible_audio_direction=vb_audio_dir,
-            )
-            if validate_audio_intentions(cand_eff, scenes=existing_scenes, script_narration=script_narration):
-                raw_intentions = []
-
-        effective_intentions, global_constraints = build_effective_audio_intentions(
-            storyboard_intentions=raw_intentions,
-            video_bible_audio_direction=vb_audio_dir,
-        )
-        validation_errors = validate_audio_intentions(
-            effective_intentions,
-            scenes=existing_scenes,
-            script_narration=script_narration,
-        )
-        if not validation_errors:
-            break
-
-        if attempt_idx == 1:
-            current_prompt = (
-                f"{prompt_text}\n\n"
-                "[IMPORTANT VALIDATION FEEDBACK: Your previous audio_intentions failed validation:\n"
-                + "\n".join(f"- {err}" for err in validation_errors)
-                + "\nPlease regenerate ONLY `audio_intentions` fixing every validation error above, "
-                "using ONLY valid existing scene indices, beat IDs, and verbatim narration phrases. "
-                "An empty list `[]` is valid.]"
-            )
-
-    if validation_errors:
-        raise PipelineError(
-            "AI audio planning produced invalid audio intention(s) after retry: "
-            + "; ".join(validation_errors)
-        )
-
-    # Resolve locally via canonical AudioResolver, deterministically reusing valid unchanged selections
-    prev_resolved_plan = (
-        sb_existing.get("resolved_audio_plan")
-        if isinstance(sb_existing, dict)
-        else None
-    )
-    resolver = AudioResolver(catalog=audio_catalog)
-    resolved_plan = resolver.resolve_plan(
-        intentions=effective_intentions,
-        global_constraints=global_constraints,
-        previous_plan=None if force_refresh else prev_resolved_plan,
         force_refresh=force_refresh,
+        strict_mode=True,
+        cancellation_check=lambda: check_step_execution_active(
+            video=video,
+            step=step,
+            initial_style_id=initial_style_id,
+            initial_snapshot_hash=initial_snapshot_hash,
+        ),
+        llm=llm,
+        audio_catalog=audio_catalog,
+        allow_auto_discovery=has_worker_lease,
+        discovery_provider=discovery_provider,
     )
 
     # Mutate ONLY audio_intentions & resolved_audio_plan on a deep copy; ALL visual fields remain identical!
@@ -389,8 +1142,8 @@ def generate_audio_plan_only(
         if isinstance(merged_output.get("storyboard"), dict)
         else merged_output
     )
-    merged_sb["audio_intentions"] = [it.model_dump(mode="json") for it in effective_intentions]
-    merged_sb["resolved_audio_plan"] = resolved_plan.model_dump(mode="json")
+    merged_sb["audio_intentions"] = [it.model_dump(mode="json") for it in plan_res.effective_intentions]
+    merged_sb["resolved_audio_plan"] = plan_res.resolved_plan.model_dump(mode="json")
     if isinstance(vb_data, dict):
         merged_sb["video_bible"] = copy.deepcopy(vb_data)
 
@@ -400,18 +1153,23 @@ def generate_audio_plan_only(
     prev_meta.update(
         {
             "audio_plan_only": True,
+            "audio_plan_source": "ai_planner",
             "audio_direction_stale": False,
             "audio_direction_hash": current_audio_dir_hash,
             "storyboard_visual_context_hash": current_visual_ctx_hash,
             "audio_plan_identity_hash": audio_plan_identity_hash,
-            "audio_plan_prompt_version": prompt_version,
-            "audio_plan_provider": active_llm.provider_name,
-            "audio_plan_model": active_llm.model,
-            "audio_plan_input_tokens": total_in_tokens,
-            "audio_plan_output_tokens": total_out_tokens,
-            "audio_plan_reasoning_tokens": total_think_tokens,
-            "audio_plan_latency_seconds": round(total_latency, 4),
-            "audio_plan_attempts": attempts,
+            "audio_plan_outcome": plan_res.outcome,
+            "audio_plan_music_decision": plan_res.music_decision,
+            "audio_plan_sound_design_decision": plan_res.sound_design_decision,
+            "audio_plan_fallback_reason": plan_res.fallback_reason,
+            "audio_plan_prompt_version": plan_res.prompt_version,
+            "audio_plan_provider": plan_res.provider,
+            "audio_plan_model": plan_res.model,
+            "audio_plan_input_tokens": plan_res.input_tokens,
+            "audio_plan_output_tokens": plan_res.output_tokens,
+            "audio_plan_reasoning_tokens": plan_res.reasoning_tokens,
+            "audio_plan_latency_seconds": plan_res.latency_seconds,
+            "audio_plan_attempts": plan_res.attempts,
             "audio_plan_force_refresh": force_refresh,
             "audio_plan_change_summary": change_summary,
         }
@@ -419,6 +1177,5 @@ def generate_audio_plan_only(
     merged_output["meta"] = prev_meta
 
     prev_warnings = [w for w in (merged_output.get("warnings") or []) if not str(w).startswith("[AudioPlan]")]
-    merged_output["warnings"] = prev_warnings + list(resolved_plan.warnings)
+    merged_output["warnings"] = prev_warnings + list(plan_res.warnings)
     return merged_output
-

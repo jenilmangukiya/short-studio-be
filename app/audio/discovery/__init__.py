@@ -1,0 +1,67 @@
+"""Local-first automatic audio discovery package (Phase 3H.2 — Wikimedia Commons CC0-1.0)."""
+
+from app.audio.discovery.http_client import (
+    DiscoveryBudgetExceededError,
+    DiscoveryHttpError,
+    DiscoveryRateLimitError,
+    DiscoveryTimeoutOrOutageError,
+    SafeDiscoveryHttpClient,
+    UnsafeDiscoveryUrlError,
+    is_public_ip,
+    parse_retry_after_seconds,
+    validate_https_url,
+)
+from app.audio.discovery.registry import get_configured_discovery_provider
+from app.audio.discovery.types import (
+    DISCOVERY_POLICY_VERSION,
+    DiscoveryAttemptResult,
+    DiscoveryBudget,
+    DiscoveryOutcomeStatus,
+    DiscoverySessionTracker,
+    ExternalAudioCandidate,
+    FileBackedNegativeCache,
+    SharedProviderRateState,
+)
+from app.audio.discovery.wikimedia import (
+    WIKIMEDIA_ALLOWED_HOSTS,
+    WIKIMEDIA_API_URL,
+    WIKIMEDIA_PROVIDER_NAME,
+    WikimediaCommonsDiscoveryProvider,
+    build_wikimedia_queries,
+    extract_factual_candidate_metadata,
+    is_canonical_cc0_license_url,
+    parse_wikimedia_search_response,
+    validate_operator_user_agent,
+    verify_wikimedia_cc0_license,
+)
+
+__all__ = [
+    "DISCOVERY_POLICY_VERSION",
+    "DiscoveryAttemptResult",
+    "DiscoveryBudget",
+    "DiscoveryBudgetExceededError",
+    "DiscoveryHttpError",
+    "DiscoveryOutcomeStatus",
+    "DiscoveryRateLimitError",
+    "DiscoverySessionTracker",
+    "DiscoveryTimeoutOrOutageError",
+    "ExternalAudioCandidate",
+    "FileBackedNegativeCache",
+    "SafeDiscoveryHttpClient",
+    "SharedProviderRateState",
+    "UnsafeDiscoveryUrlError",
+    "WIKIMEDIA_ALLOWED_HOSTS",
+    "WIKIMEDIA_API_URL",
+    "WIKIMEDIA_PROVIDER_NAME",
+    "WikimediaCommonsDiscoveryProvider",
+    "build_wikimedia_queries",
+    "extract_factual_candidate_metadata",
+    "get_configured_discovery_provider",
+    "is_canonical_cc0_license_url",
+    "is_public_ip",
+    "parse_retry_after_seconds",
+    "parse_wikimedia_search_response",
+    "validate_https_url",
+    "validate_operator_user_agent",
+    "verify_wikimedia_cc0_license",
+]

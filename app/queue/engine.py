@@ -371,6 +371,7 @@ def complete_job(
     )
 
     job.status = "completed"
+    job.error = None
     job.finished_at = now
     job.lease_token = None
     job.lease_expires_at = None

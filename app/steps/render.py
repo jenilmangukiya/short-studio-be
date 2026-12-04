@@ -544,6 +544,8 @@ def _prepare_render_soundtrack(
             continuous_audio_abs,
             {
                 "status": "narration_only",
+                "outcome_code": exec_tl.outcome_code,
+                "outcome_summary": exec_tl.outcome_summary,
                 "planned_count": 0,
                 "resolved_count": 0,
                 "processed_count": 0,
@@ -574,6 +576,8 @@ def _prepare_render_soundtrack(
             continuous_audio_abs,
             {
                 "status": "fallback_narration_only",
+                "outcome_code": exec_tl.outcome_code,
+                "outcome_summary": exec_tl.outcome_summary,
                 "planned_count": 0,
                 "resolved_count": 0,
                 "processed_count": 0,
@@ -589,8 +593,9 @@ def _prepare_render_soundtrack(
     plan_items_by_id = {it.intention.intention_id: it for it in plan.items}
 
     if not plan.items:
+        empty_status: Any = "intentionally_silent" if plan.intentional_silence else "narration_only"
         exec_tl = build_non_mixed_executed_timeline(
-            status="narration_only",
+            status=empty_status,
             narration_duration_seconds=continuous_duration,
             output_video_duration_seconds=expected_video_duration,
             planned_count=0,
@@ -600,7 +605,9 @@ def _prepare_render_soundtrack(
         return (
             continuous_audio_abs,
             {
-                "status": "narration_only",
+                "status": empty_status,
+                "outcome_code": exec_tl.outcome_code,
+                "outcome_summary": exec_tl.outcome_summary,
                 "planned_count": 0,
                 "resolved_count": 0,
                 "processed_count": 0,
@@ -613,7 +620,7 @@ def _prepare_render_soundtrack(
             False,
         )
 
-    all_silent = all(it.status == "omitted_silence" for it in plan.items)
+    all_silent = bool(plan.intentional_silence) or all(it.status == "omitted_silence" for it in plan.items)
     if all_silent or not plan.resolved_items:
         status: Any = "intentionally_silent" if all_silent else "narration_only"
         omissions = [
@@ -640,6 +647,8 @@ def _prepare_render_soundtrack(
             continuous_audio_abs,
             {
                 "status": status,
+                "outcome_code": exec_tl.outcome_code,
+                "outcome_summary": exec_tl.outcome_summary,
                 "planned_count": len(plan.items),
                 "resolved_count": 0,
                 "processed_count": 0,
@@ -704,6 +713,8 @@ def _prepare_render_soundtrack(
                 continuous_audio_abs,
                 {
                     "status": tl_status,
+                    "outcome_code": exec_tl.outcome_code,
+                    "outcome_summary": exec_tl.outcome_summary,
                     "planned_count": len(plan.items),
                     "resolved_count": len(plan.resolved_items),
                     "processed_count": 0,
@@ -736,6 +747,8 @@ def _prepare_render_soundtrack(
                     continuous_audio_abs,
                     {
                         "status": "narration_only",
+                        "outcome_code": exec_tl.outcome_code,
+                        "outcome_summary": exec_tl.outcome_summary,
                         "planned_count": len(plan.items),
                         "resolved_count": len(plan.resolved_items),
                         "processed_count": 0,
@@ -793,6 +806,8 @@ def _prepare_render_soundtrack(
             continuous_audio_abs,
             {
                 "status": "fallback_narration_only",
+                "outcome_code": exec_tl.outcome_code,
+                "outcome_summary": exec_tl.outcome_summary,
                 "planned_count": len(plan.items),
                 "resolved_count": len(plan.resolved_items),
                 "processed_count": 0,

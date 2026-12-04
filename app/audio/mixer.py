@@ -53,7 +53,90 @@ from app.audio.processor import (
 logger = logging.getLogger(__name__)
 
 MixStatus = Literal["mixed", "narration_only", "intentionally_silent", "fallback_narration_only"]
+AudioOutcomeCode = Literal[
+    "mixed_soundtrack",
+    "partial_audio_resolution",
+    "intentional_narration_only",
+    "no_audio_plan",
+    "unresolved_requested_audio",
+    "timeline_or_processing_omitted",
+    "mixing_failure_fallback",
+]
 LevelMetricKind = Literal["processed_lufs", "processed_rms", "processed_peak_est"]
+
+
+def classify_audio_mix_outcome(
+    *,
+    status: MixStatus,
+    planned_count: int,
+    resolved_count: int,
+    mixed_count: int,
+    omitted_count: int = 0,
+    omitted_reason_codes: list[str] | None = None,
+    fallback_used: bool = False,
+    fallback_reason: str | None = None,
+) -> tuple[AudioOutcomeCode, str]:
+    """Classify a render/remux audio mix outcome into an explicit canonical diagnostic code.
+
+    Clearly separates intentional silence and absent plans from unresolved requested audio,
+    partial resolution, timeline/processing omissions, and actual mixing failures.
+    """
+    if fallback_used or status == "fallback_narration_only":
+        detail = f": {fallback_reason}" if fallback_reason else ""
+        return (
+            "mixing_failure_fallback",
+            f"Optional soundtrack mixing failed and fell back to narration-only{detail}.",
+        )
+
+    if status == "intentionally_silent":
+        return (
+            "intentional_narration_only",
+            "Intentional narration-only soundtrack (all planned audio intentions specify silence).",
+        )
+
+    silent_omissions = sum(
+        1
+        for rc in (omitted_reason_codes or [])
+        if str(rc or "").strip() == "intentionally_silent"
+    )
+    non_silent_omissions = sum(
+        1
+        for rc in (omitted_reason_codes or [])
+        if str(rc or "").strip() != "intentionally_silent"
+    )
+    if omitted_reason_codes is None:
+        non_silent_omissions = max(0, int(omitted_count))
+
+    if status == "mixed" and mixed_count > 0:
+        planned_non_silent = max(0, int(planned_count) - silent_omissions)
+        unresolved_non_silent = max(0, planned_non_silent - int(resolved_count))
+        if non_silent_omissions > 0 or unresolved_non_silent > 0:
+            return (
+                "partial_audio_resolution",
+                f"Mixed {mixed_count} audio placement(s) ({resolved_count}/{planned_non_silent} non-silent intentions resolved; "
+                f"{max(non_silent_omissions, unresolved_non_silent)} omitted/unresolved).",
+            )
+        return (
+            "mixed_soundtrack",
+            f"Mixed {mixed_count} audio placement(s) across {resolved_count}/{planned_non_silent} planned non-silent intentions.",
+        )
+
+    if planned_count <= 0:
+        return (
+            "no_audio_plan",
+            "No audio intentions or resolved audio plan were provided; rendered narration-only.",
+        )
+
+    if resolved_count <= 0:
+        return (
+            "unresolved_requested_audio",
+            f"{planned_count} audio intention(s) were planned, but 0 resolved to eligible local recordings; rendered narration-only.",
+        )
+
+    return (
+        "timeline_or_processing_omitted",
+        f"{resolved_count}/{planned_count} audio intention(s) resolved, but all were omitted during timeline resolution or audio processing; rendered narration-only.",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -217,6 +300,8 @@ class ExecutedAudioTimeline(BaseModel):
 
     schema_version: int = 1
     status: MixStatus
+    outcome_code: AudioOutcomeCode | None = None
+    outcome_summary: str | None = None
     narration_duration_seconds: float = Field(ge=0.0)
     output_video_duration_seconds: float = Field(ge=0.0)
     planned_count: int = Field(default=0, ge=0)
@@ -320,8 +405,21 @@ def build_executed_audio_timeline(
 
     mixed_count = sum(1 for p in placements if p.status == "mixed")
     omitted_count = sum(1 for p in placements if p.status == "omitted")
+    omitted_codes = [p.omission_reason_code or "" for p in placements if p.status == "omitted"]
+    outcome_code, outcome_summary = classify_audio_mix_outcome(
+        status=status,
+        planned_count=max(0, int(planned_count)),
+        resolved_count=max(0, int(resolved_count)),
+        mixed_count=mixed_count,
+        omitted_count=omitted_count,
+        omitted_reason_codes=omitted_codes,
+        fallback_used=fallback_used,
+        fallback_reason=fallback_reason,
+    )
     return ExecutedAudioTimeline(
         status=status,
+        outcome_code=outcome_code,
+        outcome_summary=outcome_summary,
         narration_duration_seconds=round(float(narration_duration_seconds), 4),
         output_video_duration_seconds=round(float(output_video_duration_seconds), 4),
         planned_count=max(0, int(planned_count)),
@@ -382,8 +480,21 @@ def build_non_mixed_executed_timeline(
             )
         )
     placements.sort(key=lambda p: p.placement_id)
+    omitted_codes = [p.omission_reason_code or "" for p in placements if p.status == "omitted"]
+    outcome_code, outcome_summary = classify_audio_mix_outcome(
+        status=status,
+        planned_count=max(0, int(planned_count)),
+        resolved_count=max(0, int(resolved_count)),
+        mixed_count=0,
+        omitted_count=len(placements),
+        omitted_reason_codes=omitted_codes,
+        fallback_used=fallback_used,
+        fallback_reason=fallback_reason,
+    )
     return ExecutedAudioTimeline(
         status=status,
+        outcome_code=outcome_code,
+        outcome_summary=outcome_summary,
         narration_duration_seconds=round(float(narration_duration_seconds), 4),
         output_video_duration_seconds=round(float(output_video_duration_seconds), 4),
         planned_count=max(0, int(planned_count)),
@@ -408,6 +519,8 @@ class AudioMixResult(BaseModel):
 
     schema_version: int = 1
     status: MixStatus
+    outcome_code: AudioOutcomeCode | None = None
+    outcome_summary: str | None = None
     narration_duration_seconds: float = Field(gt=0.0)
     output_video_duration_seconds: float = Field(gt=0.0)
     output_total_samples: int = Field(gt=0)
@@ -744,6 +857,8 @@ class AudioMixer:
             )
             return AudioMixResult(
                 status=status,
+                outcome_code=exec_tl.outcome_code,
+                outcome_summary=exec_tl.outcome_summary,
                 narration_duration_seconds=processing_result.narration_duration_seconds,
                 output_video_duration_seconds=processing_result.output_video_duration_seconds,
                 output_total_samples=output_total_samples,
@@ -862,6 +977,11 @@ class AudioMixer:
                     post_duck_meas = measure_stereo_audio(
                         ducked_stem, target_sample_rate=sr, timeout_seconds=cfg.ffmpeg_timeout_seconds
                     )
+                    if post_duck_meas.sample_count != output_total_samples:
+                        raise RuntimeError(
+                            f"Post-ducking music bus sample count mismatch "
+                            f"(expected={output_total_samples}, actual={post_duck_meas.sample_count})."
+                        )
                 elif bus == "ambience" and cfg.ducking_enabled:
                     ducked_stem = mix_ws / "bus_ambience_ducked.wav"
                     self._apply_sidechain_ducking(
@@ -878,6 +998,11 @@ class AudioMixer:
                     post_duck_meas = measure_stereo_audio(
                         ducked_stem, target_sample_rate=sr, timeout_seconds=cfg.ffmpeg_timeout_seconds
                     )
+                    if post_duck_meas.sample_count != output_total_samples:
+                        raise RuntimeError(
+                            f"Post-ducking ambience bus sample count mismatch "
+                            f"(expected={output_total_samples}, actual={post_duck_meas.sample_count})."
+                        )
                 elif bus == "sfx" and len(bus_contribs) > 1 and bus_max_overlap["sfx"] > 1:
                     # Transparent zero-latency peak safety ONLY when multiple SFX overlap simultaneously
                     safe_sfx_stem = mix_ws / "bus_sfx_headroom.wav"
@@ -983,6 +1108,8 @@ class AudioMixer:
             dur_err = final_pcm_meas.sample_count - output_total_samples
             return AudioMixResult(
                 status="mixed",
+                outcome_code=exec_tl.outcome_code,
+                outcome_summary=exec_tl.outcome_summary,
                 narration_duration_seconds=processing_result.narration_duration_seconds,
                 output_video_duration_seconds=processing_result.output_video_duration_seconds,
                 output_total_samples=output_total_samples,
@@ -1220,10 +1347,19 @@ class AudioMixer:
         attack_ms: float,
         release_ms: float,
     ) -> None:
-        """Apply smooth zero-latency RMS narration-driven sidechain ducking to a bed bus."""
+        """Apply smooth zero-latency RMS narration-driven sidechain ducking to a bed bus.
+
+        Pads both inputs with a deterministic 3-second trailing buffer and runs the complex
+        filtergraph single-threaded (`-filter_complex_threads 1`) before trimming to exact
+        `output_total_samples`, preventing FFmpeg 8.0 two-input `sidechaincompress` early EOF
+        truncation while preserving the exact ducking curve and fade-out audio tail.
+        """
         knee = self.config.duck_knee
+        pad_total_samples = int(output_total_samples) + (3 * int(self.config.sample_rate))
         fg = (
-            f"[0:a][1:a]sidechaincompress="
+            f"[0:a]apad=whole_len={pad_total_samples},asetpts=PTS-STARTPTS[bed_pad];"
+            f"[1:a]apad=whole_len={pad_total_samples},asetpts=PTS-STARTPTS[sc_pad];"
+            f"[bed_pad][sc_pad]sidechaincompress="
             f"threshold={threshold:.5f}:ratio={ratio:.2f}:"
             f"attack={attack_ms:.1f}:release={release_ms:.1f}:"
             f"makeup=1:knee={knee:.2f}:detection=rms:link=average,"
@@ -1232,6 +1368,7 @@ class AudioMixer:
         self._run_ffmpeg(
             [
                 "ffmpeg", "-y", "-v", "error",
+                "-filter_complex_threads", "1",
                 "-i", str(bed_path),
                 "-i", str(sidechain_narration_path),
                 "-filter_complex", fg,

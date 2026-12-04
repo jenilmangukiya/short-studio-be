@@ -439,8 +439,10 @@ class ResolvedAudioPlan(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     schema_version: int = 1
-    resolution_mode: Literal["local_only", "local_first_no_provider"] = "local_only"
+    resolution_mode: Literal["local_only", "local_first_no_provider", "local_first_auto_discovery"] = "local_only"
     auto_discovery_enabled: bool = False
+    discovery_provider: str | None = None
+    intentional_silence: bool = False
     resolved_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     context_constraints: list[str] = Field(default_factory=list)
     items: list[ResolvedAudioItem] = Field(default_factory=list)
@@ -634,19 +636,134 @@ def validate_audio_intentions(
     return errors
 
 
+_MUSIC_PROSE_NON_IDENTITY_TOKENS: frozenset[str] = frozenset({
+    "story", "stories", "account", "narrative", "narration", "voiceover",
+    "video", "scene", "scenes", "beat", "beats", "section", "chapter",
+    "opening", "middle", "ending", "resolution", "rescue", "survival",
+    "journey", "expedition", "viewer", "viewers", "audience", "throughout",
+    "entire", "overall", "gradual", "gradually", "lift", "shift", "shifts",
+    "progression", "pacing", "pace", "pac", "measure", "measur", "measured",
+    "support", "supports", "supporting", "overpower", "overpowering",
+    "compete", "competing", "leave", "leaving", "space", "brief", "moment",
+    "moments", "hard", "won", "tone", "tones", "score", "underscore",
+    "soundtrack", "piece", "composition", "music", "musical", "character",
+    "characteristics", "texture", "textures", "feel", "feeling", "style",
+})
+
+
+def _partition_music_characteristics(
+    characteristics: list[str],
+) -> tuple[list[str], list[str]]:
+    """Separate concise positive musical characteristics from negative restrictions.
+
+    - Negative requirements (e.g. 'No vocals', 'without percussion') are converted
+      into explicit context constraints ('no_vocal', 'no_percussion') rather than
+      positive identity_tags.
+    - Concise 1-2 word musical tags (e.g. 'ambient', 'drone', 'solo cello') are
+      preserved cleanly.
+    - Verbose multi-word prose sentences have narrative filler stripped so prose
+      never inflates positive search tags, while preserving meaningful musical
+      characteristics (e.g. 'minimal', 'sustain', 'string', 'low', 'ambient', 'slow', 'gentle').
+    """
+    from app.audio.catalog import _normalize_token, split_positive_and_negated_terms
+
+    pos_tags: list[str] = []
+    pos_seen: set[str] = set()
+    neg_constraints: list[str] = []
+    neg_seen: set[str] = set()
+
+    for raw_item in characteristics or []:
+        text = str(raw_item or "").strip()
+        if not text:
+            continue
+        pos_tokens, neg_tokens = split_positive_and_negated_terms(
+            text,
+            preserve_tokens={"ambient"},
+            strip_media_filler=True,
+        )
+        # Preserve explicit negative constraints (canonicalized once per normalized stem as 'no_<stem>')
+        for nt in sorted(neg_tokens):
+            stem = _normalize_token(nt)
+            if len(stem) >= 3 and stem not in _MUSIC_PROSE_NON_IDENTITY_TOKENS:
+                c = f"no_{stem}"
+                if c not in neg_seen:
+                    neg_seen.add(c)
+                    neg_constraints.append(c)
+
+        if not pos_tokens:
+            continue
+
+        # Keep short clean tags (1-2 words with no negation) as concise tags;
+        # decompose verbose descriptive prose into concise non-narrative musical tokens.
+        word_count = len(re.findall(r"[A-Za-z0-9]+", text))
+        if word_count <= 2 and not neg_tokens:
+            clean = text.strip()
+            key = clean.lower()
+            if key not in pos_seen and key not in _MUSIC_PROSE_NON_IDENTITY_TOKENS:
+                pos_seen.add(key)
+                pos_tags.append(clean)
+        else:
+            for pt in pos_tokens:
+                if pt in _MUSIC_PROSE_NON_IDENTITY_TOKENS:
+                    continue
+                if pt not in pos_seen:
+                    pos_seen.add(pt)
+                    pos_tags.append(pt)
+
+    return pos_tags, neg_constraints
+
+
+_FULL_VIDEO_MUSIC_SECTIONS: frozenset[str] = frozenset({
+    "entire_video",
+    "entire",
+    "overall",
+    "full_video",
+    "full",
+    "main",
+    "all",
+})
+
+
+def _select_promotable_video_bible_music_cue(
+    music_cues: list[MusicCueDirection],
+) -> MusicCueDirection | None:
+    """Select at most ONE Video Bible music cue when promoting to an `entire_video` fallback bed.
+
+    Prevents multiple section-specific Video Bible music cues (e.g., 'opening', 'climax',
+    'resolution') from being silently stacked simultaneously across the entire video.
+    Section-specific music progressions should be emitted by the audio planner using
+    `music_decision='custom_music'` with explicit `narrative_section` anchors.
+    """
+    if not music_cues:
+        return None
+    if len(music_cues) == 1:
+        return music_cues[0]
+    for cue in music_cues:
+        norm_sec = re.sub(r"[^a-z0-9]+", "_", (cue.section or "").lower()).strip("_")
+        if norm_sec in _FULL_VIDEO_MUSIC_SECTIONS:
+            return cue
+    return music_cues[0]
+
+
 def build_effective_audio_intentions(
     storyboard_intentions: list[AudioIntention | dict[str, Any]],
     video_bible_audio_direction: AudioDirection | dict[str, Any] | None = None,
+    *,
+    allow_video_bible_music_promotion: bool = True,
 ) -> tuple[list[AudioIntention], list[str]]:
-    """Combine Video Bible overall music direction with Storyboard intentions without duplication.
+    """Combine Video Bible overall music direction with planned intentions without duplication.
 
     Rules:
     - Always preserves Video Bible `context_constraints` as global constraints.
-    - If Video Bible specifies `use_background_music=True` with `music_cues` AND Storyboard did not
-      already emit explicit `music` intentions, converts those Video Bible `music_cues` into
-      canonical `AudioIntention` entries.
-    - If Storyboard already emitted explicit `music` intentions, uses the Storyboard's music
-      intentions instead of duplicating them.
+    - If `allow_video_bible_music_promotion` is False (e.g. planner explicitly chose `omit_music`
+      or `intentional_silence`), NEVER promotes Video Bible `music_cues`.
+    - If Video Bible specifies `use_background_music=True` with `music_cues` AND planner did not
+      already emit explicit `music` intentions (and promotion is allowed), promotes AT MOST ONE
+      primary Video Bible music cue to `entire_video` (never stacking multiple section-specific
+      cues simultaneously onto `entire_video`), cleanly separating concise musical characteristics
+      from negative requirements and narrative prose.
+    - If planner already emitted explicit `music` intentions, uses the planner's music intentions
+      instead of duplicating Video Bible `music_cues`.
     - If Video Bible specifies `use_background_music=False`, emits no fallback music cues.
     """
     parsed_sb: list[AudioIntention] = [
@@ -667,25 +784,42 @@ def build_effective_audio_intentions(
     has_sb_music = any(it.asset_type == "music" for it in parsed_sb)
     combined: list[AudioIntention] = []
 
-    if vb_dir and vb_dir.use_background_music and vb_dir.music_cues and not has_sb_music:
+    if (
+        allow_video_bible_music_promotion
+        and vb_dir
+        and vb_dir.use_background_music
+        and vb_dir.music_cues
+        and not has_sb_music
+    ):
         existing_ids = {it.intention_id for it in parsed_sb}
-        for idx, cue in enumerate(vb_dir.music_cues, start=1):
-            slug = re.sub(r"[^a-z0-9]+", "_", (cue.section or f"cue_{idx}").lower()).strip("_") or f"cue_{idx}"
+        cue = _select_promotable_video_bible_music_cue(list(vb_dir.music_cues))
+        if cue is not None:
+            slug = re.sub(r"[^a-z0-9]+", "_", (cue.section or "entire_video").lower()).strip("_") or "entire_video"
             iid = f"music_{slug}"
             if iid in existing_ids:
-                iid = f"{iid}_{idx}"
+                iid = f"{iid}_1"
             existing_ids.add(iid)
 
             desc = cue.description.strip() or (
                 f"{', '.join(cue.moods)} {', '.join(cue.musical_characteristics)}".strip()
                 or "Restrained instrumental background music"
             )
+            concise_tags, derived_neg_constraints = _partition_music_characteristics(
+                list(cue.musical_characteristics or [])
+            )
+            cue_constraints = list(global_constraints)
+            existing_c_lower = {c.lower() for c in cue_constraints}
+            for nc in derived_neg_constraints:
+                if nc.lower() not in existing_c_lower:
+                    cue_constraints.append(nc)
+                    existing_c_lower.add(nc.lower())
+
             combined.append(
                 AudioIntention(
                     intention_id=iid,
                     asset_type="music",
                     description=desc,
-                    identity_tags=list(cue.musical_characteristics),
+                    identity_tags=concise_tags,
                     moods=list(cue.moods),
                     energy=cue.energy,
                     narrative_purpose=f"Overall musical direction for {cue.section}",
@@ -699,7 +833,7 @@ def build_effective_audio_intentions(
                     ),
                     prominence=cue.prominence,
                     allow_creative_substitution=cue.allow_creative_substitution,
-                    context_constraints=list(global_constraints),
+                    context_constraints=cue_constraints,
                 )
             )
 

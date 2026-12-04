@@ -83,6 +83,22 @@ class Settings(BaseSettings):
     # Audio library & discovery settings
     audio_auto_discovery_enabled: bool = False
     audio_library_dir: str = str(_BACKEND_DIR / "storage/audio_library")
+    audio_discovery_provider: str = "wikimedia_commons"
+    audio_discovery_user_agent: str = ""
+    audio_discovery_max_searches_per_intention: int = 2
+    audio_discovery_max_candidates_per_search: int = 10
+    audio_discovery_max_downloads_per_intention: int = 2
+    audio_discovery_max_downloads_per_video: int = 4
+    audio_discovery_max_total_seconds_per_job: float = 45.0
+    audio_discovery_connect_timeout_seconds: float = 5.0
+    audio_discovery_read_timeout_seconds: float = 15.0
+    audio_discovery_max_file_size_bytes: int = 20_000_000
+    audio_discovery_max_duration_seconds_sfx: float = 30.0
+    audio_discovery_max_duration_seconds_ambience: float = 180.0
+    audio_discovery_max_duration_seconds_music: float = 300.0
+    audio_discovery_min_request_interval_seconds: float = 1.0
+    audio_discovery_negative_cache_ttl_seconds: int = 86400
+    audio_discovery_cooldown_seconds: int = 300
 
     @property
     def resolved_storage_dir(self) -> Path:

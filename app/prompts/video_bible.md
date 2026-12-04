@@ -66,10 +66,10 @@ Define creative audio direction only. NEVER invent filenames, asset IDs, source 
 - `music_cues`: List of 0 or more music direction cues (empty when `use_background_music=false`). Support shifts in musical direction across narrative sections when justified by the story. Each cue specifies:
   - `section`: Narrative scope (`entire_video`, `opening`, `investigation`, `climax`, `resolution`, etc.).
   - `description`: Concise musical mood and texture (instrumental, narration-friendly).
-  - `moods`, `energy` (`low`/`medium`/`high`), `musical_characteristics`, `prominence` (`background`/`subtle`/`moderate`/`featured`).
-- `ambience_approach`: Overall environmental ambience philosophy (or `"none"` if quiet narration is preferred).
-- `sound_design_preferences`: Restrained sound design guidance, realism notes, and where intentional silence adds impact.
-- `context_constraints`: Setting, historical era, or acoustic constraints (e.g. `historical_19th_century`, `no_modern_traffic`, `abandoned_no_voices`, `indoor_enclosed`) to prevent anachronistic or distracting audio.
+  - `moods`, `energy` (`low`/`medium`/`high`), `musical_characteristics` (concise musical tags/phrases such as `["sustained strings", "low ambient drone", "slow", "instrumental"]` — put negative rules like `"no_vocals"` or `"no_percussion"` in `context_constraints` rather than here), `prominence` (`background`/`subtle`/`moderate`/`featured`).
+- `ambience_approach`: Overall environmental ambience philosophy (set `"none"` if unadorned narration or silence is preferred).
+- `sound_design_preferences`: Grounded sound design direction, realism and texture notes, and where intentional silence adds impact — flexible creative guidance for the downstream audio planner, not an exhaustive list of permitted sounds (set `"none"` if no sound effects are desired).
+- `context_constraints`: Setting, historical era, or explicit negative acoustic restrictions (e.g. `historical_19th_century`, `no_vocals`, `no_modern_traffic`, `abandoned_no_voices`, `indoor_enclosed`) to prevent anachronistic or distracting audio.
 
 ## 5. Subtitle Styling
 - `font_family`: Clean, legible display font (e.g., "Montserrat ExtraBold").

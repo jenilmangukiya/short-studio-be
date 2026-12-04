@@ -530,7 +530,11 @@ def normalize_scene_visual_beats(
 
 
 class StoryboardLLMOutput(BaseModel):
-    """Structured storyboard output returned by the LLM."""
+    """Structured visual storyboard output returned by the visual storyboard LLM.
+
+    Audio planning is handled separately by the canonical dedicated AI audio planner
+    (`app/audio/ai_planner.py`) after visual scenes, beats, and motion plans are finalized.
+    """
 
     subject_anchor: str = Field(
         default="",
@@ -548,14 +552,7 @@ class StoryboardLLMOutput(BaseModel):
         ),
     )
     scenes: list[SceneInput] = Field(
-        description="List of 8 to 12 consecutive scenes covering the entire narration"
-    )
-    audio_intentions: list[AudioIntention] = Field(
-        default_factory=list,
-        description=(
-            "Optional list of creative audio intentions (ambience, SFX, narrative music shifts, or intentional silence). "
-            "Empty list [] is valid when minimal or Video-Bible-only audio is preferred."
-        ),
+        description="List of consecutive narrative scenes covering the entire narration verbatim"
     )
 
 
@@ -1962,25 +1959,6 @@ def build_storyboard_prompt(
         sections.append(f"- **Color Palette**: {', '.join(str(p) for p in (art_dir.get('primary_palette_hex') or []))}")
         sections.append(f"- **Negative Anchors**: {', '.join(str(n) for n in (art_dir.get('negative_anchors') or []))}")
 
-        audio_dir = video_bible_data.get("audio_direction") or {}
-        if isinstance(audio_dir, dict) and audio_dir:
-            sections.append("\n#### Audio Direction (from Video Bible):")
-            use_music = audio_dir.get("use_background_music", True)
-            sections.append(f"- **Background Music**: {'enabled' if use_music else 'none (intentional silence)'}")
-            if use_music and audio_dir.get("music_cues"):
-                for mc in audio_dir.get("music_cues") or []:
-                    if isinstance(mc, dict):
-                        sections.append(
-                            f"  - `{mc.get('section', 'entire_video')}`: {mc.get('description', '')} "
-                            f"(moods={mc.get('moods', [])}, energy={mc.get('energy', 'low')})"
-                        )
-            if audio_dir.get("ambience_approach"):
-                sections.append(f"- **Ambience Approach**: {audio_dir.get('ambience_approach')}")
-            if audio_dir.get("sound_design_preferences"):
-                sections.append(f"- **Sound Design Preferences**: {audio_dir.get('sound_design_preferences')}")
-            if audio_dir.get("context_constraints"):
-                sections.append(f"- **Audio Context Constraints**: {', '.join(str(c) for c in audio_dir.get('context_constraints'))}")
-
         sections.append(
             "\n#### Directorial Intent Instructions:\n"
             "- Bind entities using exact catalog IDs in `entity_bindings`.\n"
@@ -2049,6 +2027,7 @@ def generate_storyboard_step(
     video: Video,
     prev: dict[str, Any],
     step: VideoStep,
+    audio_catalog: Any | None = None,
 ) -> dict[str, Any]:
     """Pipeline step handler for generating structured video storyboards.
 
@@ -2067,6 +2046,7 @@ def generate_storyboard_step(
             prev=prev,
             step=step,
             pending_request=step.output["_pending_audio_plan_regeneration"],
+            audio_catalog=audio_catalog,
         )
 
     # 1. Acquire DB session if bound to model (clean fallback for CLI)
@@ -2105,6 +2085,11 @@ def generate_storyboard_step(
     # 2. video.visual_style_id (safe, version-aware fallback; raises VisualStyleResolutionError if unknown/incompatible)
     # 3. Both NULL: preserve historical Clean 3D behavior (active_preset = None)
     # Note: Never dynamically inherits channel.default_visual_style_id for an existing video.
+    from app.styles.registry import canonical_snapshot_hash
+
+    initial_style_id = getattr(video, "visual_style_id", None)
+    initial_snapshot_hash = canonical_snapshot_hash(getattr(video, "visual_style_snapshot", None))
+
     active_preset = resolve_visual_style_preset(
         snapshot=getattr(video, "visual_style_snapshot", None),
         style_id=getattr(video, "visual_style_id", None),
@@ -2170,7 +2155,6 @@ def generate_storyboard_step(
     total_latency = 0.0
     attempts = 1
     raw_scenes: list[SceneInput]
-    raw_audio_intentions: list[AudioIntention] = []
     subject_anchor: str = ""
     environment_anchor: str = ""
 
@@ -2207,7 +2191,6 @@ def generate_storyboard_step(
 
         output_obj: StoryboardLLMOutput = result.output
         raw_scenes = output_obj.scenes
-        raw_audio_intentions = list(getattr(output_obj, "audio_intentions", []) or [])
         subject_anchor = output_obj.subject_anchor or ""
         environment_anchor = getattr(output_obj, "environment_anchor", "") or ""
         total_in_tokens += result.input_tokens or 0
@@ -2249,14 +2232,6 @@ def generate_storyboard_step(
             conn_warns = validate_connected_storyboard(temp_scenes_for_check, vb_data, cd_data)
             initial_warnings.extend(conn_warns)
 
-        if raw_audio_intentions:
-            audio_anchor_errs = validate_audio_intentions(
-                raw_audio_intentions,
-                scenes=temp_scenes_for_check,
-                script_narration=script_narration,
-            )
-            initial_warnings.extend(audio_anchor_errs)
-
         actionable_issues = [w for w in initial_warnings if not w.startswith("[Advisory]")]
 
         # Retry once if actionable issues exist
@@ -2276,7 +2251,6 @@ def generate_storyboard_step(
                 )
                 output_obj = retry_result.output
                 raw_scenes = output_obj.scenes
-                raw_audio_intentions = list(getattr(output_obj, "audio_intentions", []) or [])
                 subject_anchor = output_obj.subject_anchor or subject_anchor
                 environment_anchor = getattr(output_obj, "environment_anchor", "") or environment_anchor
                 total_in_tokens += retry_result.input_tokens or 0
@@ -2452,36 +2426,51 @@ def generate_storyboard_step(
     # 9. Return structured payload
     validate_storyboard_narrative_and_beats(final_scenes, script_narration)
 
-    # 9b. Canonical Audio Intention Validation & Local-First Asset Resolution (Phase 3C)
-    vb_audio_dir = vb_data.get("audio_direction") if isinstance(vb_data, dict) else None
-    effective_audio_intentions, global_audio_constraints = build_effective_audio_intentions(
-        storyboard_intentions=raw_audio_intentions,
-        video_bible_audio_direction=vb_audio_dir,
+    # 9b. Stage 2 — Canonical Dedicated AI Audio Planning & Local-First Asset Resolution (Phase 3G.1C)
+    # Runs ONLY after visual storyboard scenes, beats, narration slices, and motion plans are finalized.
+    from app.audio.ai_planner import (
+        check_step_execution_active,
+        compute_audio_direction_hash,
+        compute_storyboard_visual_context_hash,
+        plan_and_resolve_audio_for_storyboard,
     )
-    final_audio_errors = validate_audio_intentions(
-        effective_audio_intentions,
-        scenes=final_scenes,
-        script_narration=script_narration,
-    )
-    if final_audio_errors:
-        raise PipelineError(
-            "Storyboard contains invalid audio timing anchor(s): " + "; ".join(final_audio_errors)
-        )
+    from app.audio.remux import compute_audio_plan_identity_hash
 
     prev_resolved_plan = (
         previous_storyboard.get("resolved_audio_plan")
         if isinstance(previous_storyboard, dict)
         else None
     )
-    resolver = AudioResolver()
-    resolved_audio_plan = resolver.resolve_plan(
-        intentions=effective_audio_intentions,
-        global_constraints=global_audio_constraints,
-        previous_plan=prev_resolved_plan,
-        force_refresh=False,
-    )
-    warnings.extend(resolved_audio_plan.warnings)
+    voiceover_step = prev.get("voiceover")
+    voiceover_data = voiceover_step if isinstance(voiceover_step, dict) else None
 
+    has_worker_lease = bool(getattr(step, "_job_id", None) and getattr(step, "_lease_token", None))
+    audio_plan_res = plan_and_resolve_audio_for_storyboard(
+        topic=getattr(video, "topic", None) or getattr(video, "title", None) or "Video Topic",
+        script_narration=script_narration,
+        scenes=final_scenes,
+        video_bible_data=vb_data,
+        creative_direction_data=cd_data,
+        voiceover_data=voiceover_data,
+        previous_resolved_plan=prev_resolved_plan,
+        user_prompt=step.user_prompt if is_revision else None,
+        force_refresh=False,
+        strict_mode=False,
+        cancellation_check=lambda: check_step_execution_active(
+            video=video,
+            step=step,
+            initial_style_id=initial_style_id,
+            initial_snapshot_hash=initial_snapshot_hash,
+        ),
+        llm=llm,
+        audio_catalog=audio_catalog,
+        allow_auto_discovery=has_worker_lease,
+    )
+    effective_audio_intentions = audio_plan_res.effective_intentions
+    resolved_audio_plan = audio_plan_res.resolved_plan
+    warnings.extend(audio_plan_res.warnings)
+
+    resolved_audio_plan_dict = resolved_audio_plan.model_dump(mode="json")
     output_storyboard: dict[str, Any] = {
         "visual_style": visual_style,
         "style_source": style_source,
@@ -2490,7 +2479,7 @@ def generate_storyboard_step(
         "scenes": final_scenes,
         "beats": flat_beats,
         "audio_intentions": [it.model_dump(mode="json") for it in effective_audio_intentions],
-        "resolved_audio_plan": resolved_audio_plan.model_dump(mode="json"),
+        "resolved_audio_plan": resolved_audio_plan_dict,
         "video_bible": vb_data,
         "total_seconds": total_seconds,
         "total_visual_beats": total_visual_beats,
@@ -2503,7 +2492,12 @@ def generate_storyboard_step(
             else dict(active_preset)
         )
 
-    from app.audio.ai_planner import compute_audio_direction_hash
+    combined_in_tokens = total_in_tokens + audio_plan_res.input_tokens
+    combined_out_tokens = total_out_tokens + audio_plan_res.output_tokens
+    combined_think_tokens: int | None = None
+    if total_think_tokens is not None or audio_plan_res.reasoning_tokens is not None:
+        combined_think_tokens = (total_think_tokens or 0) + (audio_plan_res.reasoning_tokens or 0)
+    combined_latency = round(total_latency + audio_plan_res.latency_seconds, 4)
 
     return {
         "storyboard": output_storyboard,
@@ -2513,14 +2507,40 @@ def generate_storyboard_step(
             "provider": llm.provider_name,
             "model": llm.model,
             "task": "storyboard",
-            "input_tokens": total_in_tokens,
-            "output_tokens": total_out_tokens,
+            "input_tokens": combined_in_tokens,
+            "output_tokens": combined_out_tokens,
             "last_attempt_output_tokens": last_attempt_out_tokens,
-            "reasoning_tokens": total_think_tokens,
-            "latency_seconds": round(total_latency, 4),
+            "reasoning_tokens": combined_think_tokens,
+            "latency_seconds": combined_latency,
             "attempts": attempts,
             "revision": is_revision,
+            # Per-stage Visual Storyboard telemetry
+            "visual_storyboard_prompt_version": prompt_version,
+            "visual_storyboard_provider": llm.provider_name,
+            "visual_storyboard_model": llm.model,
+            "visual_storyboard_attempts": attempts,
+            "visual_storyboard_input_tokens": total_in_tokens,
+            "visual_storyboard_output_tokens": total_out_tokens,
+            "visual_storyboard_reasoning_tokens": total_think_tokens,
+            "visual_storyboard_latency_seconds": round(total_latency, 4),
+            # Per-stage Dedicated AI Audio Planning telemetry
+            "audio_plan_source": "ai_planner",
+            "audio_plan_outcome": audio_plan_res.outcome,
+            "audio_plan_music_decision": audio_plan_res.music_decision,
+            "audio_plan_sound_design_decision": audio_plan_res.sound_design_decision,
+            "audio_plan_fallback_reason": audio_plan_res.fallback_reason,
+            "audio_plan_prompt_version": audio_plan_res.prompt_version,
+            "audio_plan_provider": audio_plan_res.provider,
+            "audio_plan_model": audio_plan_res.model,
+            "audio_plan_attempts": audio_plan_res.attempts,
+            "audio_plan_input_tokens": audio_plan_res.input_tokens,
+            "audio_plan_output_tokens": audio_plan_res.output_tokens,
+            "audio_plan_reasoning_tokens": audio_plan_res.reasoning_tokens,
+            "audio_plan_latency_seconds": audio_plan_res.latency_seconds,
+            # Authoritative hashes & staleness tracking
             "audio_direction_stale": False,
             "audio_direction_hash": compute_audio_direction_hash(vb_step),
+            "storyboard_visual_context_hash": compute_storyboard_visual_context_hash(output_storyboard, script_step),
+            "audio_plan_identity_hash": compute_audio_plan_identity_hash(output_storyboard),
         },
     }
