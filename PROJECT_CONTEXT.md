@@ -12,13 +12,13 @@ The current next phase is **Phase 3G.3, fresh end-to-end automatic video generat
 
 ## Story, duration, and visual planning
 
-Script generation follows a spoken narrative arc with a clear hook, connected explanation, and satisfying resolution. The quality checks prioritize factual calibration, accidental duplication, and production-note leakage. Prompt and validator details live with `app/prompts/` and `app/steps/`.
+Creative Direction automatically selects a treatment from the subject and user notes. Script supports factual stories, original fiction, hybrids, comedy, mystery, and direct explanations. Factual invention limits are scoped to factual material; hybrid scenes can be fictional while factual claims remain accurate and distinguishable. Six reconstructed narration examples are loaded from the shared `app/prompts/storytelling_references.md` resource into both Creative Direction and Script as craft benchmarks, not templates or factual sources. Both runtime prompt hashes include this resource; Script remains v8 with unchanged effective content. Creative-direction thesis and audience takeaway remain backstage planning aids. Hook consistency, duration and word budgets, narration formatting, and TTS requirements remain production contracts.
 
 Creative direction resolves duration before script generation. Manual duration takes precedence. Otherwise the current creative-direction result supplies a recommendation. Downstream generation fails when required duration is unavailable rather than silently using stale or implicit defaults. Word budgets scale with duration and speaking rate.
 
 Storyboard planning preserves narration verbatim while mapping it to scenes and visual beats. Visual storyboard generation is separate from audio planning. Scene images are retrieved against canonical beat identities. Motion is beat-level and follows the canonical motion schema. Motion-only edits preserve generated visual assets and avoid invalidating unrelated work. Rollback, re-resolution, and force-refresh paths revalidate assets as required.
 
-Prompt versions are computed from prompt content. Current known versions include script `script-v3`, creative direction `creative-direction-v5`, and audio planning `audio-plan-v3:4672d5fe`. Treat the prompt file and its hash as the source of truth when prompt content changes.
+Prompt versions are computed from resolved prompt content, including shared static resources. Current creative generation prompts are Creative Direction `creative-direction-v11` (runtime ID `cd-rules-749a6210`) and Script `script-v8:63c9e0b6`. They automatically adapt treatment to the topic and user notes; explicit user creative notes take priority over adaptive defaults and descriptive channel context. Audio planning is `audio-plan-v3:4672d5fe`. Treat prompt files and their hashes as the source of truth when content changes.
 
 ## Continuous narration, rendering, and subtitles
 

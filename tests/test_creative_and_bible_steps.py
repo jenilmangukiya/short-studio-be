@@ -283,7 +283,7 @@ def test_script_build_prompt_includes_creative_direction():
         description="Explaining hypnic jerks",
         creative_direction_data=cd_data,
     )
-    assert "Approved Creative Direction" in prompt
+    assert "### Approved Creative Treatment" in prompt
     assert "investigative_mystery" in prompt
     assert "An ancient primate tree-falling reflex" in prompt
     assert "Emphasize scientific uncertainty" in prompt

@@ -4,6 +4,7 @@ import pytest
 from app.schemas import CreativeDirectionOutput, EmotionalBeat, ProtagonistConfig
 from app.steps.creative_direction import (
     HUMAN_SENSORY_TOPIC_REGEX,
+    PROMPT_FILE_PATH,
     build_creative_direction_prompt,
     load_prompt_template,
     validate_creative_direction,
@@ -99,21 +100,37 @@ def test_advisory_warning_does_not_trigger_on_non_sensory_topics_with_no_charact
 def test_creative_direction_prompt_template_contains_balanced_framework():
     """Verify creative_direction.md contains the positive guidelines and faceless video clarification."""
     rules_text, _ = load_prompt_template()
+    assert rules_text.startswith("version: creative-direction-v11")
+    assert "Creative Reference Examples" in rules_text
 
     # 1. Balanced character selection guidelines
-    assert "Human Physical, Sensory & Psychological Experiences" in rules_text
-    assert "Strongly consider `single` or `ensemble`" in rules_text
-    assert "Animal & Wildlife Topics" in rules_text
-    assert "Inanimate, Technical, Cosmic & Abstract Topics" in rules_text
+    assert "Decide from the subject or fictional premise, not from topic category alone" in rules_text
+    assert "Use a person or group when their actions, choices, or experience" in rules_text
+    assert "Use an animal subject when the animal's behavior or body is central" in rules_text
+    assert "Use no human character when objects, systems, environments, or scientific concepts" in rules_text
 
     # 2. Faceless video clarification
-    assert "Clarification on \"Faceless Video\"" in rules_text
-    assert "does not appear on camera as a live" in rules_text
-    assert "does NOT prohibit human beings, characters, or animated subjects" in rules_text
+    assert "A faceless video means the creator or host does not appear as a live talking-head presenter" in rules_text
+    assert "It does not prohibit relevant people or animals" in rules_text
+
+    # Historical and other topic categories do not force a character or archetype.
+    assert "For factual subjects, do not invent people or unsupported biographical details" in rules_text
+    assert "fictional treatments may use invented characters" in rules_text
+    assert "If no character is useful, set `archetype_summary` to null" in rules_text
+    assert "recommend a natural duration" in rules_text
+    assert "natural duration that gives the most engaging version of this subject" in rules_text
+    assert "Do not stretch a simple topic or compress a rich one into a bare summary" in rules_text
+    assert "engaging viewer experience through meaningful progression and a worthwhile payoff" in rules_text
+    assert "meaningful facts, discoveries, actions, or consequences" in rules_text
+    assert "what deserves time" in rules_text
+    assert "A broad topic label alone is not a creative decision" in rules_text
+    assert "central thesis as internal planning context, not a required line or conclusion" in rules_text
+    assert "curiosity, amazement, an emotional experience, or narrative satisfaction" in rules_text
+    assert "descriptions are a flexible vocabulary, not topic-category rules or templates" in rules_text
 
 
-def test_build_creative_direction_prompt_injects_balanced_framework():
-    """Verify build_creative_direction_prompt injects the balanced guidelines in dynamic instructions."""
+def test_build_creative_direction_prompt_uses_template_character_guidance_only():
+    """Character selection rules stay canonical in the prompt template, not duplicated at runtime."""
     rules_text, _ = load_prompt_template()
     prompt = build_creative_direction_prompt(
         rules_text=rules_text,
@@ -121,10 +138,47 @@ def test_build_creative_direction_prompt_injects_balanced_framework():
         description="A faceless video about contagious yawning.",
     )
 
-    assert "Apply the balanced character and subject selection guidelines" in prompt
-    assert "strongly consider defining a relatable human character/subject" in prompt
-    assert "consider an appropriate animal subject" in prompt
-    assert "Do NOT force a character if the topic is purely mechanical, cosmic, chemical, or abstract" in prompt
+    assert "Use a person or group when their actions, choices, or experience" in prompt
+    assert "Apply the balanced character and subject selection guidelines" not in prompt
+    assert "strongly consider defining a relatable human character/subject" not in prompt
+    assert "Return a CreativeDirectionOutput that conforms to the schema." in prompt
+
+
+def test_creative_direction_resolves_shared_storytelling_references():
+    rules_text, prompt_id = load_prompt_template()
+    references = PROMPT_FILE_PATH.with_name("storytelling_references.md").read_text(encoding="utf-8").rstrip()
+
+    assert "{{STORYTELLING_REFERENCES}}" not in rules_text
+    assert references in rules_text
+    assert prompt_id.startswith("cd-rules-")
+    assert "creative quality benchmarks, not templates or factual sources" in rules_text
+    assert "Follow the approved treatment and keep the story, characters, setting, and wording original." in rules_text
+    for title in (
+        "Every Time Someone Says Your Name, You Get $1",
+        "The Ocean Pulls Back",
+        "The Stairs to Heaven",
+        "Capture the Flag vs. Forest Things",
+        "Every Tuesday at Noon, the Floor Turns Into Lava",
+        "The Stairs That Catch Thieves",
+    ):
+        assert f"### {title}" in rules_text
+
+
+def test_creative_direction_runtime_builder_has_no_educational_or_category_duration_injection():
+    rules_text, _ = load_prompt_template()
+    prompt = build_creative_direction_prompt(
+        rules_text=rules_text,
+        topic="A historical con artist",
+        description="Tell it as a suspenseful story.",
+        channel_name="History Facts",
+    )
+
+    assert "educational depth" not in prompt
+    assert "30-45s for quick curious facts" not in prompt
+    assert "80-110s for multi-stage dilemmas" not in prompt
+    assert "natural duration for the requested treatment" in prompt
+    assert "priority over adaptive defaults" in prompt
+    assert "descriptive; user creative notes take priority" in prompt
 
 
 # ==============================================================================

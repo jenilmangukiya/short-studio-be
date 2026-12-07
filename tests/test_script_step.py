@@ -239,6 +239,9 @@ def test_load_prompt_template_reads_version_and_hash():
     text, version_str = load_prompt_template()
     assert len(text) > 100
     assert "script-v" in version_str
+    assert version_str.startswith("script-v8:")
+    assert "{{STORYTELLING_REFERENCES}}" not in text
+    assert "The Stairs That Catch Thieves" in text
     assert ":" in version_str
     # Verify hash portion is 8 characters
     hash_part = version_str.split(":", 1)[1]
@@ -701,7 +704,7 @@ def test_build_script_prompt_injects_duration_and_word_count():
     )
     assert "**Requested Duration**: 35 to 42 seconds" in prompt
     assert "**Target Spoken Word Count**: 71 to 106 words" in prompt
-    assert "between 71 and 106 words" in prompt
+    assert "between 71 and 106 words" not in prompt
 
 
 def test_generate_script_step_retries_on_duration_aware_word_count_failure(monkeypatch):
@@ -832,12 +835,48 @@ def test_soft_checks_pass_on_natural_conversational_phrasing():
 
 
 def test_build_script_prompt_injects_conversational_voice_guidelines():
-    """Verify script prompt rules template includes explicit conversational voice requirements."""
+    """Verify script prompt targets clear first-listen language for a global audience."""
     rules_text, _ = load_prompt_template()
-    assert "Conversational Style" in rules_text
-    assert "real person speaking aloud to a friend" in rules_text
-    assert "prefer natural contractions" in rules_text.lower()
-    assert "avoid textbook & encyclopedia narration" in rules_text.lower()
+    assert "broad global audience, including people who are learning English" in rules_text
+    assert "Prefer familiar words, concrete nouns, and active verbs" in rules_text
+    assert "easy to understand on first hearing" in rules_text
+    assert "professional short-form storyteller and scriptwriter" in rules_text
+    assert "Resolve the opening curiosity" in rules_text
+    assert "end on that resolution or one detail that deepens it" in rules_text
+    assert "Let suspense, personality, and emotion emerge naturally from the premise and treatment" in rules_text
+    assert "Use its angle and strategy to choose what to foreground" in rules_text
+
+
+def test_script_runtime_assembles_treatment_as_guidance_not_a_template():
+    rules_text, _ = load_prompt_template()
+    prompt = build_script_prompt(
+        rules_text=rules_text,
+        topic="A ship found without its crew",
+        description="Tell the discovery as a mystery.",
+        target_duration_range=(80, 100),
+        target_word_range=(150, 200),
+        creative_direction_data={
+            "format_archetype": "mystery_investigation",
+            "storytelling_angle": "Follow the evidence toward what remains unknown.",
+            "tone": "curious",
+            "central_thesis": "Internal factual summary.",
+            "narrative_plan": {
+                "information_revelation_strategy": "Reveal the clues before the theories.",
+                "story_progression": [{"stage_name": "Clues", "description": "The missing lifeboat changes the question."}],
+                "audience_takeaway": "The evidence does not establish why they left.",
+                "resolution_payoff": "The ship was found, but the crew's fate is unknown.",
+            },
+        },
+    )
+
+    assert "### Approved Creative Treatment" in prompt
+    assert "### Narrative Strategy" in prompt
+    assert "Reveal the clues before the theories" in prompt
+    assert "The missing lifeboat changes the question" in prompt
+    assert "80 to 100 seconds" in prompt
+    assert "150 to 200 words" in prompt
+    assert "Return a structured ScriptOutput conforming to the schema." in prompt
+    assert "written in natural, conversational spoken English" not in prompt
 
 
 

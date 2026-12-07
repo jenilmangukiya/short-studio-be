@@ -24,6 +24,7 @@ class PipelineError(Exception):
     """Raised when pipeline preconditions or execution fail."""
 
 PROMPT_FILE_PATH = Path(__file__).resolve().parent.parent / "prompts" / "creative_direction.md"
+STORYTELLING_REFERENCES_PATH = PROMPT_FILE_PATH.with_name("storytelling_references.md")
 
 # Targeted sensory and bodily reflex keywords for non-blocking advisory warnings
 HUMAN_SENSORY_TOPIC_REGEX = re.compile(
@@ -46,6 +47,9 @@ def load_prompt_template(path: Path = PROMPT_FILE_PATH) -> tuple[str, str]:
         raise FileNotFoundError(f"Creative direction prompt template not found at {path}")
 
     content = path.read_text(encoding="utf-8")
+    if "{{STORYTELLING_REFERENCES}}" in content:
+        references = STORYTELLING_REFERENCES_PATH.read_text(encoding="utf-8").rstrip()
+        content = content.replace("{{STORYTELLING_REFERENCES}}", references)
     content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()[:8]
     return content, f"cd-rules-{content_hash}"
 
@@ -95,7 +99,7 @@ def build_creative_direction_prompt(
 
     sections.append(f"- **Video Topic**: {topic}")
     if description:
-        sections.append(f"- **Topic Description / Additional Details**: {description}")
+        sections.append(f"- **Topic Description / User Creative Notes (priority over adaptive defaults)**: {description}")
 
     # Inject duration configuration
     sections.append("\n### Duration Configuration")
@@ -103,14 +107,14 @@ def build_creative_direction_prompt(
         sections.append(f"- **Duration Mode**: Manual (User Specified)")
         sections.append(f"- **Target Duration**: {target_duration} seconds")
         sections.append(
-            f"- **Directive**: Design a narrative progression, sensory depth, and pacing tailored specifically for a {target_duration}-second short. "
-            f"Set recommended_duration_seconds={target_duration} and provide your storytelling pacing rationale."
+            f"- **Directive**: Shape the requested treatment to fit {target_duration} seconds. "
+            f"Set recommended_duration_seconds={target_duration} and briefly explain the pacing."
         )
     else:
         sections.append("- **Duration Mode**: Automatic (AI Storytelling Recommendation)")
         sections.append(
-            "- **Directive**: Evaluate the narrative complexity, emotional arc, and educational depth of this topic. "
-            "Recommend an optimal target duration between 30 and 180 seconds in `recommended_duration_seconds` (e.g., 30-45s for quick curious facts, 50-75s for focused narratives, 80-110s for multi-stage dilemmas, 120-180s for deep experiential journeys). "
+            "- **Directive**: Recommend a natural duration for the requested treatment and this topic's essential material. "
+            "Set `recommended_duration_seconds` between 30 and 180 seconds, and briefly explain the pacing. "
             "State your rationale in `duration_rationale`."
         )
 
@@ -138,7 +142,7 @@ def build_creative_direction_prompt(
         )
 
     if channel_name or channel_niche or channel_settings:
-        sections.append("\n### Channel Context")
+        sections.append("\n### Channel Context (descriptive; user creative notes take priority)")
         if channel_name:
             sections.append(f"- **Channel Name**: {channel_name}")
         if channel_niche:
@@ -161,13 +165,7 @@ def build_creative_direction_prompt(
 
     sections.append(
         "\n## Instructions\n"
-        "Generate a structured CreativeDirectionOutput conforming strictly to the schema. "
-        "Select the most appropriate format archetype and storytelling angle for this topic.\n"
-        "Apply the balanced character and subject selection guidelines:\n"
-        "- When the topic explores human bodily sensations, sleep, dreams, emotions, or physical reflexes, strongly consider defining a relatable human character/subject.\n"
-        "- When the topic involves historical crises, disasters, or societal impacts affecting people, consider human_presence='contextual' to represent witnesses, workers, or communities without forcing a recurring hero.\n"
-        "- When the topic focuses on animal biology or instincts, consider an appropriate animal subject.\n"
-        "- Do NOT force a character if the topic is purely mechanical, cosmic, chemical, or abstract."
+        "Return a CreativeDirectionOutput that conforms to the schema."
     )
 
     return "\n".join(sections)

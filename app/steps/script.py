@@ -48,6 +48,7 @@ AngleType = Literal[
 ]
 
 PROMPT_FILE_PATH = Path(__file__).resolve().parent.parent / "prompts" / "script.md"
+STORYTELLING_REFERENCES_PATH = PROMPT_FILE_PATH.with_name("storytelling_references.md")
 
 EMOJI_PATTERN = re.compile(
     r"[\U00010000-\U0010ffff"
@@ -137,14 +138,9 @@ REDUNDANT_SUMMARY_REGEX = re.compile(
 
 # Production instruction and meta-framing leakage patterns (backstage directives leaking into dialogue)
 META_INSTRUCTION_LEAK_PATTERNS: tuple[str, ...] = (
-    r"\b(?:picture|imagine|introducing|meet)\s+(?:a\s+)?(?:fictional|representative|hypothetical)(?:\s+[a-z]+)?\b",
-    r"\b(?:as\s+a\s+fictional\s+(?:character|person|figure|farmer|witness|worker|protagonist))\b",
-    r"\b(?:fictional\s+(?:and\s+)?representative)\b",
+    r"\b(?:internal|creative|production|directorial)\s+(?:note|instruction|constraint|direction)\b",
     r"\b(?:keep\s+the\s+[a-z]+\s+fictional(?:\s+and\s+representative)?)\b",
-    r"\b(?:internal\s+instruction|creative\s+constraint|production\s+note|directorial\s+note)\b",
     r"\bfor\s+the\s+purpose\s+of\s+this\s+video,\s+let(?:'s|\s+us)\s+invent\b",
-    r"\bthis\s+character\s+is\s+(?:fictional|representative|hypothetical)\b",
-    r"\b(?:representative\s+character|fictional\s+archetype)\b",
 )
 
 META_INSTRUCTION_LEAK_REGEX = re.compile(
@@ -182,7 +178,7 @@ class ScriptOutput(BaseModel):
         description=(
             "The full spoken narration text, plain conversational spoken text only, "
             "scaled to the target word count and duration specified in instructions, "
-            "must begin verbatim with the hook sentence(s) and unfold as one connected story"
+            "must begin verbatim with the hook sentence(s) and form coherent narration suited to the approved creative treatment"
         )
     )
     claims_to_verify: list[str] = Field(
@@ -201,6 +197,9 @@ def load_prompt_template(path: Path = PROMPT_FILE_PATH) -> tuple[str, str]:
         raise FileNotFoundError(f"Script prompt template not found at {path}")
 
     content = path.read_text(encoding="utf-8")
+    if "{{STORYTELLING_REFERENCES}}" in content:
+        references = STORYTELLING_REFERENCES_PATH.read_text(encoding="utf-8").rstrip()
+        content = content.replace("{{STORYTELLING_REFERENCES}}", references)
     content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()[:8]
 
     # Optional version label from first line (e.g. 'version: script-v1' or '# script-v1')
@@ -473,8 +472,7 @@ def evaluate_script_quality(
     if meta_leak_match:
         issues.append(
             f"Narration leaks internal production instructions or meta-framing ('{meta_leak_match.group(0)}'). "
-            "Never vocalize backstage instructions, protagonist archetypes, or fictional disclaimers. "
-            "Narrate the story directly from an immersive perspective."
+            "Keep planning notes backstage. In hybrid treatments, distinguish invented scenes from factual explanation naturally."
         )
 
     # 6. Redundant meta-summary check
@@ -647,13 +645,13 @@ def build_script_prompt(
 
     sections.append(f"- **Video Topic**: {topic}")
     if description:
-        sections.append(f"- **Topic Description / Context**: {description}")
+        sections.append(f"- **Topic Description / User Creative Notes (priority over adaptive defaults)**: {description}")
 
     if creative_direction_data:
-        sections.append("\n### Approved Creative Direction (Story Narrative Framing)")
+        sections.append("\n### Approved Creative Treatment")
         sections.append(f"- **Format Archetype**: {creative_direction_data.get('format_archetype', '')}")
         sections.append(f"- **Narrative Angle**: {creative_direction_data.get('storytelling_angle', '')}")
-        sections.append(f"- **Central Thesis**: {creative_direction_data.get('central_thesis', '')}")
+        sections.append(f"- **Central Thesis (backstage context; do not narrate as a conclusion)**: {creative_direction_data.get('central_thesis', '')}")
         sections.append(f"- **Tone**: {creative_direction_data.get('tone', '')}")
 
         protagonist = creative_direction_data.get("protagonist_config", {})
@@ -665,21 +663,15 @@ def build_script_prompt(
         )
 
         if has_protagonist or constraints:
-            sections.append(
-                "\n### Production Directives & Internal Guardrails (INTERNAL ONLY — DO NOT NARRATE)\n"
-                "[CRITICAL: The items below are backstage production instructions, factual boundaries, and character staging notes. "
-                "They are strictly internal guardrails. NEVER narrate these instructions or use phrases like 'fictional character', "
-                "'representative farmer', 'hypothetical figure', or 'creative constraint' in the spoken script. "
-                "Ground characters naturally in active storytelling without breaking the fourth wall.]"
-            )
+            sections.append("\n### Internal Character and Factual Notes")
             if has_protagonist:
-                sections.append(f"- **Character Staging / Protagonist Archetype (Internal Note)**: {protagonist.get('archetype_summary')}")
+                sections.append(f"- **Character Staging (internal context)**: {protagonist.get('archetype_summary')}")
             if constraints:
-                sections.append("- **Factual & Creative Guardrails (Internal Notes)**:\n  " + "\n  ".join(f"- {c}" for c in constraints))
+                sections.append("- **Factual & Creative Guardrails (internal context)**:\n  " + "\n  ".join(f"- {c}" for c in constraints))
 
         narrative_plan = creative_direction_data.get("narrative_plan")
         if narrative_plan and isinstance(narrative_plan, dict):
-            sections.append("\n### Approved Narrative Plan & Storytelling Strategy")
+            sections.append("\n### Narrative Strategy")
             if narrative_plan.get("narrative_perspective"):
                 sections.append(f"- **Narrative Perspective**: {narrative_plan['narrative_perspective']}")
             if narrative_plan.get("opening_situation"):
@@ -693,7 +685,7 @@ def build_script_prompt(
                     if isinstance(st, dict):
                         sections.append(f"  * **{st.get('stage_name', 'Stage')}**: {st.get('description', '')}")
             if narrative_plan.get("audience_takeaway"):
-                sections.append(f"- **Intended Takeaway**: {narrative_plan['audience_takeaway']}")
+                sections.append(f"- **Audience Takeaway (backstage context; do not narrate or restate as a conclusion)**: {narrative_plan['audience_takeaway']}")
             if narrative_plan.get("resolution_payoff"):
                 sections.append(f"- **Ending Payoff**: {narrative_plan['resolution_payoff']}")
 
@@ -708,7 +700,7 @@ def build_script_prompt(
         )
 
     if channel_name or channel_niche or channel_settings:
-        sections.append("\n### Channel Context")
+        sections.append("\n### Channel Context (descriptive; user creative notes take priority)")
         if channel_name:
             sections.append(f"- **Channel Name**: {channel_name}")
         if channel_niche:
@@ -727,11 +719,9 @@ def build_script_prompt(
         sections.append(f"- **Revision Instruction**: {revision_instruction}")
         sections.append(f"- **Previous Script**: {json.dumps(previous_script, indent=2)}")
 
-    min_w_str = f"between {target_word_range[0]} and {target_word_range[1]} words" if target_word_range else "within the target word count"
     sections.append(
-        "\n## Instructions\n"
-        f"Generate a structured script whose spoken narration is approximately {min_w_str}, "
-        "written in natural, conversational spoken English, conforming to the ScriptOutput schema."
+        "\n## Output\n"
+        "Return a structured ScriptOutput conforming to the schema."
     )
 
     return "\n".join(sections)

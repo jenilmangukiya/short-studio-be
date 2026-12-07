@@ -1,7 +1,7 @@
 """Regression tests for Phase 2: Script & Narration Correctness.
 
 Verifies:
-1. Production instruction / meta-framing leakage detection (e.g. 'picture a fictional farmer')
+1. Production instruction leakage is detected without blocking legitimate fictional framing
 2. Legitimate usage of words like 'fictional' or 'imagine' passes without false flags
 3. Deflated hook-payoff dynamics (e.g. 'How could an ocean vanish? It didn't') is caught
 4. Diverse genre hooks (history, science, nature, product) pass validation cleanly
@@ -56,7 +56,7 @@ def test_validator_detects_production_instruction_leakage():
     """Verify soft-checks detect backstage instructions and meta-framing leaking into dialogue."""
     hook = "Why did temperatures drop across the globe in eighteen sixteen?"
     leaked_body = (
-        "Picture a fictional farmer in New England waking up to frozen corn in July. "
+        "Picture a farmer in New England waking up to frozen corn in July. "
         "Keep the farmer fictional and representative of ordinary people facing the disaster. "
         "The real culprit was thousands of miles away on an island in Indonesia. "
         "Mount Tambora had blown one hundred cubic kilometers of ash into the stratosphere. "
@@ -86,6 +86,19 @@ def test_validator_allows_legitimate_contextual_words():
     assert not any("leaks internal production instructions" in i.lower() for i in issues)
 
 
+def test_validator_allows_clear_fictional_framing_and_hybrid_explanation():
+    hook = "Imagine a town where every shadow leaves at night."
+    body = (
+        "This is a fictional story, but the science in it is real. When sound reaches your ears through the air, "
+        "it carries one version of your voice. Vibrations through the bones of your head carry another, "
+        "which can make your own voice sound deeper while you speak. A recording mostly captures the airborne sound."
+    )
+    script = _make_script(hook=hook, body=body)
+    issues = evaluate_script_quality(script, target_word_range=(60, 110))
+
+    assert not any("leaks internal production instructions" in issue.lower() for issue in issues)
+
+
 def test_build_script_prompt_isolates_backstage_directives():
     """Verify build_script_prompt isolates protagonist archetypes and creative constraints as backstage notes."""
     cd_data = {
@@ -104,19 +117,41 @@ def test_build_script_prompt_isolates_backstage_directives():
     }
 
     prompt = build_script_prompt(
-        rules_text="Base Rules",
+        rules_text=load_prompt_template()[0],
         topic="The Ocean That Disappeared Overnight",
         description="Historical climate anomaly",
         creative_direction_data=cd_data,
     )
 
     # Narrative framing should be labeled
-    assert "Approved Creative Direction (Story Narrative Framing)" in prompt
-    # Backstage directives must be explicitly marked as internal and forbidden to narrate
-    assert "Production Directives & Internal Guardrails (INTERNAL ONLY — DO NOT NARRATE)" in prompt
-    assert "Character Staging / Protagonist Archetype (Internal Note)" in prompt
-    assert "Factual & Creative Guardrails (Internal Notes)" in prompt
-    assert "NEVER narrate these instructions or use phrases like 'fictional character'" in prompt
+    assert "### Approved Creative Treatment" in prompt
+    assert "Central Thesis (backstage context; do not narrate as a conclusion)" in prompt
+    assert "Internal Character and Factual Notes" in prompt
+    assert "Character Staging (internal context)" in prompt
+    assert "Factual & Creative Guardrails (internal context)" in prompt
+    assert "NEVER narrate these instructions" not in prompt
+
+
+def test_script_runtime_prompt_keeps_thesis_and_takeaway_backstage_and_prioritizes_user_notes():
+    cd_data = {
+        "central_thesis": "The useful summary of the topic.",
+        "tone": "curious",
+        "narrative_plan": {"audience_takeaway": "The intended lesson."},
+    }
+    prompt = build_script_prompt(
+        rules_text=load_prompt_template()[0],
+        topic="A surprising event",
+        description="Tell this as a suspenseful story.",
+        channel_name="Fact School",
+        channel_niche="Daily Lessons",
+        creative_direction_data=cd_data,
+    )
+
+    assert "User Creative Notes (priority over adaptive defaults)" in prompt
+    assert "Central Thesis (backstage context; do not narrate as a conclusion)**: The useful summary" in prompt
+    assert "Audience Takeaway (backstage context; do not narrate or restate as a conclusion)**: The intended lesson" in prompt
+    assert "Follow explicit user creative notes over adaptive defaults" in prompt
+    assert "Treat channel name, niche, and settings as descriptive context" in prompt
 
 
 # ==============================================================================
@@ -166,16 +201,44 @@ def test_prompt_template_supports_diverse_genres():
 
     # Channel-specific hardcoding must be removed from prompt template
     assert '("Hidden Facts About Everyday Things")' not in rules_text
-    assert "High-Retention Short-Form Storytelling" in rules_text
-    assert "history, science, mysteries, nature, engineering" in rules_text
+    assert "professional short-form storyteller and scriptwriter" in rules_text
+    assert "captures attention, sustains interest, and gives the viewer a worthwhile experience" in rules_text
+    assert "broad global audience, including people who are learning English" in rules_text
 
     # Cross-genre angle guidance must be present
-    assert "Engineering / Objects" in rules_text or "Engineering" in rules_text
-    assert "Nature / Science" in rules_text or "Science" in rules_text
-    assert "History / Science" in rules_text or "History" in rules_text
+    assert "Adapt the delivery to the subject and approved creative treatment" in rules_text
+    assert "Prefer familiar words, concrete nouns, and active verbs" in rules_text
+    assert "easy to understand on first hearing" in rules_text
+    assert "Let important moments add a discovery, consequence, or change in understanding" in rules_text
+    assert "Let suspense, personality, and emotion emerge naturally from the premise and treatment" in rules_text
+    assert "the approved creative treatment" in rules_text
+    assert "For factual treatments, keep real events" in rules_text
+    assert "For fiction, invent characters, events, and details freely" in rules_text
+    assert "For hybrids, keep the scientific or historical explanation accurate" in rules_text
 
-    # Backstage isolation rule must be present
-    assert "Production & Directorial Isolation Rule" in rules_text
+
+def test_script_template_includes_reference_narrations_as_benchmarks_not_sources_or_templates():
+    rules_text, _ = load_prompt_template()
+
+    for title in (
+        "Every Time Someone Says Your Name, You Get $1",
+        "The Ocean Pulls Back",
+        "The Stairs to Heaven",
+        "Capture the Flag vs. Forest Things",
+        "Every Tuesday at Noon, the Floor Turns Into Lava",
+        "The Stairs That Catch Thieves",
+    ):
+        assert f"### {title}" in rules_text
+    assert "creative quality benchmarks, not templates or factual sources" in rules_text
+    assert "keep the story, characters, setting, and wording original" in rules_text
+
+
+def test_script_schema_description_allows_any_approved_treatment():
+    description = ScriptOutput.model_fields["narration"].description
+    assert "coherent narration suited to the approved creative treatment" in description
+    assert "unfold as one connected story" not in description
+
+
 
 
 def test_product_explainer_genre_remains_fully_supported():
