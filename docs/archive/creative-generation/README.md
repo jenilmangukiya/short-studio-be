@@ -1,0 +1,13 @@
+# Creative Generation History
+
+These reports preserve prior audits, design decisions, and experiment plans for reference. They describe earlier prompt versions and should not be treated as current implementation instructions. The current unified architecture proposal is [`docs/UNIFIED_CREATIVE_IMPLEMENTATION_PLAN.md`](../../UNIFIED_CREATIVE_IMPLEMENTATION_PLAN.md); the current prompt templates and runtime builders remain the source of truth.
+
+| Archived report | Historical value | Superseded by / current status |
+| --- | --- | --- |
+| `ADAPTIVE_STORYTELLING_DESIGN.md` | Records the decision to avoid a Creative Objective selector, new user inputs, and separate modes; recommends using the existing adaptive schema and improving the CD-to-Script handoff. | The prompt refinements and later reference-guided design replaced this proposal. Its Phase B recommendations are historical. |
+| `CREATIVE_GENERATION_AUDIT.md` | Detailed evidence about the educational runtime instructions, saved generation examples, model/prompt flow, and downstream consumers at the time of the audit. | Captures Creative Direction v7 / Script v5 and an earlier application state. Use it for historical evidence only. |
+| `script_generation_pipeline_audit.md` | Earlier pipeline audit with complete prompt/configuration observations and limitations from its checkout. | Captures Creative Direction v5 / Script v3. Its report could not access Eiffel records in that checkout, unlike the later audit; preserve that difference as historical evidence rather than treating both reports as one current result. |
+| `NARRATION_FIRST_CREATIVE_DESIGN.md` | Explains the tradeoffs between Script-first, unified generation, and the existing staged approach; proposes a reversible manual-duration experiment and identifies duration/approval dependencies. | The four later unified experiments and in-memory compatibility work are reflected in the current implementation plan. The experiment proposal is complete history, not a pending instruction. |
+| `REFERENCE_GUIDED_STORYTELLING_DESIGN.md` | Preserves the reasoning for static examples, factual/fictional boundaries, treatment flexibility, and not adding selectors or schema fields. | Its “Script-only references” recommendation predates the later decision to include the same shared examples in both Creative Direction v11 and Script v8. |
+
+The active reference analysis and prompt resource remain at [`STORYTELLING_REFERENCE_ANALYSIS.md`](../../../STORYTELLING_REFERENCE_ANALYSIS.md) and [`app/prompts/storytelling_references.md`](../../../app/prompts/storytelling_references.md). These are current source/provenance materials, not archived prompt instructions.

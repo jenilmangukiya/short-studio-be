@@ -2,19 +2,21 @@
 
 ## Purpose and architecture
 
-Shorts Studio is a FastAPI and PostgreSQL backend for producing vertical short-form videos. A video progresses through the queued pipeline:
+Shorts Studio is a FastAPI and PostgreSQL backend for producing vertical short-form videos. A new video progresses through the queued pipeline:
 
-`script → storyboard → images → voiceover → render → subtitles`
+`creative_direction → script → video_bible → storyboard → images → voiceover → render → subtitles`
 
 Pipeline state lives in PostgreSQL through `Video`, `VideoStep`, revisions, and `PipelineJob`. The REST API creates or edits work and enqueues jobs. QueueWorker claims and leases jobs, executes the relevant step, persists output and revisions, and handles retry, cancellation, and stale execution. Keep generation on these normal entry points so lease checks, state transitions, revision history, and error handling remain consistent.
 
-The current next phase is **Phase 3G.3, fresh end-to-end automatic video generation**. Preflight is complete, but generation has not been requested or started. Required inputs are a topic, target duration or duration mode, audience/creative angle, and any factual or creative constraints. The database was reachable during the latest read-only check. It contained 145 completed and 2 dead-letter jobs, with no queued or running jobs. Docker showed the database service running. API and worker services were not listed as running in Compose at that time.
+The current architecture proposal for unifying Creative Direction and Script is documented in `docs/UNIFIED_CREATIVE_IMPLEMENTATION_PLAN.md`. It is a plan only; implementation and Phase 0 have not started. The older Phase 3G.3 generation preflight is deferred and its operational findings must be rechecked before any future run.
 
 ## Story, duration, and visual planning
 
 Creative Direction automatically selects a treatment from the subject and user notes. Script supports factual stories, original fiction, hybrids, comedy, mystery, and direct explanations. Factual invention limits are scoped to factual material; hybrid scenes can be fictional while factual claims remain accurate and distinguishable. Six reconstructed narration examples are loaded from the shared `app/prompts/storytelling_references.md` resource into both Creative Direction and Script as craft benchmarks, not templates or factual sources. Both runtime prompt hashes include this resource; Script remains v8 with unchanged effective content. Creative-direction thesis and audience takeaway remain backstage planning aids. Hook consistency, duration and word budgets, narration formatting, and TTS requirements remain production contracts.
 
-Creative direction resolves duration before script generation. Manual duration takes precedence. Otherwise the current creative-direction result supplies a recommendation. Downstream generation fails when required duration is unavailable rather than silently using stale or implicit defaults. Word budgets scale with duration and speaking rate.
+Creative direction resolves duration before script generation. Manual duration takes precedence. Otherwise the current creative-direction result supplies a recommendation. Downstream generation fails when required duration is unavailable rather than silently using stale or implicit defaults. Word budgets scale with duration and speaking rate. The proposed unified-stage design and its compatibility findings are documented in `docs/UNIFIED_CREATIVE_IMPLEMENTATION_PLAN.md`; that plan is not implemented yet.
+
+`STORYTELLING_REFERENCE_ANALYSIS.md` documents the provenance and analysis of the six reconstructed craft examples used by the shared `app/prompts/storytelling_references.md` prompt resource. Historical proposals and audits are indexed in `docs/archive/creative-generation/README.md`; they record earlier prompt versions and are not current implementation guidance.
 
 Storyboard planning preserves narration verbatim while mapping it to scenes and visual beats. Visual storyboard generation is separate from audio planning. Scene images are retrieved against canonical beat identities. Motion is beat-level and follows the canonical motion schema. Motion-only edits preserve generated visual assets and avoid invalidating unrelated work. Rollback, re-resolution, and force-refresh paths revalidate assets as required.
 
@@ -62,7 +64,7 @@ These are historical baselines. Run relevant tests after code changes or when th
 
 ## Next phase
 
-Proceed with Phase 3G.3 only when the user supplies generation inputs and authorizes normal REST API plus QueueWorker execution. Recheck database and worker readiness, provider selection, and any costs at that time. Keep audio discovery disabled throughout.
+The next planned architecture work is Phase 0 in `docs/UNIFIED_CREATIVE_IMPLEMENTATION_PLAN.md`. It has not started. Do not infer authorization for generation, production data writes, or later implementation phases from the existence of that plan. The earlier Phase 3G.3 end-to-end generation plan is deferred; if resumed, recheck database and worker readiness, provider selection, and any costs at that time. Keep audio discovery disabled throughout.
 
 ## REST API and queue lifecycle
 
