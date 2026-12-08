@@ -64,7 +64,7 @@ from app.db import Base
 from app.exceptions import PipelineError
 from app.llm.base import LLMError, LLMResult
 from app.models import Channel, PipelineJob, User, Video, VideoStep
-from app.pipeline import init_steps, request_audio_plan_regeneration
+from app.pipeline import LEGACY_EIGHT_STEPS, init_steps, request_audio_plan_regeneration
 from app.queue.engine import claim_next_job, complete_job, enqueue_step_job
 from app.steps.storyboard import (
     BeatMotionPlan,
@@ -843,7 +843,7 @@ def test_explicit_audio_replan_shares_canonical_planner_and_preserves_plan_on_fa
         )
         db.add(video)
         db.flush()
-        init_steps(db, video)
+        init_steps(db, video, steps=LEGACY_EIGHT_STEPS)
         db.flush()
 
         st_map = {s.name: s for s in video.steps}
@@ -976,7 +976,7 @@ def test_queue_fencing_aborts_before_stage2_audio_llm_without_degraded_fallback(
         )
         db.add(video)
         db.flush()
-        init_steps(db, video)
+        init_steps(db, video, steps=LEGACY_EIGHT_STEPS)
         db.flush()
 
         st_map = {s.name: s for s in video.steps}
@@ -1073,10 +1073,10 @@ def test_queue_completion_works_for_both_approval_modes_in_eight_step_pipeline(
         )
         db.add(video)
         db.flush()
-        init_steps(db, video)
+        init_steps(db, video, steps=LEGACY_EIGHT_STEPS)
         db.flush()
 
-        # Verify 8-step pipeline preserved (no 9th step!)
+        # This fixture exercises a persisted legacy eight-step record.
         assert [s.name for s in video.steps] == [
             "creative_direction",
             "script",

@@ -20,6 +20,7 @@ import socket
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 import uuid
@@ -94,6 +95,7 @@ from app.db import Base
 from app.llm.types import LLMResult
 from app.models import Channel, PipelineJob, User, Video, VideoStep
 from app.pipeline import (
+    LEGACY_EIGHT_STEPS,
     init_steps,
     record_revision,
     request_audio_regeneration,
@@ -1168,7 +1170,7 @@ def test_queue_worker_canonical_planner_uses_discovery_while_sync_http_stays_loc
     video = Video(channel_id=channel.id, topic="Polar Ice", status="in_progress")
     db.add(video)
     db.flush()
-    init_steps(db, video)
+    init_steps(db, video, steps=LEGACY_EIGHT_STEPS)
     db.flush()
     st_map = {s.name: s for s in video.steps}
     st_map["creative_direction"].status = "done"
@@ -1409,7 +1411,7 @@ def test_initial_canonical_planner_registry_wiring_and_remix_isolation(
     video = Video(channel_id=channel.id, topic="Polar Ice", status="in_progress")
     db.add(video)
     db.flush()
-    init_steps(db, video)
+    init_steps(db, video, steps=LEGACY_EIGHT_STEPS)
     db.flush()
     sm = {s.name: s for s in video.steps}
     for nm in ("creative_direction", "script", "video_bible", "storyboard", "images", "voiceover", "render"):
@@ -1581,18 +1583,19 @@ def test_socket_reads_share_absolute_deadline():
     assert [call.args for call in socket_stream.read.call_args_list] == [(1024, 5), (1024, 1)]
 
 
-def test_inspection_steps_share_absolute_deadline(tmp_path):
+def test_inspection_steps_share_absolute_deadline(tmp_path, monkeypatch):
+    import app.audio.inspector as inspector
     from app.audio.inspector import _run_media
 
     path = tmp_path / "input.wav"
     path.touch()
     command = ["ffprobe", "-protocol_whitelist", "file", str(path)]
-    with patch("app.audio.inspector.time.monotonic", side_effect=[100, 104, 105]), patch(
-        "app.audio.inspector.subprocess.run"
-    ) as run:
+    ticks = iter([100, 104, 105])
+    monkeypatch.setattr(inspector, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    with patch("app.audio.inspector.subprocess.run") as run:
         for _ in range(2):
             _run_media(command, path, isolated_input=True, deadline_monotonic=105, timeout=30)
         with pytest.raises(subprocess.TimeoutExpired):
             _run_media(command, path, isolated_input=True, deadline_monotonic=105, timeout=30)
-    assert [call.kwargs["timeout"] for call in run.call_args_list] == [5, 1]
+    assert [call.kwargs["timeout"] for call in run.call_args_list] == pytest.approx([5, 1], abs=0.01)
     assert all(call.args[0][-1] == "fd:" for call in run.call_args_list)

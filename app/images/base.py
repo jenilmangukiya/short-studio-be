@@ -14,6 +14,7 @@ from .exceptions import (
     ImageTimeoutError,
 )
 from .types import ImageResult
+from app.operations import operation_scope, ensure_active
 
 
 class BaseImageProvider(ABC):
@@ -81,35 +82,32 @@ class BaseImageProvider(ABC):
         Returns:
             ImageResult containing the image bytes and call metadata.
         """
-        start = time.perf_counter()
-
-        if reference_images is not None:
-            if not self.accepts_reference_images:
-                raise ImageProviderError(
-                    f"Provider '{self.provider_name}' does not support reference conditioning."
-                )
-            image_bytes, in_tokens, out_tokens, tot_tokens = self._execute_generate(
-                prompt=prompt,
-                size=size,
-                quality=quality,
-                reference_images=reference_images,
-            )
-        else:
-            if self.accepts_reference_images:
+        with operation_scope(
+            "image.generate",
+            timeout_seconds=self.timeout_seconds * 2,
+            provider=self.provider_name,
+            model=self.model,
+            persist_state=False,
+        ):
+            start = time.perf_counter()
+            if reference_images is not None:
+                if not self.accepts_reference_images:
+                    raise ImageProviderError(
+                        f"Provider '{self.provider_name}' does not support reference conditioning."
+                    )
                 image_bytes, in_tokens, out_tokens, tot_tokens = self._execute_generate(
-                    prompt=prompt,
-                    size=size,
-                    quality=quality,
-                    reference_images=None,
+                    prompt=prompt, size=size, quality=quality, reference_images=reference_images,
+                )
+            elif self.accepts_reference_images:
+                image_bytes, in_tokens, out_tokens, tot_tokens = self._execute_generate(
+                    prompt=prompt, size=size, quality=quality, reference_images=None,
                 )
             else:
                 image_bytes, in_tokens, out_tokens, tot_tokens = self._execute_generate(
-                    prompt=prompt,
-                    size=size,
-                    quality=quality,
+                    prompt=prompt, size=size, quality=quality,
                 )
-
-        latency = time.perf_counter() - start
+            ensure_active()
+            latency = time.perf_counter() - start
 
         return ImageResult(
             image_bytes=image_bytes,

@@ -52,6 +52,7 @@ from app.audio.timeline import (
 )
 from app.schemas import BeatMotionPlan
 from app.config import settings
+from app.operations import operation_scope, report_progress, run_subprocess
 from app.db import atomic_promote_audio_remux, atomic_promote_file
 from app.models import Video, VideoStep
 from app.styles import canonical_snapshot_hash, resolve_visual_style_preset
@@ -80,13 +81,14 @@ def _probe_video_file(file_path: Path) -> dict[str, Any]:
     ]
 
     try:
-        proc = subprocess.run(
+        proc = run_subprocess(
             cmd,
+            operation="render.ffprobe",
+            timeout_seconds=30.0,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             check=True,
-            timeout=30.0,
         )
         return json.loads(proc.stdout)
     except subprocess.CalledProcessError as exc:
@@ -159,15 +161,21 @@ def _resolve_aligned_bounds(
         scenes.append(entry)
 
     try:
-        alignment, alignment_hash, reused = load_or_compute_alignment(
-            video_id=video.id,
-            storage_root=storage_root,
-            sorted_scenes=scenes,
-            narration_script=vo_data.get("narration_script") or inner.get("narration_script"),
-            continuous_audio_abs=continuous_audio_abs,
-            audio_hash=vo_data.get("audio_hash") or inner.get("audio_hash"),
-            provider=aligner,
-        )
+        with operation_scope(
+            "render.align_narration",
+            timeout_seconds=settings.render_timeout_seconds,
+            provider=aligner.provider_name,
+            model=aligner.model,
+        ):
+            alignment, alignment_hash, reused = load_or_compute_alignment(
+                video_id=video.id,
+                storage_root=storage_root,
+                sorted_scenes=scenes,
+                narration_script=vo_data.get("narration_script") or inner.get("narration_script"),
+                continuous_audio_abs=continuous_audio_abs,
+                audio_hash=vo_data.get("audio_hash") or inner.get("audio_hash"),
+                provider=aligner,
+            )
         timings = compute_aligned_scene_timings(scenes, alignment, continuous_duration)
     except SubtitleError:
         return None, "estimated", None, False
@@ -1489,7 +1497,14 @@ def generate_render_step(
                 },
             }
 
-        for idx in all_indices:
+        report_progress(
+            "render.encode_scenes",
+            0,
+            len(all_indices),
+            label="rendered scenes",
+            force=True,
+        )
+        for scene_progress_idx, idx in enumerate(all_indices, start=1):
             img_rel = valid_images[idx]["file"]
             img_abs = (storage_root / img_rel).resolve()
             if not img_abs.is_file():
@@ -1656,13 +1671,15 @@ def generate_render_step(
                 ]
 
                 try:
-                    subprocess.run(
+                    run_subprocess(
                         seg_cmd,
+                        operation=f"render.ffmpeg_beat_{b_id}",
+                        timeout_seconds=timeout_sec,
+                        persist_state=False,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,
                         check=True,
-                        timeout=timeout_sec,
                     )
                 except subprocess.CalledProcessError as exc:
                     err_tail = exc.stderr[-500:] if exc.stderr else "Unknown error"
@@ -1674,6 +1691,14 @@ def generate_render_step(
                     raise PipelineError(f"FFmpeg produced empty segment file for beat {b_id} (scene {idx})")
 
                 segment_paths.append(seg_path)
+
+            report_progress(
+                "render.encode_scenes",
+                scene_progress_idx,
+                len(all_indices),
+                label="rendered scenes",
+                force=scene_progress_idx == len(all_indices),
+            )
 
         # 8. Concatenate segments and mux continuous narration audio
         concat_file = temp_dir / "concat_list.txt"
@@ -1691,13 +1716,14 @@ def generate_render_step(
             str(temp_video_mp4),
         ]
         try:
-            subprocess.run(
+            run_subprocess(
                 concat_cmd,
+                operation="render.ffmpeg_concat",
+                timeout_seconds=timeout_sec,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 check=True,
-                timeout=timeout_sec,
             )
         except subprocess.CalledProcessError as exc:
             err_tail = exc.stderr[-500:] if exc.stderr else "Unknown error"
@@ -1736,13 +1762,14 @@ def generate_render_step(
             temp_final_mp4=temp_final_mp4,
         )
         try:
-            subprocess.run(
+            run_subprocess(
                 mux_cmd,
+                operation="render.ffmpeg_audio_mux",
+                timeout_seconds=timeout_sec,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 check=True,
-                timeout=timeout_sec,
             )
         except subprocess.CalledProcessError as exc:
             err_tail = exc.stderr[-500:] if exc.stderr else "Unknown error"
@@ -1837,6 +1864,8 @@ def generate_render_step(
             expected_style_id=render_start_style_id,
             expected_execution_id=execution_id,
             step_name="render",
+            expected_job_id=getattr(step, "_job_id", None) if step is not None else None,
+            expected_lease_token=getattr(step, "_lease_token", None) if step is not None else None,
         )
         final_mp4_path = Path(promoted_path)
         video.output_path = str(final_mp4_path)

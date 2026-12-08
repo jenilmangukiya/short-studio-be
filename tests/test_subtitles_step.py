@@ -21,6 +21,8 @@ from app.config import settings
 from app.db import Base
 from app.models import Channel, User, Video, VideoStep
 from app.pipeline import LEGACY_STEPS, STEPS, HANDLERS, init_steps, rerun_step
+from app.schemas import CreativeDirectionOutput, ProtagonistConfig
+from app.steps.script import ScriptOutput
 from app.steps.subtitles import PipelineError, generate_subtitles_step
 from app.subtitles import (
     BaseSubtitleProvider,
@@ -578,7 +580,11 @@ def test_download_endpoint_rejects_stale_or_regenerating_captioned_output(
         session.flush()
 
         video = Video(
-            channel_id=channel.id, topic="Stale Caption Guard", status="completed"
+            channel_id=channel.id,
+            topic="Stale Caption Guard",
+            status="completed",
+            duration_mode="manual",
+            target_duration=60,
         )
         session.add(video)
         session.flush()
@@ -591,12 +597,35 @@ def test_download_endpoint_rejects_stale_or_regenerating_captioned_output(
         captioned_mp4.write_bytes(b"OLD_CAPTIONED_MP4_CONTENT")
         video.output_path = str(raw_mp4)
 
-        init_steps(session, video, steps=LEGACY_STEPS)
+        init_steps(session, video, steps=STEPS)
         for s in video.steps:
             s.status = "done"
             s.output = {"ok": True}
-        video.steps[0].output = {"script": {"narration": "Original narration"}}
-        video.steps[5].output = {
+        old_narration = "Original narration. " + " ".join(["A clear detail changes what happens next." for _ in range(32)])
+        script = ScriptOutput(
+            title="Stale Caption Guard",
+            hook="Original narration.",
+            narration=old_narration,
+        )
+        direction = CreativeDirectionOutput(
+            format_archetype="narrative_story",
+            storytelling_angle="A small discovery changes the next decision.",
+            central_thesis="A discovery changes what the character believes.",
+            tone="curious",
+            protagonist_config=ProtagonistConfig(
+                human_presence="single", archetype_summary="A witness to the discovery."
+            ),
+            recommended_duration_seconds=60,
+            resolved_target_duration=60,
+            duration_rationale="Manual target fixture.",
+        )
+        video.steps[0].output = {
+            "script": script.model_dump(),
+            "creative_direction": direction.model_dump(),
+            "warnings": [],
+            "meta": {"provider": "mock", "model": "fixture"},
+        }
+        video.steps[6].output = {
             "subtitles": {
                 "segments": [
                     {
@@ -617,15 +646,19 @@ def test_download_endpoint_rejects_stale_or_regenerating_captioned_output(
         resp_ok = download(video=video, captioned=True)
         assert resp_ok.path == str(captioned_mp4)
 
-        # Inline-edit script narration -> downstream steps (including subtitles) become stale
+        # Edit the unified package -> all downstream stages, including subtitles, become stale.
+        new_narration = "Original narration. " + " ".join(["A new clue changes the outcome." for _ in range(34)])
         update_step_content(
             session,
             video,
-            "script",
-            {"script": {"narration": "Revised narration text"}},
+            "creative",
+            {
+                "script": {"narration": new_narration},
+                "creative_direction": {"storytelling_angle": "A new clue changes the outcome."},
+            },
             "Revise narration",
         )
-        assert video.steps[5].status == "stale"
+        assert video.steps[6].status == "stale"
 
         # Old captioned_mp4 still exists on disk, but download(captioned=True) must reject it as outdated (409)
         with pytest.raises(HTTPException) as exc_stale:
@@ -634,11 +667,11 @@ def test_download_endpoint_rejects_stale_or_regenerating_captioned_output(
         assert "outdated" in str(exc_stale.value.detail).lower()
 
         # Reset all upstream steps to done, and test inline-editing subtitles directly
-        for s in video.steps[:5]:
+        for s in video.steps[:6]:
             s.status = "done"
         video.output_path = str(raw_mp4)
-        video.steps[5].status = "done"
-        video.steps[5].output["meta"]["captioned_burned"] = True
+        video.steps[6].status = "done"
+        video.steps[6].output["meta"]["captioned_burned"] = True
         session.commit()
 
         update_step_content(
@@ -660,8 +693,8 @@ def test_download_endpoint_rejects_stale_or_regenerating_captioned_output(
             },
             "Edit subtitle text",
         )
-        assert video.steps[5].status == "stale"
-        assert video.steps[5].output["meta"]["captioned_burned"] is False
+        assert video.steps[6].status == "stale"
+        assert video.steps[6].output["meta"]["captioned_burned"] is False
 
         with pytest.raises(HTTPException) as exc_sub_stale:
             download(video=video, captioned=True)

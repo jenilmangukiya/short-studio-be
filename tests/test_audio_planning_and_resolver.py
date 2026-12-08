@@ -46,7 +46,7 @@ from app.audio.types import AudioAsset, AudioLicense, AudioTimeRegion
 from app.config import settings
 from app.db import Base
 from app.models import Channel, PipelineJob, User, Video
-from app.pipeline import PipelineError, init_steps, rollback_step, update_step_content
+from app.pipeline import LEGACY_EIGHT_STEPS, PipelineError, init_steps, rollback_step, update_step_content
 from app.schemas import StoryboardBeat, VideoBibleOutput
 from app.steps.storyboard import (
     SceneInput,
@@ -1288,7 +1288,7 @@ def test_audio_only_storyboard_edit_and_rollback_preserve_images_voiceover_and_m
         video = Video(channel_id=channel.id, topic="History", status="completed", output_path="final.mp4")
         db.add(video)
         db.flush()
-        init_steps(db, video)
+        init_steps(db, video, steps=LEGACY_EIGHT_STEPS)
 
         narration = "Waves struck the wooden hull."
         base_sb_output = {
@@ -1808,7 +1808,7 @@ def test_storyboard_edit_rebuilds_plan_blocks_spoofing_and_supports_combined_mot
         video = Video(channel_id=channel.id, topic="History", status="completed", output_path="final.mp4")
         db.add(video)
         db.flush()
-        init_steps(db, video)
+        init_steps(db, video, steps=LEGACY_EIGHT_STEPS)
 
         narration = "Waves struck the wooden hull."
         step_intent = AudioIntention(

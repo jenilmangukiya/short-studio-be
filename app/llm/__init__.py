@@ -7,6 +7,8 @@ from .exceptions import (
     LLMProviderError,
     LLMRateLimitError,
     LLMTimeoutError,
+    LLMTransientError,
+    LLMValidationError,
     LLMTruncatedError,
 )
 from .router import (
@@ -25,6 +27,8 @@ __all__ = [
     "LLMConfigError",
     "LLMRateLimitError",
     "LLMTimeoutError",
+    "LLMTransientError",
+    "LLMValidationError",
     "LLMProviderError",
     "LLMTruncatedError",
     "ALLOWED_TASKS",

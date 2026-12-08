@@ -12,6 +12,7 @@ import numpy as np
 import soundfile as sf
 
 from app.config import settings
+from app.operations import report_progress
 
 from .base import BaseVoiceoverProvider
 from .exceptions import VoiceoverError, VoiceoverProviderError
@@ -531,6 +532,13 @@ def generate_continuous_audio(
         chunks = [clean_text]
 
     start_time = time.perf_counter()
+    report_progress(
+        "voiceover.synthesize_chunks",
+        0,
+        len(chunks),
+        label="narration chunks synthesized",
+        force=True,
+    )
 
     if len(chunks) == 1:
         # If target_duration was specified for mock, subtract paddings if positive
@@ -540,6 +548,13 @@ def generate_continuous_audio(
 
         res = provider.generate(
             text=chunks[0], voice=voice, speed=speed, target_duration=adj_target
+        )
+        report_progress(
+            "voiceover.synthesize_chunks",
+            1,
+            1,
+            label="narration chunks synthesized",
+            force=True,
         )
         if start_silence > 0.0 or end_silence > 0.0:
             comb_bytes, sample_rate, total_duration = concatenate_audio_segments(
@@ -555,10 +570,17 @@ def generate_continuous_audio(
     segments: list[tuple[bytes, int]] = []
     total_calls = 0
 
-    for chunk in chunks:
+    for chunk_idx, chunk in enumerate(chunks, start=1):
         chunk_res = provider.generate(text=chunk, voice=voice, speed=speed)
         total_calls += getattr(chunk_res, "inference_calls", 1) or 1
         segments.append((chunk_res.audio_bytes, chunk_res.sample_rate))
+        report_progress(
+            "voiceover.synthesize_chunks",
+            chunk_idx,
+            len(chunks),
+            label="narration chunks synthesized",
+            force=chunk_idx == len(chunks),
+        )
 
     inter_chunk_gaps = compute_inter_chunk_gaps(
         chunks, hook_pause_seconds=hook_pause

@@ -1,4 +1,4 @@
-"""Tests for Phase 1: 8-Step Pipeline State Machine & Legacy 6-Step Compatibility."""
+"""Pipeline state machine tests for unified creative and legacy workflow compatibility."""
 import uuid
 from contextlib import contextmanager
 import pytest
@@ -64,13 +64,12 @@ def _create_test_video(session: Session, require_approval: bool = True, steps: l
     return video
 
 
-def test_eight_step_pipeline_initialization(db_session):
-    """New videos initialize with all 8 steps in deterministic order with position 0..7."""
+def test_new_video_pipeline_initializes_seven_stages(db_session):
+    """New videos initialize with one creative stage followed by six production stages."""
     video = _create_test_video(db_session)
-    assert len(video.steps) == 8
+    assert len(video.steps) == 7
     expected_steps = [
-        "creative_direction",
-        "script",
+        "creative",
         "video_bible",
         "storyboard",
         "images",
@@ -85,10 +84,33 @@ def test_eight_step_pipeline_initialization(db_session):
     assert video.status == "in_progress"
 
 
-def test_eight_step_execution_and_gatekeeping(db_session, monkeypatch):
-    """Test sequential execution, revisions, and approval gates across the 8-step pipeline."""
-    monkeypatch.setattr(settings, "llm_provider", "mock")
+def test_unified_creative_execution_and_gatekeeping(db_session, monkeypatch):
+    """One package gets one approval and advances directly to Video Bible."""
     video = _create_test_video(db_session, require_approval=True)
+
+    from app.pipeline import HANDLERS
+    from app.schemas import CreativeDirectionOutput, ProtagonistConfig
+    from app.steps.script import ScriptOutput
+    synthetic_package = {
+        "script": ScriptOutput(
+            title="A synthetic test story",
+            hook="A blue door opened at noon.",
+            narration="A blue door opened at noon. The town gathered to see what would happen next.",
+            claims_to_verify=[],
+        ).model_dump(),
+        "creative_direction": CreativeDirectionOutput(
+            format_archetype="narrative_story",
+            storytelling_angle="A town responds to a strange discovery.",
+            central_thesis="A discovery changes the town.",
+            tone="curious",
+            protagonist_config=ProtagonistConfig(human_presence="contextual"),
+            recommended_duration_seconds=30,
+            resolved_target_duration=30,
+        ).model_dump(),
+        "warnings": [],
+        "meta": {"provider": "mock", "model": "synthetic", "attempts": 1},
+    }
+    monkeypatch.setitem(HANDLERS, "creative", lambda video, prev, step: synthetic_package)
 
     @contextmanager
     def _mock_session_local():
@@ -96,62 +118,53 @@ def test_eight_step_execution_and_gatekeeping(db_session, monkeypatch):
 
     monkeypatch.setattr("app.pipeline.SessionLocal", _mock_session_local)
 
-    # 1. First step claimed must be creative_direction
+    # 1. The first stage is the single creative package.
     step0 = claim_next_step(db_session, video.id)
-    assert step0.name == "creative_direction"
+    assert step0.name == "creative"
     assert step0.status == "running"
 
-    # Execute creative_direction
-    execute(video.id, "creative_direction", run_all=False)
+    execute(video.id, "creative", run_all=False)
     db_session.refresh(video)
 
     assert video.steps[0].status == "awaiting_approval"
+    assert "script" in video.steps[0].output
     assert "creative_direction" in video.steps[0].output
-    # Validate payload against Pydantic schema
-    parsed_cd = CreativeDirectionOutput.model_validate(video.steps[0].output["creative_direction"])
-    assert parsed_cd.format_archetype is not None
+    assert video.steps[0].output["script"]["narration"].startswith(
+        video.steps[0].output["script"]["hook"]
+    )
     assert video.steps[0].revisions_count == 1
 
     # 2. Cannot claim next step until step0 is approved
     with pytest.raises(PipelineError, match="awaiting approval"):
         claim_next_step(db_session, video.id)
 
-    # Approve creative_direction
-    approve_step(db_session, video, "creative_direction")
+    approve_step(db_session, video, "creative")
     assert video.steps[0].status == "done"
 
-    # 3. Next step claimed must be script
+    # 3. Next stage is directly Video Bible.
     step1 = claim_next_step(db_session, video.id)
-    assert step1.name == "script"
+    assert step1.name == "video_bible"
     assert step1.status == "running"
 
 
-def test_eight_step_rerun_invalidation(db_session):
-    """Rerunning a step marks only downstream steps stale while preserving upstream steps."""
+def test_creative_rerun_invalidates_every_downstream_stage(db_session):
+    """Rerunning the unified package marks all production stages stale."""
     video = _create_test_video(db_session, require_approval=True)
 
-    # Mark first 4 steps done
+    # Mark the first 4 stages done.
     for idx in range(4):
         video.steps[idx].status = "done"
         video.steps[idx].output = {f"step_{idx}": True}
     video.output_path = "/storage/test/final.mp4"
     db_session.commit()
 
-    # Rerun step 1: script
-    rerun_step(db_session, video, "script", prompt="Make the hook more punchy")
+    # Rerun the creative package as one indivisible revision.
+    rerun_step(db_session, video, "creative", prompt="Make the hook more punchy")
 
-    # Upstream step 0 (creative_direction) must remain done
-    assert video.steps[0].status == "done"
+    assert video.steps[0].status == "pending"
+    assert video.steps[0].user_prompt == "Make the hook more punchy"
 
-    # Step 1 (script) must become pending with user_prompt set
-    assert video.steps[1].status == "pending"
-    assert video.steps[1].user_prompt == "Make the hook more punchy"
-
-    # Downstream steps (video_bible pos 2, storyboard pos 3) must become stale
-    assert video.steps[2].status == "stale"
-    assert video.steps[3].status == "stale"
-    # Unreached steps remain pending
-    assert video.steps[4].status == "pending"
+    assert all(step.status == "stale" for step in video.steps[1:])
     assert video.output_path is None
 
 
@@ -180,11 +193,11 @@ def test_legacy_six_step_video_compatibility(db_session, monkeypatch):
     next_step.status = "done"
     db_session.commit()
 
-    # Rerunning script on legacy video invalidates only downstream 6-step items
-    rerun_step(db_session, video, "script", prompt="Rewrite script")
-    assert video.steps[0].status == "pending"
-    assert video.steps[1].status == "stale"
-    assert video.steps[2].status == "stale"
+    # Historical creative outputs remain readable, but no legacy script-only
+    # generation path is exposed after cutover.
+    with pytest.raises(PipelineError, match="cannot be regenerated independently"):
+        rerun_step(db_session, video, "script", prompt="Rewrite script")
+    assert video.steps[0].output["script"]["narration"] == "Legacy script text"
 
 
 def test_schemas_instantiation():

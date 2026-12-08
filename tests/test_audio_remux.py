@@ -20,6 +20,7 @@ import math
 import subprocess
 import tempfile
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -920,6 +921,7 @@ def test_atomic_promote_fencing_stale_rejection_and_missing_caption_staleness(db
         step_name="render",
         status="running",
         lease_token=lease_tok,
+        lease_expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
     )
     steps["render"].status = "running"
     db_session.add(job)
@@ -987,6 +989,7 @@ def test_atomic_promote_fencing_stale_rejection_and_missing_caption_staleness(db
         step_name="render",
         status="running",
         lease_token=lease_tok,
+        lease_expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
     )
     job.status = "cancelled"
     steps["render"].status = "running"

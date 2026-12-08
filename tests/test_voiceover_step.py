@@ -197,7 +197,7 @@ def test_voiceover_step_multi_scene_success(tmp_path, monkeypatch):
 
 
 def test_voiceover_step_failure_and_resume(tmp_path, monkeypatch):
-    """Verify that a failure during continuous generation records error and allows retry."""
+    """A failed attempt leaves output publication to the queue, not an empty payload."""
     monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
 
     video = DummyVideo()
@@ -212,11 +212,17 @@ def test_voiceover_step_failure_and_resume(tmp_path, monkeypatch):
 
     assert "Simulated voiceover failure" in str(exc_info.value)
 
-    # Check error persistence in step.output
-    assert step.output is not None
-    vo = step.output["voiceover"]
-    assert vo["complete"] is False
-    assert "Simulated voiceover failure" in step.output["error"]
+    assert step.output is None
+
+
+def test_voiceover_failure_preserves_previous_complete_checkpoint():
+    from app.steps.voiceover import _persist_failure
+
+    step = DummyStep()
+    previous = {"voiceover": {"complete": True, "items": [{"status": "ok"}]}, "audio_hash": "old"}
+    step.output = previous
+    _persist_failure(step, "later attempt failed")
+    assert step.output == previous
 
 
 def test_voiceover_step_retry_after_failure_succeeds(tmp_path, monkeypatch):
@@ -262,7 +268,7 @@ def test_voiceover_step_fatal_config_error_aborts_immediately(tmp_path, monkeypa
         generate_voiceover_step(video, prev, step, voiceover_provider=fatal_prov)
 
     assert "Missing Kokoro ONNX model" in str(exc_info.value)
-    assert step.output["voiceover"]["complete"] is False
+    assert step.output is None
 
     # Retry with working provider succeeds
     working_prov = CountingFakeVoiceoverProvider()
@@ -291,6 +297,8 @@ def test_voiceover_step_reuse_when_narration_unchanged(tmp_path, monkeypatch):
     assert prov2.call_count == 0  # Reused completely with 0 TTS calls
     assert out2["meta"]["scenes_reused"] == 2
     assert out2["meta"]["scenes_generated"] == 0
+    assert out2["meta"]["inference_calls"] == 0
+    assert out2["meta"]["latency_seconds"] == 0.0
     assert all(it["reused"] is True for it in out2["voiceover"]["items"])
 
 

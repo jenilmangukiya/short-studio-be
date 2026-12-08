@@ -1,4 +1,4 @@
-# Unified Creative Generation: Implementation Feasibility Plan
+# Unified Creative Generation: Implementation and Verification Plan
 
 ## Executive summary
 
@@ -6,15 +6,15 @@ The unified response shape is compatible with the current production consumers. 
 
 Automatic duration is the main behavior that the four experiments did not test: each had a supplied target duration. The backend already has a deterministic spoken-duration estimator in `app/steps/script.py`; the simplest unified approach is to generate the complete narration without an auto-mode duration budget, estimate its natural spoken length afterward, then set Creative Direction's existing recommended and resolved duration fields from that result. Manual mode remains authoritative. An automatic narration whose estimate exceeds the supported 30–180 second range should fail validation or be shortened in the same generation attempt, never be assigned a misleading clamped duration.
 
-For production, use one canonical **Creative** stage and one approval of a complete package containing the existing `ScriptOutput` and `CreativeDirectionOutput` payloads. Store the package and one generation metadata block on that stage's existing JSON output. Adapt the pipeline handoff to expose the two established nested payload shapes to downstream handlers. This avoids a second LLM call, preserves all downstream contracts, makes revisions and rollback atomic, and gives one job a clear owner. Existing videos already have persisted `creative_direction` and `script` rows, so retain a narrow compatibility reader/runner for those existing records while routing all new generation and future revisions through one unified generation service. Do not maintain two prompt implementations.
+The application uses one canonical **Creative** stage and one approval of a complete package containing the existing `ScriptOutput` and `CreativeDirectionOutput` payloads. The package and one generation metadata block are stored on that stage's existing JSON output. The pipeline handoff exposes the two established nested payload shapes to downstream handlers. This avoids a second LLM call, preserves all downstream contracts, makes revisions and rollback atomic, and gives one job a clear owner. Existing videos retain their persisted `creative_direction` and `script` rows; the compatibility path reads these records and finishes already-started legacy jobs while rejecting independent legacy mutations.
 
 The user's reported ~51% total-token reduction is not independently remeasured here. The four experiments were not persisted as four local JSON artifacts; the in-memory checks below use the four successful narration outputs and the production-relevant Creative Direction values from the conversation, in deterministic fixtures. This validates the integration boundary, not every field in the original experimental responses.
 
-## Scope and evidence
+## Original feasibility-review scope and evidence
 
-Read `AGENTS.md`, the current `PROJECT_CONTEXT.md`, and `docs/NARRATION_FIRST_CREATIVE_DESIGN.md`. No API calls, database access or writes, asset generation, migrations, application implementation, or Git commands were used. The only filesystem change in this investigation is this report.
+During the original feasibility review, `AGENTS.md`, the current `PROJECT_CONTEXT.md`, and `docs/NARRATION_FIRST_CREATIVE_DESIGN.md` were read. That review used no API calls, database access or writes, asset generation, migrations, application implementation, or Git commands; it created this report.
 
-The current code declares an eight-step pipeline beginning with `creative_direction` then `script` (`app/pipeline.py:17-28`). `init_steps` persists that ordered step list (`app/pipeline.py:161-167`), and execution supplies completed or approval-pending output by step name (`app/pipeline.py:192-202`). The current schemas are already sufficient for the creative package: `CreativeDirectionOutput` holds treatment, angle, tone, character presence, constraints, and resolved duration (`app/schemas.py:341-366`); `ScriptOutput` holds title, hook, authoritative narration, and factual claims (`app/steps/script.py:165-186`). A wrapper can compose those models without changing either model's fields or types.
+The feasibility review began from an eight-step pipeline with separate `creative_direction` and `script` stages. The implemented pipeline now creates seven canonical stages beginning with `creative` (`app/pipeline.py`). The existing schemas remain sufficient for the package: `CreativeDirectionOutput` holds treatment, angle, tone, character presence, constraints, and resolved duration; `ScriptOutput` holds title, hook, authoritative narration, and factual claims. The package composes them without changing either schema's fields or types.
 
 ### Four-output in-memory compatibility check
 
@@ -53,11 +53,11 @@ The successful experiments all supplied manual targets (60, 85, 105, or 115 seco
 
 These contracts are satisfied by the existing output schemas. The combined generation must populate the same required `ScriptOutput` and `CreativeDirectionOutput` fields and the integration layer must continue to hand them to downstream handlers in their expected nested shapes.
 
-## Recommended architecture
+## Implemented architecture
 
 ### One canonical creative package
 
-Add one logical `creative` pipeline step for newly created videos. Its output is a single JSON artifact with:
+New videos use one logical `creative` pipeline step. Its output is a single JSON artifact with:
 
 ```json
 {
@@ -100,7 +100,7 @@ Keep the existing user inputs and manual precedence:
 
 This makes auto duration a measurement of the completed narration, not an AI-selected category. It is simple and deterministic, uses existing code, and does not add a call. Its tradeoff is that an automatic script can be too long before its duration is known; the validator must therefore accept natural lengths up to the product bound or reject an over-limit result rather than pretending it fits.
 
-The existing duration resolver should be changed narrowly to recognize the `creative` package's nested CD data and preserve manual-first precedence. It must continue to fail closed when the current creative output is missing or stale. Do not infer duration from old Creative Direction rows after a rerun or rollback.
+The shared duration resolver recognizes the `creative` package and preserves manual-first precedence. It fails closed when current creative output is missing or stale, and does not infer duration from old Creative Direction rows after rerun or rollback.
 
 ## Lifecycle analysis and rules
 
@@ -137,7 +137,7 @@ Use one narrow compatibility reader that:
 
 The first implementation decision must choose between the latter two safe policies. Prefer an app-level, locked conversion to a single package only if it can preserve old revisions and active queue state without destructive rewriting. Otherwise, retain legacy *read/finish* support and require a new video for unified regeneration until a deliberate conversion tool is designed. This bounded compatibility is safer than keeping the old prompts as a parallel path indefinitely.
 
-## Frontend and backend impact
+## Frontend and backend integration points
 
 ### Backend files likely affected
 
@@ -155,19 +155,17 @@ The first implementation decision must choose between the latter two safe polici
 
 Worker registration and schema registry filenames should be confirmed at implementation time; this audit did not assume a particular registry beyond `app/queue/engine.py`'s handler execution contract.
 
-### Frontend sibling project (read-only inspection)
+### Frontend integration (completed)
 
-The frontend is at `../Short-studio-frontend`, outside this backend workspace. Changes would be needed in:
+The sibling frontend at `../Short-studio-frontend` implements the matching API contract in:
 
 | File | Change area |
 | --- | --- |
-| `src/lib/types.ts` | Add the canonical `creative` step and composite output types while continuing to decode old `creative_direction`/`script` records. |
-| `src/app/videos/[id]/page.tsx` | Resolve duration from the Creative package; select the unified review step; handle approve/rerun/edit on one owner. |
-| `src/components/StepDetailPanel.tsx` | Replace separate Creative Direction and Script review panels with one package review/editor; keep other step panels unchanged. |
-| `src/lib/api.ts` | Existing generic approve/rerun/edit API calls can likely remain; update types and any step-name unions. |
-| `src/app/channels/[id]/page.tsx` | No new inputs are needed. The existing auto/manual duration selector remains. Consider correcting the stale placeholder “40 seconds” only if prompt behavior changes; it is not required for stage merging. |
-
-The frontend repository was inspected read-only. Do not modify it as part of a backend-only phase unless it is separately writable and included in implementation scope.
+| `src/lib/types.ts`, `src/lib/creative-ui.ts` | Canonical/legacy step types, package readers, duration projection, package-aware edit body. |
+| `src/app/videos/[id]/page.tsx` | Seven-stage navigation, package duration display, and creative rerun enqueue lifecycle. |
+| `src/components/CreativeReviewPanel.tsx`, `src/components/StepDetailPanel.tsx`, `src/components/StepHistoryModal.tsx` | Unified review/edit/history/rollback; legacy pair remains readable and independently immutable. |
+| `src/lib/api.ts` | Existing authenticated endpoints are reused; no new endpoint was required. |
+| `src/app/channels/[id]/page.tsx` | Existing creation and duration controls remain unchanged. |
 
 ## Risks and mitigations
 
@@ -184,45 +182,16 @@ The frontend repository was inspected read-only. Do not modify it as part of a b
 | Narration is accidentally altered in projection or manual editing. | Treat Script narration as canonical; preserve exact text in Video Bible/Storyboard prompts and pass existing exact-slice validation before voiceover. |
 | The reported token reduction does not reproduce in production. | Record one package call's metadata and compare end-to-end input/output/reasoning tokens against the historical two-call baseline on representative topics. The reported ~51% is user-provided evidence, not independently verified here. |
 
-## Phased implementation plan
+## Implementation status and resolved decisions
 
-### Phase 0 — Establish compatibility and baseline
+- **Phase 0 — Compatibility baseline:** Completed with deterministic synthetic tests and in-memory downstream fixtures. Exact historical experiment response bundles remain unavailable as repository fixtures; no historical response was fabricated.
+- **Phase 1 — Unified generation engine:** Completed. One structured call creates and validates the complete package; automatic duration is estimated after narration, manual duration remains authoritative, and shared generation metadata is stored once.
+- **Phase 2 — Backend lifecycle:** Completed. New videos use seven steps and one `creative` job, approval, package edit, revision history, and rollback. Existing worker fencing, retry, cancellation, publication locks, and downstream invalidation remain in place. Legacy jobs can finish; independent legacy creative mutations are rejected.
+- **Phase 3 — Frontend integration:** Completed. The UI presents one Creative review and uses existing authenticated endpoints; downstream panels and video creation inputs remain unchanged.
+- **Phase 4 — Final cleanup and regression verification:** Completed. Confirmed that retained legacy handlers are required for in-flight jobs, removed confirmed dead/unreachable edit code and duplicate test imports, corrected stale architecture comments and active context, and revalidated API and downstream contracts. Keep legacy handlers/readers until persisted/job consumers no longer need them.
 
-1. Save the four successful outputs as non-production test fixtures, preserving exact narration and response values. The current workspace has no four-topic fixture bundle, so obtain them from the original experiment records/conversation before coding rather than reconstructing full prompt responses from this report.
-2. Add deterministic tests that validate both existing output models; run the actual Video Bible/Storyboard prompt builders, duration resolver, character-presence validator, connected-storyboard validator, and exact narration-slice validator.
-3. Record output metadata and the two-stage token baseline. Keep this phase free of paid calls and production writes.
-
-### Phase 1 — Implement one service and contract adapter
-
-1. Implement one `creative` handler with one structured API call returning nested `ScriptOutput` and `CreativeDirectionOutput` values.
-2. Resolve manual duration exactly; in auto mode estimate duration only after narration exists, populate existing duration fields, and fail closed on over-bound narration.
-3. Validate the entire package and hook/narration agreement before publishing. Store one metadata object and one package revision through the existing QueueWorker completion path.
-4. Add one adapter from `creative` output to the established `prev["script"]` and `prev["creative_direction"]` shapes. Keep downstream handlers and production schemas unchanged.
-
-### Phase 2 — Persisted workflow and one review
-
-1. Use one `creative` step for newly created videos and make it the first step in the pipeline; it advances to Video Bible after approval according to existing channel approval settings.
-2. Update frontend and backend step registries so the full package is reviewed, edited, approved, rerun, and rolled back as one coherent creative artifact.
-3. Ensure content edits invalidate all dependent stages and invalidate/recompute auto duration when narration changes.
-4. Preserve current active legacy jobs and legacy stored records; establish a clear atomic regeneration policy for old videos before exposing rerun controls.
-
-### Phase 3 — Remove redundant generation path and verify lifecycle
-
-1. Once all legacy jobs have drained and compatibility coverage is adequate, remove old two-stage prompt-generation entry points from the new workflow. Keep only the minimal legacy output reader required for persisted videos.
-2. Test concurrent reruns, superseded leases, job retries, approval blocking, revision snapshots, rollback, user edits, downstream invalidation, auto/manual duration, and all downstream production handoffs.
-3. Verify voiceover narration remains the exact ordered storyboard narration and that render/subtitle timing is unchanged.
-4. Compare representative unified token usage with the historical baseline and close the compatibility path only when no old in-flight step depends on it.
-
-## Decisions to settle before implementation
-
-1. For an auto-mode narration shorter than 30 seconds, should the resolved *target* be 30 seconds (with the actual estimate displayed), or should the supported minimum be lowered? Current API and schema bounds are 30 seconds.
-2. For an auto narration over 180 seconds, first implementation should fail with a clear error. Confirm whether users prefer rejection or a future revision attempt; do not add a second generation call implicitly.
-3. For existing videos with separate CD and Script rows, decide whether to retain legacy reads/finish only or build an atomic conversion before allowing unified reruns. Avoid independently regenerating either half.
-4. Confirm whether users still rely on inline editing of Script and Creative Direction separately. The new review should make any remaining independent edit semantics explicit.
-5. Confirm the acceptable duration display: the requested manual target remains separate from the estimated spoken duration; auto displays the estimate as the resolved target.
+Resolved behavior: manual targets remain authoritative; automatic duration comes from completed narration and out-of-range results fail instead of being clamped or silently rewritten. Existing creative pairs remain readable and can be approved to finish pending legacy work, but are not independently regenerated, edited, or rolled back. New output is reviewed and revised as one package.
 
 ## Verification boundaries
 
-Verified here: schema compatibility for contract-shaped fixtures, existing manual duration precedence, Video Bible and Storyboard prompt input compatibility, exact narration preservation validation, character-presence checks, and a clean deterministic entity-continuity fixture for all four experiment narrations.
-
-Not verified here: full persisted experimental JSON objects, whether every original creative constraint from those outputs is preserved in the fixture projection, real Video Bible or Storyboard model quality, automatic-duration generation behavior (the experiments were manual-duration), real TTS timing, frontend build, database migration/deployment behavior, or production token savings. No changes to existing application code or configuration were made.
+Deterministic backend and frontend suites cover package schema/lifecycle behavior, duration resolution, atomic rollback, API compatibility, downstream projection, and narration integrity. These tests do not establish live provider credentials, production database/worker readiness, real TTS timing, paid-model output quality, external image generation, or production token savings. Actual end-to-end generation and media production remain unverified and require a separately authorized operational run.

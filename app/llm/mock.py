@@ -61,12 +61,14 @@ class MockLLM(BaseLLM):
         timeout_seconds: float = 30.0,
         max_output_tokens: int = 4096,
         temperature: float = 0.7,
+        operation_timeout_seconds: float | None = None,
     ):
         super().__init__(
             model=model,
             timeout_seconds=timeout_seconds,
             max_output_tokens=max_output_tokens,
             temperature=temperature,
+            operation_timeout_seconds=operation_timeout_seconds,
         )
 
     @property

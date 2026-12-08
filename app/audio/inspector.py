@@ -16,6 +16,7 @@ import re
 import subprocess
 import threading
 import time
+from app.operations import run_subprocess
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -108,7 +109,7 @@ def _run_media(
         if timeout <= 0:
             raise subprocess.TimeoutExpired(command, 0)
     if not isolated_input:
-        return subprocess.run(command, timeout=timeout, **kwargs)
+        return run_subprocess(command, operation=f"audio.media_{Path(command[0]).name}", timeout_seconds=timeout, **kwargs)
 
     # The child receives a seekable stdin descriptor for this file only. No named
     # file or network protocols are available, including during format probing.
@@ -119,7 +120,8 @@ def _run_media(
         *command[protocol_index + 2:input_index], "fd:", *command[input_index + 1:],
     ]
     with path.open("rb") as stream:
-        return subprocess.run(command, stdin=stream, timeout=timeout, **kwargs)
+        return run_subprocess(command, operation=f"audio.media_{Path(command[0]).name}", timeout_seconds=timeout,
+                              stdin=stream, **kwargs)
 
 
 def measure_stereo_audio(

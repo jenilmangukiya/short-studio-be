@@ -1,6 +1,8 @@
-"""Pipeline engine. Handlers are MOCKS for now (zero AI cost).
-To go real, replace a handler with one that calls your LLM/image/TTS provider
-and returns a JSON-serialisable dict. Signature: (video, prev_outputs, step) -> dict
+"""Pipeline engine for queued creative and production stages.
+
+Handlers receive ``(video, prev_outputs, step)`` and return JSON-serialisable
+outputs. New videos use the unified Creative handler; the former Script and
+Creative Direction handlers remain registered to finish persisted legacy jobs.
 """
 import copy
 from datetime import datetime, timezone
@@ -15,8 +17,7 @@ from .models import PipelineJob, Video, VideoStep, VideoStepRevision
 from .styles import canonical_snapshot_hash
 
 STEPS = [
-    "creative_direction",
-    "script",
+    "creative",
     "video_bible",
     "storyboard",
     "images",
@@ -26,6 +27,8 @@ STEPS = [
 ]
 
 LEGACY_STEPS = ["script", "storyboard", "images", "voiceover", "render", "subtitles"]
+LEGACY_CREATIVE_STEPS = ("creative_direction", "script")
+LEGACY_EIGHT_STEPS = ["creative_direction", "script", *STEPS[1:]]
 
 
 from .exceptions import PipelineError
@@ -43,6 +46,25 @@ def _normalize_dt(dt: datetime | None) -> datetime | None:
     return dt
 
 
+def _mark_job_superseded(job: PipelineJob) -> None:
+    state = dict(job.operation_state or {})
+    state.update(
+        attempt_state="superseded",
+        failure_code="superseded",
+        current_operation=None,
+        operation_started_at=None,
+        operation_deadline_at=None,
+        progress_current=None,
+        progress_total=None,
+        progress_label=None,
+        updated_at=_now().isoformat(),
+    )
+    job.operation_state = state
+    job.finished_at = _now()
+    job.lease_token = None
+    job.lease_expires_at = None
+
+
 def _dir(video: Video) -> Path:
     p = Path(settings.storage_dir) / str(video.id)
     p.mkdir(parents=True, exist_ok=True)
@@ -51,6 +73,12 @@ def _dir(video: Video) -> Path:
 
 from .steps.creative_direction import generate_creative_direction_step
 from .steps.script import generate_script_step
+from .steps.creative import (
+    creative_components_from_steps,
+    generate_creative_package,
+    project_pipeline_outputs,
+    validate_and_refresh_package,
+)
 from .steps.video_bible import generate_video_bible_step
 from .steps.storyboard import generate_storyboard_step
 from .steps.images import generate_images_step
@@ -70,6 +98,25 @@ def h_video_bible(video, prev, step):
 
 def h_script(video, prev, step):
     return generate_script_step(video, prev, step)
+
+
+def h_creative(video, prev, step):
+    channel = getattr(video, "channel", None)
+    settings = getattr(channel, "settings", None) if channel else None
+    previous = step.output if isinstance(step.output, dict) and step.output.get("script") else None
+    return generate_creative_package(
+        topic=getattr(video, "topic", ""),
+        description=getattr(video, "description", None),
+        channel_name=getattr(channel, "name", None) if channel else None,
+        channel_niche=getattr(channel, "niche", None) if channel else None,
+        channel_settings=settings,
+        visual_style_id=getattr(video, "visual_style_id", None),
+        visual_style_snapshot=getattr(video, "visual_style_snapshot", None),
+        duration_mode=getattr(video, "duration_mode", "auto"),
+        target_duration=getattr(video, "target_duration", None),
+        previous_package=previous,
+        revision_instruction=getattr(step, "user_prompt", None),
+    ).model_dump(mode="json")
 
 
 def h_storyboard(video, prev, step):
@@ -93,6 +140,7 @@ def h_subtitles(video, prev, step):
 
 
 HANDLERS = {
+    "creative": h_creative,
     "creative_direction": h_creative_direction,
     "script": h_script,
     "video_bible": h_video_bible,
@@ -103,6 +151,28 @@ HANDLERS = {
     "subtitles": h_subtitles,
     "subtitle": h_subtitles,
 }
+
+
+def script_projection_from_steps(steps) -> dict[str, Any] | None:
+    script_data, _ = creative_components_from_steps(steps)
+    return {"script": script_data} if script_data else None
+
+
+def creative_direction_projection_from_steps(steps) -> dict[str, Any] | None:
+    _, direction_data = creative_components_from_steps(steps)
+    return {"creative_direction": direction_data} if direction_data else None
+
+
+def validate_step_action(video: Video, step_name: str, action: str) -> None:
+    """Validate an API operation against persisted rows and legacy safety rules."""
+    step = next((s for s in (video.steps or []) if s.name == step_name), None)
+    if step is None:
+        raise PipelineError(f"Step '{step_name}' not found on video")
+    if step_name in LEGACY_CREATIVE_STEPS and action != "approve":
+        raise PipelineError(
+            "Legacy Creative Direction and Script may be read and approved to finish an existing job, "
+            "but cannot be independently regenerated, edited, or rolled back."
+        )
 
 
 # ---------- engine ----------
@@ -198,7 +268,10 @@ def execute(video_id, step_name: str, run_all: bool = False):
                 select(Video).where(Video.id == video_id).execution_options(populate_existing=True)
             )
             step = next(s for s in video.steps if s.name == name)
-            prev = {s.name: s.output for s in video.steps if s.status in ("done", "awaiting_approval") and s.output}
+            prev = project_pipeline_outputs({
+                s.name: s.output for s in video.steps
+                if s.status in ("done", "awaiting_approval") and s.output
+            })
             if step.status != "running" or step.started_at is None:
                 step.status = "running"
                 step.started_at = _now()
@@ -292,6 +365,10 @@ def execute(video_id, step_name: str, run_all: bool = False):
 
 def approve_step(db: Session, video: Video, step_name: str) -> VideoStep:
     """Approve a step currently awaiting approval and transition it to done."""
+    from .db import acquire_video_publication_lock
+    video = acquire_video_publication_lock(db, video.id)
+    if video is None:
+        raise PipelineError("Video not found")
     step = next((s for s in video.steps if s.name == step_name), None)
     if not step:
         raise PipelineError(f"Step '{step_name}' not found")
@@ -307,9 +384,8 @@ def approve_step(db: Session, video: Video, step_name: str) -> VideoStep:
                     "audio_direction update. Regenerate audio intentions first."
                 )
         from .steps.storyboard import validate_storyboard_narrative_and_beats
-        script_step = next((s for s in (video.steps or []) if s.name == "script"), None)
-        script_data = script_step.output.get("script", {}) if (script_step and isinstance(script_step.output, dict)) else {}
-        script_narration = script_data.get("narration", "")
+        script_data, _ = creative_components_from_steps(video.steps)
+        script_narration = (script_data or {}).get("narration", "")
         if script_narration and step.output and isinstance(step.output, dict):
             sb_content = step.output.get("storyboard") if isinstance(step.output.get("storyboard"), dict) else step.output
             scenes = sb_content.get("scenes") if isinstance(sb_content, dict) else None
@@ -356,6 +432,16 @@ def rerun_step(
 ):
     """Reset one step (with optional revision prompt) and mark downstream steps stale.
     Cancels any queued jobs and ensures no worker is actively executing."""
+    if step_name in LEGACY_CREATIVE_STEPS:
+        raise PipelineError(
+            "Legacy Creative Direction and Script cannot be regenerated independently; "
+            "existing paired outputs are retained for compatibility."
+        )
+    from .db import acquire_video_publication_lock
+    locked_video = acquire_video_publication_lock(db, video.id)
+    if locked_video is None:
+        raise PipelineError("Video not found")
+    video = locked_video
     _validate_images_ready_for_downstream(video, step_name, action="rerun")
 
     if any(s.status == "running" for s in video.steps):
@@ -372,6 +458,7 @@ def rerun_step(
         raise PipelineError("A step is actively executing; wait for worker to finish before rerunning")
     for j in active_jobs:
         j.status = "cancelled"
+        _mark_job_superseded(j)
 
     target = next((s for s in video.steps if s.name == step_name), None)
     if not target:
@@ -398,7 +485,9 @@ def rerun_step(
                     s.output = new_out
                 else:
                     s.output = {"subtitles": {"style": subtitle_style}}
-        elif s.position > target.position and s.status in ("done", "awaiting_approval"):
+        elif s.position > target.position and (
+            target.name == "creative" or s.status in ("done", "awaiting_approval")
+        ):
             s.status = "stale"
     video.status = "in_progress"
     if target.name not in ("subtitles", "subtitle"):
@@ -639,7 +728,6 @@ def _reconcile_storyboard_audio_plan(
         cand_sb["audio_intentions"] = new_intentions_dump
         cand_sb["resolved_audio_plan"] = rebuilt.model_dump(mode="json")
 
-    script_step = next((s for s in (video.steps or []) if s.name == "script"), None)
     visual_changed = old_sb.get("scenes") != cand_sb.get("scenes")
     reconcile_storyboard_audio_metadata(
         candidate_output=candidate_output,
@@ -648,7 +736,7 @@ def _reconcile_storyboard_audio_plan(
         resolved_plan=rebuilt,
         intentions_changed=intentions_changed,
         is_rollback=is_rollback,
-        script_output=(script_step.output if (script_step and isinstance(script_step.output, dict)) else None),
+        script_output=script_projection_from_steps(video.steps),
         visual_changed=visual_changed,
     )
 
@@ -662,30 +750,62 @@ def update_step_content(
 ) -> VideoStep:
     """Inline revision of a step's output payload (e.g. script narration, scene image prompts).
     Automatically saves revision history, updates output, and selectively marks downstream steps stale."""
+    if step_name in LEGACY_CREATIVE_STEPS:
+        raise PipelineError(
+            "Legacy Creative Direction and Script cannot be edited independently; "
+            "their persisted outputs are retained unchanged."
+        )
     target = next((s for s in video.steps if s.name == step_name), None)
     if not target:
         raise PipelineError(f"Step '{step_name}' not found")
 
     # Transactional publication locking
     from .db import acquire_video_publication_lock
-    acquire_video_publication_lock(db, video.id)
+    locked_video = acquire_video_publication_lock(db, video.id)
+    if locked_video is None:
+        raise PipelineError("Video not found")
+    video = locked_video
+    target = next((s for s in video.steps if s.name == step_name), None)
+    if not target:
+        raise PipelineError(f"Step '{step_name}' not found")
     if not target.output:
         raise PipelineError("Cannot edit step without existing output")
 
     # Construct candidate new output in memory for validation and change classification
     audio_force_refresh = False
     new_output = dict(target.output)
-    for k, v in updated_payload.items():
-        if k == "audio_force_refresh":
-            audio_force_refresh = bool(v)
-            continue
-        if isinstance(v, dict) and isinstance(new_output.get(k), dict):
-            merged_sub = {**new_output[k], **v}
-            if k == "storyboard" and "audio_force_refresh" in merged_sub:
-                audio_force_refresh = bool(merged_sub.pop("audio_force_refresh"))
-            new_output[k] = merged_sub
-        else:
-            new_output[k] = v
+    if target.name == "creative":
+        if not isinstance(updated_payload.get("script"), dict) or not isinstance(
+            updated_payload.get("creative_direction"), dict
+        ):
+            raise PipelineError(
+                "Creative package edits must include both 'script' and 'creative_direction' "
+                "so narration and production guidance are revised together."
+            )
+        if not updated_payload["script"] or not updated_payload["creative_direction"]:
+            raise PipelineError(
+                "Creative package edits must include non-empty Script and Creative Direction updates."
+            )
+        for key in ("script", "creative_direction"):
+            new_output[key] = {**(new_output.get(key) or {}), **updated_payload[key]}
+        # Generation metadata and warnings are server-owned; preserve model provenance.
+        new_output["meta"] = copy.deepcopy(target.output.get("meta") or {})
+        try:
+            new_output = validate_and_refresh_package(new_output, video, mark_content_edited=True)
+        except (ValueError, TypeError) as exc:
+            raise PipelineError(f"Cannot update creative package: {exc}") from exc
+    else:
+        for k, v in updated_payload.items():
+            if k == "audio_force_refresh":
+                audio_force_refresh = bool(v)
+                continue
+            if isinstance(v, dict) and isinstance(new_output.get(k), dict):
+                merged_sub = {**new_output[k], **v}
+                if k == "storyboard" and "audio_force_refresh" in merged_sub:
+                    audio_force_refresh = bool(merged_sub.pop("audio_force_refresh"))
+                new_output[k] = merged_sub
+            else:
+                new_output[k] = v
 
     # Never trust client-supplied server-owned metadata or warnings on storyboard PATCH
     if target.name == "storyboard":
@@ -725,9 +845,8 @@ def update_step_content(
         if scenes is None or not isinstance(scenes, list) or len(scenes) == 0:
             raise PipelineError("Cannot update storyboard: missing or empty 'scenes'.")
 
-        script_step = next((s for s in (video.steps or []) if s.name == "script"), None)
-        script_data = script_step.output.get("script", {}) if (script_step and isinstance(script_step.output, dict)) else {}
-        script_narration = script_data.get("narration", "")
+        script_data, _ = creative_components_from_steps(video.steps)
+        script_narration = (script_data or {}).get("narration", "")
         if script_narration:
             try:
                 validate_storyboard_narrative_and_beats(scenes, script_narration, require_motion=True)
@@ -771,7 +890,7 @@ def update_step_content(
     ).all()
 
     if target.name == "storyboard" and change_type in ("motion_only", "audio_only", "motion_and_audio_only"):
-        upstream_step_names = ("script", "storyboard", "images", "voiceover")
+        upstream_step_names = ("creative", "script", "storyboard", "images", "voiceover")
         upstream_running = [s for s in video.steps if s.name in upstream_step_names and s.status == "running"]
         upstream_jobs = [j for j in active_jobs if j.step_name in upstream_step_names]
         if upstream_running or upstream_jobs:
@@ -787,6 +906,7 @@ def update_step_content(
         for job in active_jobs:
             if job.step_name in ("render", "subtitles", "subtitle"):
                 job.status = "cancelled"
+                _mark_job_superseded(job)
                 job.finished_at = now
                 job.lease_token = None
                 job.lease_expires_at = None
@@ -824,6 +944,8 @@ def update_step_content(
             new_output["meta"] = {"captioned_burned": False}
 
     target.output = new_output
+    if target.name == "creative":
+        target.status = "awaiting_approval"
 
     # 3. Snapshot new output
     record_revision(
@@ -835,7 +957,14 @@ def update_step_content(
     )
 
     # 4. Invalidate downstream steps
-    if target.name == "storyboard":
+    if target.name == "creative":
+        # Every production artifact derives from the narration or its creative guidance.
+        for s in video.steps:
+            if s.position > target.position:
+                s.status = "stale"
+        video.output_path = None
+        video.status = "in_progress"
+    elif target.name == "storyboard":
         if change_type == "no_op":
             # No-op: keep all downstream steps and outputs untouched
             pass
@@ -894,7 +1023,9 @@ def update_step_content(
         video.status = "in_progress"
     else:
         for s in video.steps:
-            if s.position > target.position and s.status in ("done", "awaiting_approval", "running"):
+            if s.position > target.position and (
+                target.name == "creative" or s.status in ("done", "awaiting_approval", "running")
+            ):
                 s.status = "stale"
 
         if target.name in ("subtitles", "subtitle"):
@@ -911,6 +1042,11 @@ def update_step_content(
 
 def rollback_step(db: Session, video: Video, step_name: str, target_version: int) -> VideoStep:
     """Roll back a step's output to a previously recorded revision version."""
+    if step_name in LEGACY_CREATIVE_STEPS:
+        raise PipelineError(
+            "Legacy Creative Direction and Script cannot be rolled back independently; "
+            "their persisted paired outputs are retained unchanged."
+        )
     _validate_images_ready_for_downstream(video, step_name, action="roll back")
 
     target = next((s for s in video.steps if s.name == step_name), None)
@@ -919,13 +1055,23 @@ def rollback_step(db: Session, video: Video, step_name: str, target_version: int
 
     # Transactional publication locking
     from .db import acquire_video_publication_lock
-    acquire_video_publication_lock(db, video.id)
+    video = acquire_video_publication_lock(db, video.id)
+    if video is None:
+        raise PipelineError("Video not found")
+    target = next((s for s in video.steps if s.name == step_name), None)
+    if not target:
+        raise PipelineError(f"Step '{step_name}' not found")
 
     revision = next((r for r in target.revisions if r.version == target_version), None)
     if not revision:
         raise PipelineError(f"Revision version {target_version} not found for step '{step_name}'")
 
     restored_output = copy.deepcopy(revision.output) if isinstance(revision.output, dict) else revision.output
+    if target.name == "creative":
+        try:
+            restored_output = validate_and_refresh_package(restored_output, video)
+        except (ValueError, TypeError) as exc:
+            raise PipelineError(f"Cannot roll back creative package: {exc}") from exc
 
     change_type: str = "non_motion"
     vb_change_type: str = "non_audio"
@@ -975,7 +1121,7 @@ def rollback_step(db: Session, video: Video, step_name: str, target_version: int
     ).all()
 
     if target.name == "storyboard" and change_type in ("motion_only", "audio_only", "motion_and_audio_only"):
-        upstream_step_names = ("script", "storyboard", "images", "voiceover")
+        upstream_step_names = ("creative", "script", "storyboard", "images", "voiceover")
         upstream_running = [s for s in video.steps if s.name in upstream_step_names and s.status == "running"]
         upstream_jobs = [j for j in active_jobs if j.step_name in upstream_step_names]
         if upstream_running or upstream_jobs:
@@ -990,6 +1136,7 @@ def rollback_step(db: Session, video: Video, step_name: str, target_version: int
         for job in active_jobs:
             if job.step_name in ("render", "subtitles", "subtitle"):
                 job.status = "cancelled"
+                _mark_job_superseded(job)
                 job.finished_at = now
                 job.lease_token = None
                 job.lease_expires_at = None
@@ -1030,6 +1177,8 @@ def rollback_step(db: Session, video: Video, step_name: str, target_version: int
 
     target.output = restored_output
     target.user_prompt = revision.user_prompt
+    if target.name == "creative":
+        target.status = "awaiting_approval"
 
     # 3. Snapshot rollback action
     record_revision(
@@ -1091,7 +1240,9 @@ def rollback_step(db: Session, video: Video, step_name: str, target_version: int
         video.status = "in_progress"
     else:
         for s in video.steps:
-            if s.position > target.position and s.status in ("done", "awaiting_approval", "running"):
+            if s.position > target.position and (
+                target.name == "creative" or s.status in ("done", "awaiting_approval", "running")
+            ):
                 s.status = "stale"
 
         if target.name in ("subtitles", "subtitle"):
@@ -1147,7 +1298,7 @@ def request_audio_regeneration(
             PipelineJob.status.in_(["queued", "running"]),
         )
     ).all()
-    if any(j.step_name in ("creative_direction", "video_bible", "script", "storyboard", "images", "voiceover") for j in active_jobs):
+    if any(j.step_name in ("creative", "creative_direction", "video_bible", "script", "storyboard", "images", "voiceover") for j in active_jobs):
         raise PipelineError("Cannot regenerate audio while upstream generation jobs are active.")
     if any(j.step_name == "render" for j in active_jobs):
         raise PipelineError("A render/audio regeneration job is already queued or running for this video.")
@@ -1198,9 +1349,8 @@ def request_audio_regeneration(
     sb_candidate = copy.deepcopy(sb_step.output)
     sb_inner = sb_candidate.get("storyboard") if isinstance(sb_candidate.get("storyboard"), dict) else sb_candidate
     scenes = sb_inner.get("scenes") if isinstance(sb_inner, dict) else []
-    script_step = next((s for s in (video.steps or []) if s.name == "script"), None)
-    script_data = script_step.output.get("script", {}) if (script_step and isinstance(script_step.output, dict)) else {}
-    script_narration = script_data.get("narration", "")
+    script_data, _ = creative_components_from_steps(video.steps)
+    script_narration = (script_data or {}).get("narration", "")
 
     if mode == "update_intentions":
         if not isinstance(audio_intentions, list):
@@ -1253,6 +1403,7 @@ def request_audio_regeneration(
     for j in active_jobs:
         if j.step_name in ("subtitles", "subtitle"):
             j.status = "cancelled"
+            _mark_job_superseded(j)
             j.finished_at = now
             j.lease_token = None
             j.lease_expires_at = None
@@ -1292,7 +1443,7 @@ def request_audio_plan_regeneration(
         )
     ).all()
     if any(
-        j.step_name in ("creative_direction", "video_bible", "script", "storyboard", "images", "voiceover")
+        j.step_name in ("creative", "creative_direction", "video_bible", "script", "storyboard", "images", "voiceover")
         for j in active_jobs
     ):
         raise PipelineError(
@@ -1306,11 +1457,14 @@ def request_audio_plan_regeneration(
         raise PipelineError("A pipeline step is currently running; wait for it to finish.")
 
     sb_step = next((s for s in (video.steps or []) if s.name == "storyboard"), None)
-    script_step = next((s for s in (video.steps or []) if s.name == "script"), None)
     vb_step = next((s for s in (video.steps or []) if s.name == "video_bible"), None)
 
-    if not script_step or script_step.status != "done" or not isinstance(script_step.output, dict):
-        raise PipelineError("AI audio planning unavailable: completed script step is required.")
+    creative_source_step = next(
+        (s for s in (video.steps or []) if s.name in ("creative", "script")), None
+    )
+    script_data, _ = creative_components_from_steps(video.steps)
+    if not creative_source_step or creative_source_step.status != "done" or not script_data:
+        raise PipelineError("AI audio planning unavailable: completed creative narration is required.")
     if vb_step is not None and vb_step.status not in ("done", "awaiting_approval"):
         raise PipelineError(
             f"AI audio planning unavailable: video_bible step is not ready (status: {vb_step.status})."
@@ -1328,7 +1482,9 @@ def request_audio_plan_regeneration(
     expected_audio_dir_hash = compute_audio_direction_hash(
         vb_step.output if (vb_step and isinstance(vb_step.output, dict)) else None
     )
-    expected_visual_ctx_hash = compute_storyboard_visual_context_hash(sb_step.output, script_step.output)
+    expected_visual_ctx_hash = compute_storyboard_visual_context_hash(
+        sb_step.output, {"script": script_data}
+    )
     prev_meta = sb_step.output.get("meta") if isinstance(sb_step.output.get("meta"), dict) else {}
 
     sb_out = copy.deepcopy(sb_step.output)
@@ -1351,6 +1507,7 @@ def request_audio_plan_regeneration(
     for j in active_jobs:
         if j.step_name in ("render", "subtitles", "subtitle") and j.status == "queued":
             j.status = "cancelled"
+            _mark_job_superseded(j)
             j.finished_at = now
             j.lease_token = None
             j.lease_expires_at = None

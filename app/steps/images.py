@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+import struct
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import object_session
 
 from app.config import settings
+from app.operations import ensure_active, report_progress
 from app.db import acquire_video_publication_lock
 from app.images import (
     BaseImageProvider,
@@ -57,6 +60,49 @@ def hash_reference_images(reference_images: list[bytes] | None) -> str:
             item_hash = hashlib.sha256(img_bytes).hexdigest()
             hasher.update(f"{len(img_bytes)}:{item_hash};".encode("utf-8"))
     return hasher.hexdigest()
+
+
+def _cached_png_is_usable(path: Path, storage_root: Path) -> bool:
+    """Reject path escapes, truncated files, and PNG chunks with invalid CRCs on cache reuse."""
+    try:
+        root = storage_root.resolve()
+        candidate = path.resolve()
+        if not candidate.is_relative_to(root) or not candidate.is_file() or candidate.stat().st_size < 57:
+            return False
+        with candidate.open("rb") as image:
+            if image.read(8) != b"\x89PNG\r\n\x1a\n":
+                return False
+            saw_ihdr = saw_idat = saw_iend = False
+            while True:
+                header = image.read(8)
+                if len(header) != 8:
+                    return False
+                length, kind = struct.unpack(">I4s", header)
+                if length > 64 * 1024 * 1024:
+                    return False
+                chunk = image.read(length)
+                crc_raw = image.read(4)
+                if len(chunk) != length or len(crc_raw) != 4:
+                    return False
+                expected_crc = struct.unpack(">I", crc_raw)[0]
+                if zlib.crc32(kind + chunk) & 0xFFFFFFFF != expected_crc:
+                    return False
+                if kind == b"IHDR":
+                    if saw_ihdr or length != 13:
+                        return False
+                    width, height = struct.unpack(">II", chunk[:8])
+                    if width <= 0 or height <= 0:
+                        return False
+                    saw_ihdr = True
+                elif kind == b"IDAT":
+                    saw_idat = True
+                elif kind == b"IEND":
+                    if length != 0:
+                        return False
+                    saw_iend = True
+                    return saw_ihdr and saw_idat
+    except (OSError, ValueError, struct.error):
+        return False
 
 
 def compute_image_cache_key(
@@ -257,7 +303,7 @@ def _is_image_step_stale(
                         exp = job.lease_expires_at
                         if exp.tzinfo is None:
                             exp = exp.replace(tzinfo=timezone.utc)
-                        if exp < now:
+                        if exp <= now:
                             return True
         except Exception:
             pass
@@ -291,6 +337,7 @@ def _promote_image_bytes(
     _pre_promote_hook: Any | None = None,
 ) -> bool:
     """Atomically write and promote generated image bytes under database publication lock."""
+    ensure_active()
     if _is_image_step_stale(step, initial_snapshot_hash, initial_style_id, execution_id, job_id, lease_token):
         return False
     dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -321,6 +368,7 @@ def _promote_image_bytes(
 
             # 3. Promote staged generation file atomically under lock
             import os
+            ensure_active()
             os.replace(str(tmp_path), str(dest_path))
             return True
         except Exception:
@@ -348,6 +396,7 @@ def _persist_partial(
     """Save progress after each image without changing step status.
     Aborts save if step has been marked stale, visual style has changed, or execution superseded.
     """
+    ensure_active()
     if step is None or _is_image_step_stale(step, initial_snapshot_hash, initial_style_id, execution_id, job_id, lease_token):
         return
 
@@ -608,7 +657,7 @@ def generate_images_step(
     video_topic = getattr(video, "topic", None)
     video_title = getattr(video, "title", None)
 
-    # Detect if storyboard is connected (8-step pipeline with Video Bible)
+    # Detect whether this storyboard is connected to a Video Bible.
     is_connected_storyboard = bool(
         (isinstance(sb, dict) and sb.get("video_bible"))
         or (isinstance(prev, dict) and prev.get("video_bible"))
@@ -781,6 +830,11 @@ def generate_images_step(
     # Generation attempts tracking against retry safety limit
     max_attempts = getattr(settings, "image_max_generation_attempts", 75)
     generation_attempts = 0
+    progress_total = sum(
+        len(scene.get("visual_beats") or [])
+        for scene in scenes
+        if isinstance(scene, dict)
+    )
 
     execution_id = getattr(step, "_execution_id", None) or uuid.uuid4().hex[:12]
     if step is not None:
@@ -807,6 +861,14 @@ def generate_images_step(
         )
 
     def _persist(complete: bool = False) -> None:
+        if items and progress_total:
+            report_progress(
+                "images.process_beats",
+                len(items),
+                progress_total,
+                label="image beats completed",
+                force=complete,
+            )
         _persist_partial(
             step=step,
             payload=_make_payload(complete=complete),
@@ -833,6 +895,13 @@ def generate_images_step(
         raise PipelineError(f"Step '{step.name}' execution was superseded or lease expired.")
 
     # 9. Sequential generation loop across scenes and visual beats
+    report_progress(
+        "images.process_beats",
+        0,
+        progress_total,
+        label="image beats completed",
+        force=True,
+    )
     for idx, scene in enumerate(scenes):
         scene_idx = int(scene.get("index", idx + 1))
         prev_scene = scenes[idx - 1] if idx > 0 else None
@@ -952,7 +1021,7 @@ def generate_images_step(
                     )
                     and it.get("prompt_hash") == full_hash
                     and it.get("file")
-                    and (storage_root / it["file"]).is_file()
+                    and _cached_png_is_usable(storage_root / it["file"], storage_root)
                 ),
                 None,
             )

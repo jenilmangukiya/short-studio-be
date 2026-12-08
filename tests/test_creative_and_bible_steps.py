@@ -309,9 +309,33 @@ def test_script_epistemic_calibration_soft_checks():
 # 4. Multi-Step Pipeline Sequential Execution
 # =========================================================================
 
-def test_eight_step_sequential_creative_script_bible_flow(db_session, monkeypatch):
+def test_seven_step_sequential_creative_bible_flow(db_session, monkeypatch):
     monkeypatch.setattr(settings, "llm_provider", "mock")
     video = _create_test_video(db_session, topic="Why Do Cats Purr?")
+    from app.pipeline import HANDLERS
+    from app.schemas import ProtagonistConfig
+    from app.steps.script import ScriptOutput
+
+    package = {
+        "script": ScriptOutput(
+            title="Why Cats Purr",
+            hook="A cat's purr can continue through a nap.",
+            narration="A cat's purr can continue through a nap. The sound comes from repeated signals to the muscles around its voice box.",
+            claims_to_verify=[],
+        ).model_dump(),
+        "creative_direction": CreativeDirectionOutput(
+            format_archetype="everyday_curiosity",
+            storytelling_angle="A familiar sound reveals a body mechanism.",
+            central_thesis="Cats can purr through repeated muscle signals.",
+            tone="curious",
+            protagonist_config=ProtagonistConfig(human_presence="contextual"),
+            recommended_duration_seconds=30,
+            resolved_target_duration=30,
+        ).model_dump(),
+        "warnings": [],
+        "meta": {"provider": "mock", "model": "synthetic-test", "attempts": 1},
+    }
+    monkeypatch.setitem(HANDLERS, "creative", lambda video, prev, step: package)
 
     @contextmanager
     def _mock_session_local():
@@ -319,37 +343,28 @@ def test_eight_step_sequential_creative_script_bible_flow(db_session, monkeypatc
 
     monkeypatch.setattr("app.pipeline.SessionLocal", _mock_session_local)
 
-    # 1. Claim & Execute Creative Direction
+    # 1. Claim & Execute the unified Creative package.
     step0 = claim_next_step(db_session, video.id)
-    assert step0.name == "creative_direction"
-    execute(video.id, "creative_direction", run_all=False)
+    assert step0.name == "creative"
+    execute(video.id, "creative", run_all=False)
     db_session.refresh(video)
     assert video.steps[0].status == "awaiting_approval"
     assert "creative_direction" in video.steps[0].output
-    approve_step(db_session, video, "creative_direction")
+    assert "script" in video.steps[0].output
+    approve_step(db_session, video, "creative")
     assert video.steps[0].status == "done"
 
-    # 2. Claim & Execute Script
+    # 2. Video Bible follows the combined creative approval directly.
     step1 = claim_next_step(db_session, video.id)
-    assert step1.name == "script"
-    execute(video.id, "script", run_all=False)
-    db_session.refresh(video)
-    assert video.steps[1].status == "awaiting_approval"
-    assert "script" in video.steps[1].output
-    approve_step(db_session, video, "script")
-    assert video.steps[1].status == "done"
-
-    # 3. Claim & Execute Video Bible
-    step2 = claim_next_step(db_session, video.id)
-    assert step2.name == "video_bible"
+    assert step1.name == "video_bible"
     execute(video.id, "video_bible", run_all=False)
     db_session.refresh(video)
-    assert video.steps[2].status == "awaiting_approval"
-    assert "video_bible" in video.steps[2].output
-    vb_out = VideoBibleOutput.model_validate(video.steps[2].output["video_bible"])
+    assert video.steps[1].status == "awaiting_approval"
+    assert "video_bible" in video.steps[1].output
+    vb_out = VideoBibleOutput.model_validate(video.steps[1].output["video_bible"])
     assert vb_out.entities is not None
     approve_step(db_session, video, "video_bible")
-    assert video.steps[2].status == "done"
+    assert video.steps[1].status == "done"
 
 
 # =========================================================================

@@ -22,6 +22,7 @@ import logging
 import math
 import shutil
 import subprocess
+from app.operations import run_subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -1452,12 +1453,13 @@ class AudioMixer:
         )
 
     def _run_ffmpeg(self, cmd: list[str], *, context: str) -> None:
-        res = subprocess.run(
+        res = run_subprocess(
             cmd,
+            operation=f"audio.mix_{context}",
+            timeout_seconds=self.config.ffmpeg_timeout_seconds,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=self.config.ffmpeg_timeout_seconds,
         )
         if res.returncode != 0:
             err_tail = (res.stderr or "").strip()[-400:]

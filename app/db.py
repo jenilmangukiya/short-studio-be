@@ -3,6 +3,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from .config import settings
+from .operations import ensure_active
 
 _args = (
     {"check_same_thread": False} if settings.database_url.startswith("sqlite") else {}
@@ -53,16 +54,20 @@ def atomic_promote_file(
     step_name: str,
     expected_execution_id: str | None = None,
     _post_commit_hook: Any = None,
+    expected_job_id: Any = None,
+    expected_lease_token: Any = None,
 ) -> str:
     """Promote a generated file to an immutable generation path and update canonical destination.
     Guarantees that database commit failure leaves previous valid media intact and unlinks the uncommitted generation.
     Post-commit canonical file update is strictly conditional on this generation still being authoritative.
     Returns the authoritative promoted path string.
     """
+    ensure_active()
     import os
     import shutil
     import uuid
     from pathlib import Path
+    from sqlalchemy import select
     from .styles import canonical_snapshot_hash
 
     temp_p = Path(temp_path)
@@ -116,6 +121,26 @@ def atomic_promote_file(
                         f"{step_name.capitalize()} job was superseded by visual style change; output discarded"
                     )
 
+                if expected_job_id is not None and expected_lease_token is not None:
+                    from datetime import datetime, timezone
+                    from .models import PipelineJob
+
+                    active_job = session.scalar(
+                        select(PipelineJob).where(
+                            PipelineJob.id == expected_job_id,
+                            PipelineJob.step_name == step_name,
+                            PipelineJob.status == "running",
+                            PipelineJob.lease_token == expected_lease_token,
+                            PipelineJob.lease_expires_at > datetime.now(timezone.utc),
+                        )
+                    )
+                    if active_job is None:
+                        gen_file.unlink(missing_ok=True)
+                        session.rollback()
+                        raise PipelineError(
+                            f"{step_name.capitalize()} job lease expired or was superseded; output discarded"
+                        )
+
                 if step_name == "render":
                     locked_vid.output_path = str(gen_file)
                     if st is not None:
@@ -153,6 +178,7 @@ def atomic_promote_file(
                         sout["meta"] = smeta
                         st.output = sout
 
+            ensure_active()
             session.commit()
         except PipelineError:
             raise
@@ -263,9 +289,11 @@ def atomic_promote_audio_remux(
     - Updates both render and subtitles authoritative generation paths in the exact same DB transaction
       so uncaptioned and captioned outputs can never expose mismatched soundtrack generations.
     """
+    ensure_active()
     import os
     import shutil
     import uuid
+    from datetime import datetime, timezone
     from pathlib import Path
     from sqlalchemy import select
     from sqlalchemy.orm.attributes import flag_modified
@@ -323,8 +351,10 @@ def atomic_promote_audio_remux(
                     job_row = session.scalar(
                         select(PipelineJob).where(
                             PipelineJob.id == expected_job_id,
+                            PipelineJob.step_name == "render",
                             PipelineJob.lease_token == expected_lease_token,
                             PipelineJob.status == "running",
+                            PipelineJob.lease_expires_at > datetime.now(timezone.utc),
                         )
                     )
                     if job_row is None:
@@ -404,6 +434,7 @@ def atomic_promote_audio_remux(
                         sub_st.output = sout
                         flag_modified(sub_st, "output")
 
+            ensure_active()
             session.commit()
         except PipelineError:
             raise

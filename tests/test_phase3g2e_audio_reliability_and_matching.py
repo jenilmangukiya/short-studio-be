@@ -88,6 +88,7 @@ from app.db import Base
 from app.llm.base import LLMError, LLMResult
 from app.models import Channel, User, Video, VideoStep, VideoStepRevision
 from app.pipeline import (
+    LEGACY_EIGHT_STEPS,
     init_steps,
     record_revision,
     request_audio_regeneration,
@@ -284,7 +285,7 @@ def _seed_video_with_storyboard(db: Session, *, require_approval: bool = True) -
     )
     db.add(video)
     db.flush()
-    init_steps(db, video)
+    init_steps(db, video, steps=LEGACY_EIGHT_STEPS)
     db.flush()
     step_by_name = {s.name: s for s in video.steps}
 

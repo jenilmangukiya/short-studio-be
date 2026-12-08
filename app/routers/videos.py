@@ -2,6 +2,7 @@ import copy
 import os
 import re
 from pathlib import Path
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
@@ -32,6 +33,96 @@ from ..steps.prompt_compose import recompute_final_prompts
 from ..styles import canonical_snapshot_hash, get_style_by_id
 
 router = APIRouter(tags=["videos"])
+
+
+def _serialize_job_status(job: PipelineJob, now: datetime | None = None) -> JobOut:
+    """Expose attempt state and heartbeat liveness separately from legacy job.error."""
+    now = now or datetime.now(timezone.utc)
+
+    def aware(value):
+        if value is not None and value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
+
+    def parse_datetime(value):
+        if isinstance(value, datetime):
+            return aware(value)
+        if isinstance(value, str):
+            try:
+                return aware(datetime.fromisoformat(value))
+            except ValueError:
+                return None
+        return None
+
+    state = job.operation_state if isinstance(job.operation_state, dict) else {}
+    attempt_state = state.get("attempt_state")
+    if job.status == "running":
+        active_deadline = parse_datetime(state.get("operation_deadline_at")) or parse_datetime(state.get("stage_deadline_at"))
+        attempt_state = "deadline_exceeded" if active_deadline and active_deadline <= now else "running"
+    elif job.status == "queued":
+        attempt_state = "retry_scheduled" if attempt_state == "retry_scheduled" else "queued"
+    elif job.status == "completed":
+        attempt_state = "completed"
+    elif job.status == "dead_letter":
+        attempt_state = "failed"
+    elif job.status == "cancelled" and attempt_state not in ("superseded", "cancelled"):
+        attempt_state = "cancelled"
+
+    operation_started_at = parse_datetime(state.get("operation_started_at"))
+    attempt_started_at = parse_datetime(state.get("attempt_started_at")) or aware(job.started_at)
+    deadline_at = parse_datetime(state.get("operation_deadline_at")) or parse_datetime(state.get("stage_deadline_at"))
+    heartbeat_at = aware(job.last_heartbeat_at)
+    lease_expires_at = aware(job.lease_expires_at)
+    heartbeat_age = max(0.0, (now - heartbeat_at).total_seconds()) if heartbeat_at else None
+    heartbeat_fresh = bool(
+        job.status == "running"
+        and heartbeat_at is not None
+        and lease_expires_at is not None
+        and lease_expires_at > now
+    )
+    retry_at = aware(job.scheduled_at) if job.status == "queued" and attempt_state == "retry_scheduled" else None
+    current_operation = state.get("current_operation") if job.status == "running" and attempt_state == "running" else None
+    current_attempt_error = state.get("attempt_error")
+    previous_attempt_error = state.get("previous_attempt_error")
+    if job.status == "running" and not previous_attempt_error and job.attempts > 1:
+        previous_attempt_error = job.error
+    if job.status == "dead_letter" and not current_attempt_error:
+        current_attempt_error = job.error
+
+    return JobOut.model_validate({
+        "id": job.id,
+        "video_id": job.video_id,
+        "step_name": job.step_name,
+        "status": job.status,
+        "run_all": job.run_all,
+        "attempts": job.attempts,
+        "max_attempts": job.max_attempts,
+        "scheduled_at": job.scheduled_at,
+        "started_at": job.started_at,
+        "finished_at": job.finished_at,
+        "worker_id": job.worker_id,
+        "error": job.error,
+        "attempt_state": attempt_state,
+        "current_operation": current_operation,
+        "attempt_started_at": attempt_started_at,
+        "operation_started_at": operation_started_at,
+        "attempt_elapsed_seconds": max(0.0, (now - attempt_started_at).total_seconds()) if attempt_started_at and job.status == "running" else None,
+        "operation_elapsed_seconds": max(0.0, (now - operation_started_at).total_seconds()) if operation_started_at and current_operation else None,
+        "remaining_deadline_seconds": max(0.0, (deadline_at - now).total_seconds()) if deadline_at and job.status == "running" else None,
+        "progress_current": state.get("progress_current"),
+        "progress_total": state.get("progress_total"),
+        "progress_label": state.get("progress_label"),
+        "last_progress_at": parse_datetime(state.get("last_progress_at")),
+        "last_heartbeat_at": heartbeat_at,
+        "lease_expires_at": lease_expires_at,
+        "heartbeat_age_seconds": heartbeat_age,
+        "heartbeat_fresh": heartbeat_fresh,
+        "retry_scheduled_at": retry_at,
+        "failure_code": state.get("failure_code"),
+        "previous_failure_code": state.get("previous_failure_code"),
+        "attempt_error": current_attempt_error,
+        "previous_attempt_error": previous_attempt_error,
+    })
 
 
 
@@ -94,7 +185,7 @@ def update_video_visual_style(
 
     Phase 4B: Deterministically recomposes storyboard prompts, invalidates downstream visual
     outputs (images, render, subtitles), cancels running jobs for invalidated steps,
-    and preserves non-visual steps (creative_direction, script, video_bible, voiceover).
+    and preserves non-visual steps (creative package or legacy creative pair, video_bible, voiceover).
     """
     try:
         preset = get_style_by_id(body.visual_style_id)
@@ -132,6 +223,22 @@ def update_video_visual_style(
             ).all()
             for j in active_jobs:
                 j.status = "cancelled"
+                state = dict(j.operation_state or {})
+                state.update(
+                    attempt_state="superseded",
+                    failure_code="superseded",
+                    current_operation=None,
+                    operation_started_at=None,
+                    operation_deadline_at=None,
+                    progress_current=None,
+                    progress_total=None,
+                    progress_label=None,
+                    updated_at=datetime.now(timezone.utc).isoformat(),
+                )
+                j.operation_state = state
+                j.finished_at = datetime.now(timezone.utc)
+                j.lease_token = None
+                j.lease_expires_at = None
 
             # 2. Deterministically recompose storyboard prompts if storyboard has output
             storyboard_step = next((s for s in steps if s.name == "storyboard"), None)
@@ -139,16 +246,13 @@ def update_video_visual_style(
                 from sqlalchemy.orm.attributes import flag_modified
 
                 vb_step = next((s for s in steps if s.name == "video_bible"), None)
-                cd_step = next((s for s in steps if s.name == "creative_direction"), None)
                 vb_data = (
                     vb_step.output.get("video_bible")
                     if vb_step and isinstance(vb_step.output, dict)
                     else None
                 )
-                cd_data = (
-                    cd_step.output.get("creative_direction")
-                    if cd_step and isinstance(cd_step.output, dict)
-                    else None
+                cd_data = (pipeline.creative_direction_projection_from_steps(steps) or {}).get(
+                    "creative_direction"
                 )
 
                 recomputed = copy.deepcopy(storyboard_step.output)
@@ -256,9 +360,8 @@ def run_all(video: Video = Depends(get_owned_video), db: Session = Depends(get_d
 @router.post("/videos/{video_id}/steps/{step_name}/rerun", response_model=VideoDetail)
 def rerun(step_name: str, body: RerunBody, video: Video = Depends(get_owned_video), db: Session = Depends(get_db)):
     """Redo one step, optionally with a revision prompt. Later steps become 'stale'."""
-    if step_name not in pipeline.STEPS:
-        raise HTTPException(404, f"Unknown step. Valid: {pipeline.STEPS}")
     try:
+        pipeline.validate_step_action(video, step_name, "rerun")
         pipeline.rerun_step(db, video, step_name, body.prompt, subtitle_style=body.subtitle_style)
     except pipeline.PipelineError as e:
         raise HTTPException(409, str(e))
@@ -274,9 +377,8 @@ def approve_step(
 ):
     """Approve a step currently awaiting approval and mark it done.
     If auto_advance is True, enqueues the next pipeline step for background worker execution."""
-    if step_name not in pipeline.STEPS:
-        raise HTTPException(404, f"Unknown step. Valid: {pipeline.STEPS}")
     try:
+        pipeline.validate_step_action(video, step_name, "approve")
         pipeline.approve_step(db, video, step_name)
     except pipeline.PipelineError as e:
         raise HTTPException(409, str(e))
@@ -350,9 +452,11 @@ def regenerate_video_audio(
 @router.get("/videos/{video_id}/jobs", response_model=list[JobOut])
 def list_video_jobs(video: Video = Depends(get_owned_video), db: Session = Depends(get_db)):
     """List all background queue jobs for this video."""
-    return db.scalars(
+    jobs = db.scalars(
         select(PipelineJob).where(PipelineJob.video_id == video.id).order_by(PipelineJob.scheduled_at.desc())
     ).all()
+    now = datetime.now(timezone.utc)
+    return [_serialize_job_status(job, now=now) for job in jobs]
 
 
 
@@ -365,9 +469,8 @@ def update_step_content(
 ):
     """Inline editing of step output payload (e.g., narration, scene prompts).
     Automatically saves previous version to history and marks downstream steps stale."""
-    if step_name not in pipeline.STEPS:
-        raise HTTPException(404, f"Unknown step. Valid: {pipeline.STEPS}")
     try:
+        pipeline.validate_step_action(video, step_name, "edit")
         pipeline.update_step_content(db, video, step_name, body.output, body.change_summary)
     except pipeline.PipelineError as e:
         raise HTTPException(409, str(e))
@@ -396,9 +499,8 @@ def rollback_step(
     db: Session = Depends(get_db),
 ):
     """Rollback a step's output to a previous revision version."""
-    if step_name not in pipeline.STEPS:
-        raise HTTPException(404, f"Unknown step. Valid: {pipeline.STEPS}")
     try:
+        pipeline.validate_step_action(video, step_name, "rollback")
         pipeline.rollback_step(db, video, step_name, version)
     except pipeline.PipelineError as e:
         raise HTTPException(409, str(e))

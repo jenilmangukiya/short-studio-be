@@ -1,6 +1,8 @@
 """OpenAI LLM provider using the official openai SDK."""
 
-import time
+import random
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone
 from typing import Any, Type, TypeVar
 from pydantic import BaseModel
 
@@ -10,7 +12,9 @@ from .exceptions import (
     LLMProviderError,
     LLMRateLimitError,
     LLMTimeoutError,
+    LLMTransientError,
 )
+from app.operations import remaining_timeout, retry_scheduled, set_operation_request_id, sleep_with_deadline, ensure_active
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -26,12 +30,14 @@ class OpenAILLM(BaseLLM):
         timeout_seconds: float = 30.0,
         max_output_tokens: int = 4096,
         temperature: float = 0.7,
+        operation_timeout_seconds: float | None = None,
     ):
         super().__init__(
             model=model,
             timeout_seconds=timeout_seconds,
             max_output_tokens=max_output_tokens,
             temperature=temperature,
+            operation_timeout_seconds=operation_timeout_seconds,
         )
         self.api_key = api_key
         self.reasoning_effort = reasoning_effort
@@ -53,6 +59,7 @@ class OpenAILLM(BaseLLM):
                 self._client = OpenAI(
                     api_key=self.api_key,
                     timeout=self.timeout_seconds,
+                    max_retries=0,
                 )
             except Exception as exc:
                 raise LLMConfigError(f"Failed to initialize OpenAI client: {exc}") from None
@@ -69,39 +76,88 @@ class OpenAILLM(BaseLLM):
 
         return kwargs
 
+    @staticmethod
+    def _retry_after_seconds(exc: Exception) -> float | None:
+        response = getattr(exc, "response", None)
+        headers = getattr(response, "headers", {}) or {}
+        for key, divisor in (("retry-after-ms", 1000.0), ("retry-after", 1.0)):
+            value = headers.get(key) if hasattr(headers, "get") else None
+            if value is None:
+                continue
+            try:
+                return max(0.0, float(value) / divisor)
+            except (TypeError, ValueError):
+                if key == "retry-after":
+                    try:
+                        when = parsedate_to_datetime(str(value))
+                        if when.tzinfo is None:
+                            when = when.replace(tzinfo=timezone.utc)
+                        return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+        return None
+
+    @staticmethod
+    def _capture_request_id(exc: Exception) -> None:
+        response = getattr(exc, "response", None)
+        headers = getattr(response, "headers", {}) or {}
+        set_operation_request_id(
+            getattr(exc, "request_id", None)
+            or (headers.get("x-request-id") if hasattr(headers, "get") else None)
+        )
+
     def _call_with_retry(self, action_desc: str, func):
-        """Execute OpenAI call with up to 2 retries on rate limits (429) or transient 5xx errors."""
+        """Single retry owner: at most one app retry; SDK retries are disabled."""
         import openai
 
-        max_retries = 2
-        backoff = 1.0
+        max_retries = 1
 
         for attempt in range(max_retries + 1):
+            ensure_active()
+            request_timeout = remaining_timeout(self.timeout_seconds)
             try:
-                return func()
+                response = func(request_timeout)
+                set_operation_request_id(getattr(response, "_request_id", None))
+                ensure_active()
+                return response
             except openai.AuthenticationError as exc:
+                self._capture_request_id(exc)
                 raise LLMConfigError(f"OpenAI authentication failed: {exc.message}") from None
             except openai.BadRequestError as exc:
+                self._capture_request_id(exc)
                 raise LLMProviderError(f"OpenAI invalid request: {exc.message}") from None
             except openai.RateLimitError as exc:
-                if attempt < max_retries:
-                    time.sleep(backoff)
-                    backoff *= 2.0
+                self._capture_request_id(exc)
+                retry_after = self._retry_after_seconds(exc)
+                delay = retry_after if retry_after is not None else 0.5 + random.random() * 0.5
+                if attempt < max_retries and delay < (remaining_timeout(self.timeout_seconds)):
+                    retry_scheduled(delay_seconds=delay, retry=attempt + 1, max_retries=max_retries,
+                                    provider=self.provider_name, model=self.model)
+                    sleep_with_deadline(delay)
                     continue
-                raise LLMRateLimitError(f"OpenAI rate limit exceeded: {exc.message}") from None
+                raise LLMRateLimitError(f"OpenAI rate limit exceeded: {exc.message}", retry_after_seconds=retry_after) from None
             except (openai.APITimeoutError, TimeoutError) as exc:
+                self._capture_request_id(exc)
                 if attempt < max_retries:
-                    time.sleep(backoff)
-                    backoff *= 2.0
-                    continue
-                raise LLMTimeoutError(f"OpenAI request timed out after {self.timeout_seconds}s: {exc}") from None
+                    delay = 0.5 + random.random() * 0.5
+                    if delay < remaining_timeout(self.timeout_seconds):
+                        retry_scheduled(delay_seconds=delay, retry=attempt + 1, max_retries=max_retries,
+                                        provider=self.provider_name, model=self.model)
+                        sleep_with_deadline(delay)
+                        continue
+                raise LLMTimeoutError(f"OpenAI request timed out after {request_timeout:.1f}s: {exc}") from None
             except (openai.InternalServerError, openai.APIConnectionError) as exc:
+                self._capture_request_id(exc)
                 if attempt < max_retries:
-                    time.sleep(backoff)
-                    backoff *= 2.0
-                    continue
-                raise LLMProviderError(f"OpenAI server error ({action_desc}): {exc}") from None
+                    delay = 0.5 + random.random() * 0.5
+                    if delay < remaining_timeout(self.timeout_seconds):
+                        retry_scheduled(delay_seconds=delay, retry=attempt + 1, max_retries=max_retries,
+                                        provider=self.provider_name, model=self.model)
+                        sleep_with_deadline(delay)
+                        continue
+                raise LLMTransientError(f"OpenAI transient server/network failure ({action_desc}): {exc}") from None
             except openai.APIError as exc:
+                self._capture_request_id(exc)
                 raise LLMProviderError(f"OpenAI API error ({action_desc}): {exc.message}") from None
             except Exception as exc:
                 if isinstance(exc, (LLMConfigError, LLMRateLimitError, LLMTimeoutError, LLMProviderError)):
@@ -140,9 +196,10 @@ class OpenAILLM(BaseLLM):
 
         completion = self._call_with_retry(
             "generate text",
-            lambda: client.chat.completions.create(
+                lambda timeout: client.chat.completions.create(
                 model=self.model,
                 messages=messages,
+                    timeout=timeout,
                 **kwargs,
             ),
         )
@@ -165,10 +222,11 @@ class OpenAILLM(BaseLLM):
 
         completion = self._call_with_retry(
             f"generate structured {response_model.__name__}",
-            lambda: client.beta.chat.completions.parse(
+                lambda timeout: client.beta.chat.completions.parse(
                 model=self.model,
                 messages=messages,
                 response_format=response_model,
+                    timeout=timeout,
                 **kwargs,
             ),
         )

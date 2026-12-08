@@ -170,7 +170,7 @@ def generate_video_bible_step(
     if not isinstance(script_data, dict) or not script_data.get("narration"):
         raise PipelineError("Script step must be completed with valid narration before generating a Video Bible")
 
-    # 2. Extract Creative Direction if present (optional for legacy runs, standard for 8-step flow)
+    # 2. Read the projected Creative Direction, optional only for legacy/manual callers.
     cd_step = prev.get("creative_direction")
     cd_data = cd_step.get("creative_direction") if isinstance(cd_step, dict) else None
 

@@ -1,7 +1,7 @@
 """OpenAI image provider using the official openai SDK."""
 
 import base64
-import time
+import random
 from typing import Any
 import httpx
 
@@ -13,7 +13,9 @@ from .exceptions import (
     ImageProviderError,
     ImageRateLimitError,
     ImageTimeoutError,
+    ImageTransientError,
 )
+from app.operations import ensure_active, remaining_timeout, retry_scheduled, set_operation_request_id, sleep_with_deadline
 
 
 class OpenAIImageProvider(BaseImageProvider):
@@ -57,6 +59,7 @@ class OpenAIImageProvider(BaseImageProvider):
                 self._client = OpenAI(
                     api_key=self.api_key,
                     timeout=self.timeout_seconds,
+                    max_retries=0,
                 )
             except Exception as exc:
                 raise ImageConfigError(f"Failed to initialize OpenAI client: {exc}") from None
@@ -82,53 +85,95 @@ class OpenAIImageProvider(BaseImageProvider):
                     return True
         return False
 
+    @staticmethod
+    def _retry_after_seconds(exc: Exception) -> float | None:
+        response = getattr(exc, "response", None)
+        headers = getattr(response, "headers", {}) or {}
+        for name, divisor in (("retry-after-ms", 1000.0), ("retry-after", 1.0)):
+            value = headers.get(name) if hasattr(headers, "get") else None
+            if value is not None:
+                try:
+                    return max(0.0, float(value) / divisor)
+                except (TypeError, ValueError):
+                    return None
+        return None
+
+    @staticmethod
+    def _capture_request_id(exc: Exception) -> None:
+        response = getattr(exc, "response", None)
+        headers = getattr(response, "headers", {}) or {}
+        set_operation_request_id(
+            getattr(exc, "request_id", None)
+            or (headers.get("x-request-id") if hasattr(headers, "get") else None)
+        )
+
     def _call_with_retry(self, action_desc: str, func):
-        """Execute OpenAI image call with up to 2 retries on rate limits (429), timeouts, and 5xx errors."""
+        """Execute one optional application retry; the OpenAI SDK retry loop is disabled."""
         import openai
 
-        max_retries = 2
-        backoff = 1.0
+        max_retries = 1
 
         for attempt in range(max_retries + 1):
+            ensure_active()
+            request_timeout = remaining_timeout(self.timeout_seconds)
             try:
-                return func()
+                response = func(request_timeout)
+                set_operation_request_id(getattr(response, "_request_id", None))
+                ensure_active()
+                return response
             except openai.AuthenticationError as exc:
+                self._capture_request_id(exc)
                 raise ImageConfigError(
                     f"OpenAI image authentication failed: {exc.message}. Check OPENAI_IMAGE_API_KEY."
                 ) from None
             except openai.PermissionDeniedError as exc:
+                self._capture_request_id(exc)
                 raise ImageConfigError(
                     f"OpenAI image permission denied / organization verification required: {exc.message}. "
                     "Verify your organization at https://platform.openai.com/settings/organization/general."
                 ) from None
             except openai.BadRequestError as exc:
+                self._capture_request_id(exc)
                 if self._is_content_policy_violation(exc):
                     raise ImageContentBlockedError(
                         f"Image prompt rejected by OpenAI safety policy: {exc.message}"
                     ) from exc
                 raise ImageProviderError(f"OpenAI invalid image request: {exc.message}") from exc
             except openai.RateLimitError as exc:
-                if attempt < max_retries:
-                    time.sleep(backoff)
-                    backoff *= 2.0
+                self._capture_request_id(exc)
+                retry_after = self._retry_after_seconds(exc)
+                delay = retry_after if retry_after is not None else 0.5 + random.random() * 0.5
+                if attempt < max_retries and delay < remaining_timeout(self.timeout_seconds):
+                    retry_scheduled(delay_seconds=delay, retry=attempt + 1, max_retries=max_retries,
+                                    provider=self.provider_name, model=self.model)
+                    sleep_with_deadline(delay)
                     continue
                 raise ImageRateLimitError(
-                    f"OpenAI image rate limit exceeded (429): {exc.message}. Please rerun later to resume."
+                    f"OpenAI image rate limit exceeded (429): {exc.message}. Please rerun later to resume.",
+                    retry_after_seconds=retry_after,
                 ) from None
             except (openai.APITimeoutError, TimeoutError, httpx.TimeoutException) as exc:
+                self._capture_request_id(exc)
                 if attempt < max_retries:
-                    time.sleep(backoff)
-                    backoff *= 2.0
-                    continue
+                    delay = 0.5 + random.random() * 0.5
+                    if delay < remaining_timeout(self.timeout_seconds):
+                        retry_scheduled(delay_seconds=delay, retry=attempt + 1, max_retries=max_retries,
+                                        provider=self.provider_name, model=self.model)
+                        sleep_with_deadline(delay)
+                        continue
                 raise ImageTimeoutError(
-                    f"OpenAI image request timed out after {self.timeout_seconds}s: {exc}"
+                    f"OpenAI image request timed out after {request_timeout:.1f}s: {exc}"
                 ) from None
             except (openai.InternalServerError, openai.APIConnectionError) as exc:
+                self._capture_request_id(exc)
                 if attempt < max_retries:
-                    time.sleep(backoff)
-                    backoff *= 2.0
-                    continue
-                raise ImageProviderError(
+                    delay = 0.5 + random.random() * 0.5
+                    if delay < remaining_timeout(self.timeout_seconds):
+                        retry_scheduled(delay_seconds=delay, retry=attempt + 1, max_retries=max_retries,
+                                        provider=self.provider_name, model=self.model)
+                        sleep_with_deadline(delay)
+                        continue
+                raise ImageTransientError(
                     f"OpenAI server error ({action_desc}): {exc}"
                 ) from None
             except ImageError:
@@ -171,10 +216,14 @@ class OpenAIImageProvider(BaseImageProvider):
             image_bytes = base64.b64decode(first_data.b64_json)
         elif getattr(first_data, "url", None):
             try:
-                resp = httpx.get(first_data.url, timeout=self.timeout_seconds)
+                resp = httpx.get(first_data.url, timeout=remaining_timeout(self.timeout_seconds))
                 resp.raise_for_status()
                 image_bytes = resp.content
             except Exception as exc:
+                if isinstance(exc, httpx.TimeoutException):
+                    raise ImageTimeoutError(f"OpenAI image download timed out: {exc}") from exc
+                if isinstance(exc, httpx.RequestError):
+                    raise ImageTransientError(f"OpenAI image download failed transiently: {exc}") from exc
                 raise ImageProviderError(f"Failed to download image from OpenAI url: {exc}") from exc
         else:
             raise ImageProviderError("OpenAI image response contains neither b64_json nor url.")
@@ -204,11 +253,12 @@ class OpenAIImageProvider(BaseImageProvider):
         if not reference_images:
             response = self._call_with_retry(
                 "generate image",
-                lambda: client.images.generate(
+                lambda timeout: client.images.generate(
                     prompt=prompt,
                     model=self.model,
                     size=size,
                     quality=quality,
+                    timeout=timeout,
                 ),
             )
             return self._parse_response_image(response)
@@ -223,7 +273,7 @@ class OpenAIImageProvider(BaseImageProvider):
                 for i, img_bytes in enumerate(reference_images)
             ]
 
-        def _do_edit():
+        def _do_edit(timeout: float):
             # For gpt-image-2, do NOT pass input_fidelity; preserve configured size and quality
             return client.images.edit(
                 image=formatted_images,
@@ -231,6 +281,7 @@ class OpenAIImageProvider(BaseImageProvider):
                 model=self.model,
                 size=size,
                 quality=quality,
+                timeout=timeout,
             )
 
         try:
@@ -242,11 +293,12 @@ class OpenAIImageProvider(BaseImageProvider):
             if self.allow_reference_fallback and cause and self._is_model_compatibility_error(cause):
                 response = self._call_with_retry(
                     "generate image (fallback)",
-                    lambda: client.images.generate(
+                    lambda timeout: client.images.generate(
                         prompt=prompt,
                         model=self.model,
                         size=size,
                         quality=quality,
+                        timeout=timeout,
                     ),
                 )
                 return self._parse_response_image(response)

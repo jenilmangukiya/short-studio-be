@@ -16,6 +16,7 @@ from app.images.exceptions import (
     ImageError,
     ImageProviderError,
     ImageRateLimitError,
+    ImageTransientError,
     ImageTimeoutError,
 )
 from app.images.mock import MockImageProvider
@@ -849,7 +850,7 @@ def test_openai_provider_fallback_does_not_trigger_on_rate_limit_or_timeout(monk
         response=MagicMock(status_code=500, headers={}),
         body={"error": {"message": "Internal error"}},
     )
-    with pytest.raises(ImageProviderError) as exc_info:
+    with pytest.raises(ImageTransientError) as exc_info:
         provider.generate(
             prompt="Timeout prompt",
             size="1024x1536",

@@ -4,6 +4,7 @@ import time
 from abc import ABC, abstractmethod
 
 from .types import VoiceoverResult
+from app.operations import operation_scope, ensure_active
 
 
 class BaseVoiceoverProvider(ABC):
@@ -46,11 +47,15 @@ class BaseVoiceoverProvider(ABC):
         Returns:
             VoiceoverResult containing the audio bytes (WAV format) and metadata.
         """
-        start = time.perf_counter()
-        audio_bytes, sample_rate, duration = self._execute_generate(
-            text=text, voice=voice, speed=speed, target_duration=target_duration
-        )
-        latency = time.perf_counter() - start
+        with operation_scope("voiceover.generate", timeout_seconds=self.timeout_seconds * 2,
+                             provider=self.provider_name, model=self.model, persist_state=False):
+            start = time.perf_counter()
+            audio_bytes, sample_rate, duration = self._execute_generate(
+                text=text, voice=voice, speed=speed, target_duration=target_duration
+            )
+            # Local synchronous inference is not forcibly interrupted; late output is discarded.
+            ensure_active()
+            latency = time.perf_counter() - start
 
         return VoiceoverResult(
             audio_bytes=audio_bytes,

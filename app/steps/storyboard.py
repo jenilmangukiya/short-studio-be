@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import re
 from pathlib import Path
@@ -26,6 +27,8 @@ from app.audio.planning import (
 from app.audio.resolver import AudioResolver
 from app.llm import LLMError, get_llm
 from app.models import Video, VideoStep
+from app.steps.storyboard_checkpoints import checkpoint_identity, read_checkpoint, save_checkpoint
+from app.operations import operation_scope
 from app.steps.duration import resolve_video_target_duration
 from app.schemas import (
     BeatMotionPlan,
@@ -50,6 +53,22 @@ from app.styles.registry import (
     resolve_visual_style_preset,
 )
 from app.styles.schemas import VisualStylePreset
+
+logger = logging.getLogger("shorts_studio.storyboard")
+
+
+def _save_audio_checkpoint(video: Video, step: VideoStep, identity: str, payload: dict[str, Any]) -> None:
+    with operation_scope("storyboard.checkpoint.save_audio_plan", timeout_seconds=15.0, persist_state=True):
+        save_checkpoint(
+            video=video,
+            step=step,
+            kind="audio_plan",
+            identity=identity,
+            payload={
+                "plan": {k: v for k, v in payload.items() if k != "generation"},
+                "generation": payload.get("generation", {}),
+            },
+        )
 
 # Single source of truth for allowed shot framing types
 ALLOWED_SHOT_TYPES: tuple[str, ...] = (
@@ -2067,7 +2086,7 @@ def generate_storyboard_step(
 
     script_narration: str = script_data["narration"]
 
-    # Extract upstream creative direction and video bible (present in 8-step pipeline)
+    # Read the Creative Direction projection and Video Bible from upstream pipeline outputs.
     cd_step = prev.get("creative_direction")
     cd_data = cd_step.get("creative_direction") if isinstance(cd_step, dict) else None
 
@@ -2147,6 +2166,35 @@ def generate_storyboard_step(
 
     # 7. Route LLM
     llm = get_llm(task="storyboard")
+    canonical_dur = resolve_video_target_duration(video, cd_data, require_resolved=True)
+
+    # A revision is an explicit request to regenerate the visual Storyboard and therefore
+    # bypasses the checkpoint. The dedicated audio-only fast path above has its own scope.
+    visual_identity = checkpoint_identity("visual", {
+        "prompt": prompt,
+        "prompt_version": prompt_version,
+        "schema": StoryboardLLMOutput.model_json_schema(),
+        "validation_version": 1,
+        "provider": llm.provider_name,
+        "model": llm.model,
+        "temperature": getattr(llm, "temperature", None),
+        "max_output_tokens": getattr(llm, "max_output_tokens", None),
+        "reasoning_effort": getattr(llm, "reasoning_effort", None),
+        "timeout_seconds": getattr(llm, "timeout_seconds", None),
+        "script": script_step,
+        "creative_direction": cd_data,
+        "video_bible": vb_data,
+        "visual_style": visual_style,
+        "visual_style_id": getattr(video, "visual_style_id", None),
+        "visual_style_version": getattr(video, "visual_style_version", None),
+        "visual_style_snapshot_hash": initial_snapshot_hash,
+        "duration": canonical_dur,
+        # A new revision job gets a fresh identity; retries of that same job can recover it.
+        "execution_job": str(getattr(step, "_job_id", "") or ""),
+    })
+    with operation_scope("storyboard.checkpoint.read_visual", timeout_seconds=10.0, persist_state=True):
+        cached_visual = read_checkpoint(step, "visual", visual_identity)
+    visual_checkpoint_reused = False
 
     total_in_tokens = 0
     total_out_tokens = 0
@@ -2158,9 +2206,27 @@ def generate_storyboard_step(
     subject_anchor: str = ""
     environment_anchor: str = ""
 
-    canonical_dur = resolve_video_target_duration(video, cd_data, require_resolved=True)
+    if cached_visual is not None:
+        try:
+            output_obj = StoryboardLLMOutput.model_validate(cached_visual["raw_output"])
+            raw_scenes = output_obj.scenes
+            subject_anchor = output_obj.subject_anchor or ""
+            environment_anchor = getattr(output_obj, "environment_anchor", "") or ""
+            attempts = 0
+            visual_checkpoint_reused = True
+            warnings = validate_storyboard_soft_checks(
+                raw_scenes, script_narration, subject_anchor=subject_anchor,
+                visual_style=visual_style, environment_anchor=environment_anchor,
+                target_duration=canonical_dur,
+            )
+        except Exception:
+            logger.warning("Storyboard visual checkpoint rejected: payload validation failed")
+            cached_visual = None
 
-    if llm.provider_name == "mock":
+    if cached_visual is not None:
+        # Metering for this attempt remains zero: the original call is not charged again.
+        pass
+    elif llm.provider_name == "mock":
         # Deterministic local splitter for mock provider with zero AI cost
         raw_scenes, subject_anchor = split_script_for_mock(
             script_narration,
@@ -2426,9 +2492,30 @@ def generate_storyboard_step(
     # 9. Return structured payload
     validate_storyboard_narrative_and_beats(final_scenes, script_narration)
 
+    if not visual_checkpoint_reused:
+        raw_dump = output_obj.model_dump(mode="json") if llm.provider_name != "mock" else StoryboardLLMOutput(
+            scenes=raw_scenes, subject_anchor=subject_anchor, environment_anchor=environment_anchor
+        ).model_dump(mode="json")
+        with operation_scope("storyboard.checkpoint.save_visual", timeout_seconds=15.0, persist_state=True):
+            save_checkpoint(
+                video=video, step=step, kind="visual", identity=visual_identity,
+                payload={
+                    "raw_output": raw_dump,
+                    "generation": {
+                        "attempts": attempts,
+                        "input_tokens": total_in_tokens,
+                        "output_tokens": total_out_tokens,
+                        "reasoning_tokens": total_think_tokens,
+                        "latency_seconds": round(total_latency, 4),
+                    },
+                },
+            )
+
     # 9b. Stage 2 — Canonical Dedicated AI Audio Planning & Local-First Asset Resolution (Phase 3G.1C)
     # Runs ONLY after visual storyboard scenes, beats, narration slices, and motion plans are finalized.
     from app.audio.ai_planner import (
+        AudioPlanningLLMOutput,
+        build_audio_plan_prompt,
         check_step_execution_active,
         compute_audio_direction_hash,
         compute_storyboard_visual_context_hash,
@@ -2443,6 +2530,39 @@ def generate_storyboard_step(
     )
     voiceover_step = prev.get("voiceover")
     voiceover_data = voiceover_step if isinstance(voiceover_step, dict) else None
+
+    audio_prompt, audio_prompt_version = build_audio_plan_prompt(
+        topic=getattr(video, "topic", None) or getattr(video, "title", None) or "Video Topic",
+        script_narration=script_narration,
+        scenes=final_scenes,
+        video_bible_data=vb_data,
+        creative_direction_data=cd_data,
+        voiceover_data=voiceover_data,
+        user_prompt=step.user_prompt if is_revision else None,
+    )
+    audio_identity = checkpoint_identity("audio_plan", {
+        "prompt": audio_prompt,
+        "prompt_version": audio_prompt_version,
+        "schema": AudioPlanningLLMOutput.model_json_schema(),
+        "validation_version": 1,
+        "provider": llm.provider_name,
+        "model": llm.model,
+        "temperature": getattr(llm, "temperature", None),
+        "max_output_tokens": getattr(llm, "max_output_tokens", None),
+        "reasoning_effort": getattr(llm, "reasoning_effort", None),
+        "timeout_seconds": getattr(llm, "timeout_seconds", None),
+        "visual_identity": visual_identity,
+        "video_bible_audio_direction": (vb_data or {}).get("audio_direction"),
+        "execution_job": str(getattr(step, "_job_id", "") or ""),
+    })
+    with operation_scope("storyboard.checkpoint.read_audio_plan", timeout_seconds=10.0, persist_state=True):
+        cached_audio = read_checkpoint(step, "audio_plan", audio_identity)
+    cached_audio_plan = cached_audio.get("plan") if isinstance(cached_audio, dict) else None
+    if cached_audio_plan is not None:
+        try:
+            cached_audio_plan = AudioPlanningLLMOutput.model_validate(cached_audio_plan).model_dump(mode="json")
+        except Exception:
+            cached_audio_plan = None
 
     has_worker_lease = bool(getattr(step, "_job_id", None) and getattr(step, "_lease_token", None))
     audio_plan_res = plan_and_resolve_audio_for_storyboard(
@@ -2465,6 +2585,10 @@ def generate_storyboard_step(
         llm=llm,
         audio_catalog=audio_catalog,
         allow_auto_discovery=has_worker_lease,
+        validated_checkpoint=cached_audio_plan,
+        on_validated_plan=lambda payload: _save_audio_checkpoint(
+            video, step, audio_identity, payload
+        ),
     )
     effective_audio_intentions = audio_plan_res.effective_intentions
     resolved_audio_plan = audio_plan_res.resolved_plan
@@ -2523,6 +2647,8 @@ def generate_storyboard_step(
             "visual_storyboard_output_tokens": total_out_tokens,
             "visual_storyboard_reasoning_tokens": total_think_tokens,
             "visual_storyboard_latency_seconds": round(total_latency, 4),
+            "visual_storyboard_checkpoint_reused": visual_checkpoint_reused,
+            "visual_storyboard_generation_attempts_current_attempt": 0 if visual_checkpoint_reused else attempts,
             # Per-stage Dedicated AI Audio Planning telemetry
             "audio_plan_source": "ai_planner",
             "audio_plan_outcome": audio_plan_res.outcome,
@@ -2537,6 +2663,8 @@ def generate_storyboard_step(
             "audio_plan_output_tokens": audio_plan_res.output_tokens,
             "audio_plan_reasoning_tokens": audio_plan_res.reasoning_tokens,
             "audio_plan_latency_seconds": audio_plan_res.latency_seconds,
+            "audio_plan_checkpoint_reused": audio_plan_res.checkpoint_reused,
+            "audio_plan_generation_requests_current_attempt": audio_plan_res.generation_requests,
             # Authoritative hashes & staleness tracking
             "audio_direction_stale": False,
             "audio_direction_hash": compute_audio_direction_hash(vb_step),

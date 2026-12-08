@@ -14,6 +14,11 @@ class Settings(BaseSettings):
     # LLM global settings
     llm_provider: str = "mock"
     llm_timeout_seconds: float = 30.0
+    llm_operation_timeout_seconds: float = 300.0
+    pipeline_stage_attempt_timeout_seconds: float = 900.0
+    storyboard_stage_attempt_timeout_seconds: float = 600.0
+    queue_retryable_max_attempts: int = 2
+    queue_retry_max_delay_seconds: float = 300.0
     llm_max_output_tokens: int = 16384
     llm_max_output_tokens_storyboard: int = 32768
     llm_temperature: float = 0.7
@@ -32,7 +37,8 @@ class Settings(BaseSettings):
     openai_model: str | None = None
     openai_reasoning_effort: str | None = None  # low | medium | high (if model supports it)
 
-    # Optional per-task overrides (task: script, storyboard, metadata, factcheck, creative_direction, video_bible)
+    # Optional per-task overrides. Unified Creative uses the script route; creative_direction
+    # is retained for already-persisted legacy jobs.
     llm_provider_script: str | None = None
     llm_model_script: str | None = None
     llm_provider_storyboard: str | None = None

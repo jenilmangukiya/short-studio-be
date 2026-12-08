@@ -64,9 +64,11 @@ def resolve_video_target_duration(
             from app.pipeline import PipelineError
             raise PipelineError("Video duration_mode is 'manual' but target_duration is not set.")
 
-    # 2. Current passed creative_direction_data (from current pipeline state)
+    # 2. Current passed creative output (legacy direction step or unified package)
     if creative_direction_data and isinstance(creative_direction_data, dict):
         cd_inner = creative_direction_data.get("creative_direction")
+        if not isinstance(cd_inner, dict) and isinstance(creative_direction_data.get("creative"), dict):
+            cd_inner = creative_direction_data["creative"].get("creative_direction")
         if isinstance(cd_inner, dict):
             cd_dict = cd_inner
         else:
@@ -81,13 +83,16 @@ def resolve_video_target_duration(
     if require_resolved:
         has_cd_pipeline = True
         if video and hasattr(video, "steps") and video.steps:
-            has_cd_pipeline = any(getattr(s, "name", None) == "creative_direction" for s in video.steps)
+            has_cd_pipeline = any(
+                getattr(s, "name", None) in ("creative", "creative_direction")
+                for s in video.steps
+            )
 
         if has_cd_pipeline:
             from app.pipeline import PipelineError
             raise PipelineError(
                 "Downstream generation requires a valid current Creative Direction resolved duration "
-                "or manual duration configuration."
+                "or unified Creative package duration, or manual duration configuration."
             )
 
     if default_duration is not None:

@@ -197,6 +197,10 @@ class StepOut(ORM):
     @field_validator("output", mode="after")
     @classmethod
     def ensure_subtitles_style(cls, v: dict | None) -> dict | None:
+        # Worker recovery checkpoints share the step's existing JSON column but are private
+        # execution artifacts. They are never part of the public or approved step result.
+        if isinstance(v, dict) and "_recovery_checkpoints" in v:
+            v = {key: value for key, value in v.items() if key != "_recovery_checkpoints"}
         if isinstance(v, dict) and "subtitles" in v and isinstance(v["subtitles"], dict):
             if not v["subtitles"].get("style"):
                 new_v = dict(v)
@@ -215,6 +219,13 @@ class StepRevisionOut(ORM):
     user_prompt: str | None
     change_summary: str | None
     created_at: datetime
+
+    @field_validator("output", mode="after")
+    @classmethod
+    def hide_recovery_checkpoint(cls, value: dict | None) -> dict | None:
+        if isinstance(value, dict) and "_recovery_checkpoints" in value:
+            return {key: item for key, item in value.items() if key != "_recovery_checkpoints"}
+        return value
 
 
 class StepApproveBody(BaseModel):
@@ -248,6 +259,26 @@ class JobOut(ORM):
     finished_at: datetime | None
     worker_id: str | None
     error: str | None
+    attempt_state: str | None = None
+    current_operation: str | None = None
+    attempt_started_at: datetime | None = None
+    operation_started_at: datetime | None = None
+    attempt_elapsed_seconds: float | None = None
+    operation_elapsed_seconds: float | None = None
+    remaining_deadline_seconds: float | None = None
+    progress_current: int | None = None
+    progress_total: int | None = None
+    progress_label: str | None = None
+    last_progress_at: datetime | None = None
+    last_heartbeat_at: datetime | None = None
+    lease_expires_at: datetime | None = None
+    heartbeat_age_seconds: float | None = None
+    heartbeat_fresh: bool = False
+    retry_scheduled_at: datetime | None = None
+    failure_code: str | None = None
+    previous_failure_code: str | None = None
+    attempt_error: str | None = None
+    previous_attempt_error: str | None = None
 
 
 

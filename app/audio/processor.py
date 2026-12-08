@@ -24,6 +24,7 @@ import math
 import os
 import shutil
 import subprocess
+from app.operations import run_subprocess
 import tempfile
 import threading
 import time
@@ -1285,12 +1286,13 @@ class AudioProcessor:
             "pipe:1",
         ]
         try:
-            proc = subprocess.run(
+            proc = run_subprocess(
                 cmd,
+                operation="audio.processor_boundary_check",
+                timeout_seconds=self.ffmpeg_timeout_seconds,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 check=True,
-                timeout=self.ffmpeg_timeout_seconds,
             )
         except Exception as exc:
             return False, f"Could not verify end-boundary truncation safety for '{asset_id}': {exc}"
@@ -1450,13 +1452,14 @@ class AudioProcessor:
             "-of", "json",
             str(file_path),
         ]
-        res = subprocess.run(
+        res = run_subprocess(
             cmd,
+            operation="audio.processor_ffprobe",
+            timeout_seconds=min(self.ffmpeg_timeout_seconds, 30.0),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             check=True,
-            timeout=min(self.ffmpeg_timeout_seconds, 30.0),
         )
         data = json.loads(res.stdout)
         streams = data.get("streams") or []
@@ -1469,12 +1472,13 @@ class AudioProcessor:
 
     def _run_ffmpeg(self, cmd: list[str], *, context: str) -> None:
         """Execute an FFmpeg subprocess safely without shell interpretation."""
-        res = subprocess.run(
+        res = run_subprocess(
             cmd,
+            operation=f"audio.processor_ffmpeg_{context}",
+            timeout_seconds=self.ffmpeg_timeout_seconds,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=self.ffmpeg_timeout_seconds,
         )
         if res.returncode != 0:
             err_tail = (res.stderr or "").strip()[-400:]

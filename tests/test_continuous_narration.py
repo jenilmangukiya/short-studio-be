@@ -295,8 +295,8 @@ def test_preserve_scene_to_narration_associations(tmp_path, monkeypatch):
 # Requirement 6: Handling TTS failures without marking step successful
 # ==============================================================================
 
-def test_tts_failure_marks_step_failed(tmp_path, monkeypatch):
-    """Verify that a provider inference failure raises PipelineError and persists failure status."""
+def test_tts_failure_does_not_publish_partial_step_output(tmp_path, monkeypatch):
+    """The queue owns failure state; a direct handler failure must not publish partial output."""
     monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
 
     video = DummyVideo()
@@ -312,10 +312,7 @@ def test_tts_failure_marks_step_failed(tmp_path, monkeypatch):
         generate_voiceover_step(video, prev, step=step, voiceover_provider=failing_provider)
 
     assert "Simulated voiceover error" in str(exc_info.value)
-    # Must persist failure state in step.output without marking complete
-    assert step.output is not None
-    assert step.output["voiceover"]["complete"] is False
-    assert "Simulated voiceover error" in step.output["error"]
+    assert step.output is None
 
 
 # ==============================================================================

@@ -9,13 +9,17 @@ timing mapping for downstream rendering and subtitle alignment.
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy.orm import object_session
+from sqlalchemy import select
+from app.db import acquire_video_publication_lock
 
 from app.config import settings
-from app.models import Video, VideoStep
+from app.operations import ensure_active, operation_scope
+from app.models import PipelineJob, Video, VideoStep
 from app.subtitles import (
     BaseSubtitleProvider,
     SubtitleError,
@@ -119,7 +123,8 @@ def _build_output_payload(
 
 
 def _persist_partial(step: VideoStep | None, payload: dict[str, Any]) -> None:
-    """Save step output progress without changing step status."""
+    """Save a complete reusable output only while the current worker still owns the lease."""
+    ensure_active()
     if step is not None:
         step.output = dict(payload)
         sess = None
@@ -129,33 +134,31 @@ def _persist_partial(step: VideoStep | None, payload: dict[str, Any]) -> None:
             sess = None
         if sess is not None:
             try:
+                job_id = getattr(step, "_job_id", None)
+                lease_token = getattr(step, "_lease_token", None)
+                if job_id and lease_token:
+                    video = acquire_video_publication_lock(sess, step.video_id)
+                    job = sess.scalar(select(PipelineJob).where(
+                        PipelineJob.id == job_id,
+                        PipelineJob.video_id == step.video_id,
+                        PipelineJob.step_name == "voiceover",
+                        PipelineJob.status == "running",
+                        PipelineJob.lease_token == lease_token,
+                        PipelineJob.lease_expires_at > datetime.now(timezone.utc),
+                    ).with_for_update())
+                    if video is None or job is None or step.status != "running":
+                        sess.rollback()
+                        return
                 sess.commit()
             except Exception:
                 sess.rollback()
 
 
 def _persist_failure(step: VideoStep | None, error_message: str) -> None:
-    """Save error state in step output upon failure."""
-    if step is not None:
-        step.output = {
-            "voiceover": {
-                "continuous": True,
-                "items": [],
-                "complete": False,
-                "error": error_message,
-            },
-            "error": error_message,
-        }
-        sess = None
-        try:
-            sess = object_session(step)
-        except Exception:
-            sess = None
-        if sess is not None:
-            try:
-                sess.commit()
-            except Exception:
-                sess.rollback()
+    """Leave the last valid output intact; queue failure state carries the current error."""
+    # A retry may reuse the previous complete voiceover when its content-addressed identity
+    # still matches. Replacing it with an empty error payload would discard that recovery path.
+    return
 
 
 def _align_scene_timings(
@@ -186,15 +189,21 @@ def _align_scene_timings(
         return None
 
     try:
-        alignment, alignment_hash, reused = load_or_compute_alignment(
-            video_id=video.id,
-            storage_root=storage_root,
-            sorted_scenes=validated_scenes,
-            narration_script=full_script,
-            continuous_audio_abs=continuous_file_abs,
-            audio_hash=full_hash,
-            provider=aligner,
-        )
+        with operation_scope(
+            "voiceover.align_narration",
+            timeout_seconds=settings.render_timeout_seconds,
+            provider=aligner.provider_name,
+            model=aligner.model,
+        ):
+            alignment, alignment_hash, reused = load_or_compute_alignment(
+                video_id=video.id,
+                storage_root=storage_root,
+                sorted_scenes=validated_scenes,
+                narration_script=full_script,
+                continuous_audio_abs=continuous_file_abs,
+                audio_hash=full_hash,
+                provider=aligner,
+            )
         timings = compute_aligned_scene_timings(
             validated_scenes,
             alignment,
@@ -368,8 +377,8 @@ def generate_voiceover_step(
                 speed=speed,
                 total_duration=reused_duration,
                 total_latency=0.0,
-                chunks_count=int(step.output.get("meta", {}).get("chunks_count", 1)),
-                inference_calls=int(step.output.get("meta", {}).get("inference_calls", 1)),
+                chunks_count=0,
+                inference_calls=0,
                 is_complete=True,
                 reused=True,
                 alignment_hash=alignment_hash,
@@ -413,6 +422,8 @@ def generate_voiceover_step(
 
     # Save continuous WAV asset to disk
     try:
+        ensure_active()
+        ensure_active()
         continuous_file_abs.write_bytes(result.audio_bytes)
     except Exception as exc:
         err_msg = f"Failed to write continuous audio file to disk: {exc}"

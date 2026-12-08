@@ -23,6 +23,7 @@ from sqlalchemy.orm import object_session
 
 from app.audio.remux import build_subtitle_visual_provenance
 from app.config import settings
+from app.operations import operation_scope, run_subprocess
 from app.models import Video, VideoStep
 from app.styles import canonical_snapshot_hash
 from app.subtitles import (
@@ -259,12 +260,18 @@ def generate_subtitles_step(
 
     if result is None:
         try:
-            result = provider.generate(
-                scenes=sorted_scenes,
-                storage_root=storage_root,
-                continuous_audio_path=cont_abs if (cont_abs and cont_abs.is_file()) else None,
-                narration_script=narration_script,
-            )
+            with operation_scope(
+                "subtitles.align_narration",
+                timeout_seconds=settings.render_timeout_seconds,
+                provider=provider.provider_name,
+                model=provider.model,
+            ):
+                result = provider.generate(
+                    scenes=sorted_scenes,
+                    storage_root=storage_root,
+                    continuous_audio_path=cont_abs if (cont_abs and cont_abs.is_file()) else None,
+                    narration_script=narration_script,
+                )
             result.alignment_hash = alignment_hash
             result.reused = False
         except Exception as exc:
@@ -347,13 +354,14 @@ def generate_subtitles_step(
         ]
 
         try:
-            subprocess.run(
+            run_subprocess(
                 burn_cmd,
+                operation="subtitles.ffmpeg_caption_burn",
+                timeout_seconds=timeout_sec,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 check=True,
-                timeout=timeout_sec,
             )
 
             sess = None
@@ -375,6 +383,8 @@ def generate_subtitles_step(
                 expected_style_id=subtitles_start_style_id,
                 expected_execution_id=execution_id,
                 step_name="subtitles",
+                expected_job_id=getattr(step, "_job_id", None) if step is not None else None,
+                expected_lease_token=getattr(step, "_lease_token", None) if step is not None else None,
             )
             captioned_abs_path = Path(promoted_path)
             captioned_rel_path = str(captioned_abs_path.relative_to(storage_root))

@@ -156,6 +156,8 @@ class AudioPlanningExecutionResult:
     latency_seconds: float
     fallback_reason: str | None = None
     warnings: list[str] = field(default_factory=list)
+    checkpoint_reused: bool = False
+    generation_requests: int = 0
 
 
 def _sha256_canonical(payload: Any) -> str:
@@ -692,6 +694,7 @@ def _build_degraded_fallback_result(
     output_tokens: int,
     reasoning_tokens: int | None,
     latency_seconds: float,
+    generation_requests: int = 0,
     allow_auto_discovery: bool = False,
     cancellation_check: Callable[[], None] | None = None,
     discovery_provider: AudioDiscoveryProvider | None = None,
@@ -746,6 +749,7 @@ def _build_degraded_fallback_result(
         latency_seconds=round(latency_seconds, 4),
         fallback_reason=reason,
         warnings=warnings,
+        generation_requests=generation_requests,
     )
 
 
@@ -766,6 +770,8 @@ def plan_and_resolve_audio_for_storyboard(
     audio_catalog: AudioLibraryCatalog | None = None,
     allow_auto_discovery: bool = False,
     discovery_provider: AudioDiscoveryProvider | None = None,
+    validated_checkpoint: dict[str, Any] | None = None,
+    on_validated_plan: Callable[[dict[str, Any]], None] | None = None,
 ) -> AudioPlanningExecutionResult:
     """Single canonical AI audio planning + deterministic local asset resolution orchestrator.
 
@@ -807,17 +813,29 @@ def plan_and_resolve_audio_for_storyboard(
     validation_errors: list[str] = []
 
     current_prompt = prompt_text
+    checkpoint_reused = False
+    generation_requests = 0
     for attempt_idx in (1, 2):
         if cancellation_check is not None:
             cancellation_check()
 
-        attempts = attempt_idx
+        use_checkpoint = bool(validated_checkpoint is not None and attempt_idx == 1)
+        attempts = 0 if use_checkpoint else generation_requests + 1
         try:
-            llm_res = active_llm.generate_structured(
-                prompt=current_prompt,
-                response_model=AudioPlanningLLMOutput,
-                task="storyboard",
-            )
+            if use_checkpoint:
+                class _CachedResult:
+                    output = AudioPlanningLLMOutput.model_validate(validated_checkpoint)
+                    input_tokens = output_tokens = thinking_tokens = 0
+                    latency_seconds = 0.0
+                llm_res = _CachedResult()
+                checkpoint_reused = True
+            else:
+                generation_requests += 1
+                llm_res = active_llm.generate_structured(
+                    prompt=current_prompt,
+                    response_model=AudioPlanningLLMOutput,
+                    task="storyboard",
+                )
         except StepExecutionSupersededError:
             raise
         except LLMError as exc:
@@ -839,6 +857,7 @@ def plan_and_resolve_audio_for_storyboard(
                 output_tokens=total_out_tokens,
                 reasoning_tokens=total_think_tokens,
                 latency_seconds=total_latency,
+                generation_requests=generation_requests,
                 allow_auto_discovery=allow_auto_discovery,
                 cancellation_check=cancellation_check,
                 discovery_provider=discovery_provider,
@@ -862,6 +881,7 @@ def plan_and_resolve_audio_for_storyboard(
                 output_tokens=total_out_tokens,
                 reasoning_tokens=total_think_tokens,
                 latency_seconds=total_latency,
+                generation_requests=generation_requests,
                 allow_auto_discovery=allow_auto_discovery,
                 cancellation_check=cancellation_check,
                 discovery_provider=discovery_provider,
@@ -947,7 +967,30 @@ def plan_and_resolve_audio_for_storyboard(
         )
         validation_errors = decision_errors + anchor_errors
         if not validation_errors:
+            if on_validated_plan is not None and not checkpoint_reused:
+                on_validated_plan({
+                    "music_decision": final_music_decision,
+                    "sound_design_decision": final_sound_design_decision,
+                    "audio_intentions": [it.model_dump(mode="json") for it in raw_intentions],
+                    "generation": {
+                        "attempts": attempts,
+                        "input_tokens": total_in_tokens,
+                        "output_tokens": total_out_tokens,
+                        "reasoning_tokens": total_think_tokens,
+                        "latency_seconds": round(total_latency, 4),
+                        "provider": active_llm.provider_name,
+                        "model": active_llm.model,
+                    },
+                })
             break
+
+        if use_checkpoint:
+            # A compatible hash with a semantically invalid payload is a cache miss.
+            # The next bounded iteration regenerates it instead of treating cache data
+            # as a schema/quality correction attempt.
+            checkpoint_reused = False
+            current_prompt = prompt_text
+            continue
 
         if attempt_idx == 1:
             current_prompt = (
@@ -981,6 +1024,7 @@ def plan_and_resolve_audio_for_storyboard(
             output_tokens=total_out_tokens,
             reasoning_tokens=total_think_tokens,
             latency_seconds=total_latency,
+            generation_requests=generation_requests,
             allow_auto_discovery=allow_auto_discovery,
             cancellation_check=cancellation_check,
             discovery_provider=discovery_provider,
@@ -1031,6 +1075,8 @@ def plan_and_resolve_audio_for_storyboard(
         latency_seconds=round(total_latency, 4),
         fallback_reason=None,
         warnings=cfg_warnings + list(resolved_plan.warnings),
+        checkpoint_reused=checkpoint_reused,
+        generation_requests=generation_requests,
     )
 
 
@@ -1067,6 +1113,16 @@ def generate_audio_plan_only(
     def _step_out(name: str) -> dict[str, Any] | None:
         if isinstance(prev, dict) and isinstance(prev.get(name), dict):
             return prev[name]
+        if name in ("script", "creative_direction"):
+            from app.steps.creative import creative_components_from_steps
+
+            script_data, direction_data = creative_components_from_steps(
+                getattr(video, "steps", None)
+            )
+            if name == "script" and script_data:
+                return {"script": script_data}
+            if name == "creative_direction" and direction_data:
+                return {"creative_direction": direction_data}
         st = next((s for s in (getattr(video, "steps", None) or []) if s.name == name), None)
         return st.output if (st is not None and isinstance(st.output, dict)) else None
 

@@ -1,8 +1,8 @@
-"""Script step implementation for Shorts Studio.
+"""Legacy Script generation plus shared Script schema and validation helpers.
 
-Generates structured video script outputs using task-routed LLMs (Mock, Gemini, OpenAI).
-Includes code-side validation for duration, formatting, angle diversity, conversational clarity,
-sentence complexity, technical jargon, transitions, and narrative progression.
+New videos generate narration in the unified Creative stage. The legacy handler
+remains available for persisted jobs, while duration estimation, output
+validation, and the Script schema are reused by unified package generation.
 """
 
 from __future__ import annotations

@@ -16,6 +16,7 @@ from app.pipeline import (
     init_steps,
     rerun_step,
     rollback_step,
+    record_revision,
     update_step_content,
 )
 
@@ -111,8 +112,8 @@ def test_approve_step_transitions_to_done_and_allows_next(db_session):
     assert next_step.status == "running"
 
 
-def test_inline_edit_script_creates_revision_and_invalidates_downstream(db_session):
-    """Inline editing updates script narration, records revision history, and sets downstream steps stale."""
+def test_inline_edit_rejects_legacy_script_step(db_session):
+    """A legacy Script row cannot be edited independently after creative cutover."""
     video = _create_test_video(db_session, require_approval=True)
 
     # Mark script done and storyboard done
@@ -129,34 +130,18 @@ def test_inline_edit_script_creates_revision_and_invalidates_downstream(db_sessi
     video.output_path = "/storage/test/final.mp4"
     db_session.commit()
 
-    # Perform inline edit
-    updated_payload = {
-        "script": {
-            "narration": "New Edited Narration Text with more suspense.",
-            "hook": "New Hook",
-        }
-    }
-    updated_step = update_step_content(
-        db=db_session,
-        video=video,
-        step_name="script",
-        updated_payload=updated_payload,
-        change_summary="Edited narration text",
-    )
+    with pytest.raises(PipelineError, match="cannot be edited independently"):
+        update_step_content(
+            db=db_session,
+            video=video,
+            step_name="script",
+            updated_payload={"script": {"narration": "A revised narration."}},
+            change_summary="Edited narration text",
+        )
 
-    assert updated_step.output["script"]["narration"] == "New Edited Narration Text with more suspense."
-    assert updated_step.output["script"]["hook"] == "New Hook"
-    assert updated_step.output["script"]["title"] == "Old Title"  # Preserved!
-
-    # Downstream step 1 (storyboard) must now be stale
-    db_session.refresh(video)
-    assert video.steps[1].status == "stale"
-    assert video.output_path is None  # Video output invalidated
-
-    # Revisions history must contain snapshots
-    assert updated_step.revisions_count >= 2
-    assert updated_step.revisions[-1].change_summary == "Edited narration text"
-    assert updated_step.revisions[-1].output["script"]["narration"] == "New Edited Narration Text with more suspense."
+    assert video.steps[0].output["script"]["narration"] == "Old Narration Text"
+    assert video.steps[1].status == "done"
+    assert video.output_path == "/storage/test/final.mp4"
 
 
 def test_inline_edit_storyboard_scenes(db_session):
@@ -199,65 +184,32 @@ def test_inline_edit_storyboard_scenes(db_session):
     assert video.steps[3].status == "stale"
 
 
-def test_version_rollback(db_session):
-    """Rollback restores an earlier revision and creates an explicit rollback revision entry."""
+def test_legacy_script_rollback_is_rejected(db_session):
+    """Legacy creative history cannot be rolled back one half at a time."""
     video = _create_test_video(db_session, require_approval=True)
 
     video.steps[0].status = "done"
     video.steps[0].output = {"script": {"narration": "Version 1 text"}}
     db_session.commit()
 
-    # Edit to Version 2
-    update_step_content(
-        db=db_session,
-        video=video,
-        step_name="script",
-        updated_payload={"script": {"narration": "Version 2 edited text"}},
-        change_summary="Edit to v2",
-    )
-
-    # Edit to Version 3
-    update_step_content(
-        db=db_session,
-        video=video,
-        step_name="script",
-        updated_payload={"script": {"narration": "Version 3 mistake"}},
-        change_summary="Edit to v3",
-    )
-
-    db_session.refresh(video)
-    step = video.steps[0]
-    assert step.output["script"]["narration"] == "Version 3 mistake"
-
-    # Find the revision with version 1
-    v1_rev = next(r for r in step.revisions if "Version 1" in str(r.output))
-    target_v = v1_rev.version
-
-    # Rollback to v1
-    rollback_step(db_session, video, "script", target_version=target_v)
-
-    db_session.refresh(video)
-    rolled_back_step = video.steps[0]
-    assert rolled_back_step.output["script"]["narration"] == "Version 1 text"
-    assert rolled_back_step.revisions[-1].change_summary == f"Rolled back to version {target_v}"
+    with pytest.raises(PipelineError, match="cannot be rolled back independently"):
+        rollback_step(db_session, video, "script", target_version=1)
+    assert video.steps[0].output["script"]["narration"] == "Version 1 text"
 
 
-def test_rerun_preserves_revision_history(db_session):
-    """Rerunning a step snapshots the existing output before resetting to pending."""
+def test_legacy_script_rerun_is_rejected(db_session):
+    """Legacy Script output cannot be regenerated without its Creative Direction pair."""
     video = _create_test_video(db_session, require_approval=True)
 
     video.steps[0].status = "done"
     video.steps[0].output = {"script": {"narration": "Initial version before rerun"}}
     db_session.commit()
 
-    rerun_step(db_session, video, "script", prompt="Make it more punchy")
+    with pytest.raises(PipelineError, match="cannot be regenerated independently"):
+        rerun_step(db_session, video, "script", prompt="Make it more punchy")
 
-    db_session.refresh(video)
-    step = video.steps[0]
-    assert step.status == "pending"
-    assert step.user_prompt == "Make it more punchy"
-    assert step.revisions_count >= 1
-    assert "Archived before rerun" in step.revisions[-1].change_summary
+    assert video.steps[0].status == "done"
+    assert video.steps[0].output["script"]["narration"] == "Initial version before rerun"
 
 
 def test_api_approve_endpoint(db_session):
@@ -308,15 +260,9 @@ def test_api_patch_endpoint(db_session):
             "change_summary": "API inline patch test",
         }
         resp = client.patch(f"/videos/{video.id}/steps/script", json=patch_payload)
-        assert resp.status_code == 200
-        data = resp.json()
-        script_step = next(s for s in data["steps"] if s["name"] == "script")
-        assert script_step["output"]["script"]["narration"] == "Directly Edited Narration via API"
-        assert script_step["output"]["script"]["title"] == "Title"
-
-        # Downstream storyboard should now be stale
-        sb_step = next(s for s in data["steps"] if s["name"] == "storyboard")
-        assert sb_step["status"] == "stale"
+        assert resp.status_code == 409
+        assert "cannot be independently regenerated, edited, or rolled back" in resp.json()["detail"]
+        assert video.steps[0].output["script"]["narration"] == "Original Narration"
     finally:
         app.dependency_overrides.clear()
 
@@ -332,8 +278,12 @@ def test_api_history_and_rollback_endpoints(db_session):
     video.steps[0].output = {"script": {"narration": "Original V1"}}
     db_session.commit()
 
-    # Create V2 via update
-    update_step_content(db_session, video, "script", {"script": {"narration": "Modified V2"}}, "V2 edit")
+    record_revision(
+        db_session,
+        video.steps[0],
+        video.steps[0].output,
+        change_summary="Persisted legacy snapshot",
+    )
 
     app.dependency_overrides[get_db] = lambda: db_session
     app.dependency_overrides[get_owned_video] = lambda: video
@@ -344,15 +294,14 @@ def test_api_history_and_rollback_endpoints(db_session):
         resp_hist = client.get(f"/videos/{video.id}/steps/script/history")
         assert resp_hist.status_code == 200
         history = resp_hist.json()
-        assert len(history) >= 2
-        v1_entry = next(h for h in history if "Original V1" in str(h["output"]))
+        assert len(history) == 1
+        v1_entry = history[0]
+        assert "Original V1" in str(v1_entry["output"])
 
         # 2. Rollback to v1
         resp_rollback = client.post(f"/videos/{video.id}/steps/script/rollback/{v1_entry['version']}")
-        assert resp_rollback.status_code == 200
-        data = resp_rollback.json()
-        script_step = next(s for s in data["steps"] if s["name"] == "script")
-        assert script_step["output"]["script"]["narration"] == "Original V1"
+        assert resp_rollback.status_code == 409
+        assert "cannot be independently regenerated, edited, or rolled back" in resp_rollback.json()["detail"]
     finally:
         app.dependency_overrides.clear()
 

@@ -69,6 +69,7 @@ from app.db import Base
 from app.llm.base import LLMError, LLMResult
 from app.models import Channel, User, Video
 from app.pipeline import (
+    LEGACY_EIGHT_STEPS,
     init_steps,
     request_audio_regeneration,
     rollback_step,
@@ -353,7 +354,7 @@ def _seed_video_with_ai_storyboard(
     )
     db.add(video)
     db.flush()
-    init_steps(db, video)
+    init_steps(db, video, steps=LEGACY_EIGHT_STEPS)
     db.flush()
 
     narration, visual_out = _make_valid_visual_output()

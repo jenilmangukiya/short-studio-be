@@ -37,7 +37,7 @@ from app.deps import current_user, get_owned_channel, get_owned_video
 from app.llm.router import create_llm_instance
 from app.main import app
 from app.models import Channel, User, Video, VideoStep
-from app.pipeline import approve_step, init_steps, update_step_content, PipelineError
+from app.pipeline import LEGACY_EIGHT_STEPS, PipelineError, approve_step, init_steps, update_step_content
 from app.steps.images import generate_images_step
 from app.steps.storyboard import validate_storyboard_narrative_and_beats
 
@@ -398,7 +398,7 @@ def test_storyboard_edit_and_approve_narration_protection(db_session: Session, t
     )
     db_session.add(video)
     db_session.commit()
-    init_steps(db_session, video)
+    init_steps(db_session, video, steps=LEGACY_EIGHT_STEPS)
 
     script_narration = "In 1872, the Mary Celeste set sail. Days later, she was found drifting silently."
     script_step = db_session.query(VideoStep).filter_by(video_id=video.id, name="script").first()

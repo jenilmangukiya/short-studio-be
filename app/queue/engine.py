@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.models import PipelineJob, Video, VideoStep
 from app.pipeline import HANDLERS, PipelineError, record_revision
+from app.steps.creative import creative_components_from_steps
 from app.styles import canonical_snapshot_hash
 
 
@@ -23,6 +24,21 @@ class JobConflictError(QueueError):
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _set_attempt_state(job: PipelineJob, attempt_state: str, **fields: object) -> None:
+    state = dict(job.operation_state or {})
+    state.update(fields)
+    state["attempt_state"] = attempt_state
+    state["updated_at"] = _now().isoformat()
+    if attempt_state not in ("running",):
+        state["current_operation"] = None
+        state["operation_started_at"] = None
+        state["operation_deadline_at"] = None
+        state["progress_current"] = None
+        state["progress_total"] = None
+        state["progress_label"] = None
+    job.operation_state = state
 
 
 def enqueue_step_job(
@@ -132,6 +148,9 @@ def claim_next_job(
 
     # Issue unique fencing token and extend lease
     lease_token = uuid.uuid4()
+    previous_state = dict(job.operation_state or {})
+    previous_error = previous_state.get("attempt_error") or job.error
+    previous_failure_code = previous_state.get("failure_code")
     job.status = "running"
     job.attempts += 1
     job.started_at = now
@@ -139,6 +158,21 @@ def claim_next_job(
     job.lease_expires_at = now + timedelta(seconds=lease_duration_seconds)
     job.worker_id = worker_id
     job.lease_token = lease_token
+    job.operation_state = {
+        "attempt_state": "running",
+        "attempt": job.attempts,
+        "attempt_started_at": now.isoformat(),
+        "current_operation": "stage_processing",
+        "operation_started_at": now.isoformat(),
+        "previous_attempt_error": previous_error,
+        "previous_failure_code": previous_failure_code,
+        "failure_code": None,
+        "attempt_error": None,
+        "updated_at": now.isoformat(),
+    }
+    # Keep the legacy error field clear for this active attempt. Its prior value is
+    # retained above for the richer status contract.
+    job.error = None
 
     db.commit()
     db.refresh(job)
@@ -160,13 +194,39 @@ def renew_job_heartbeat(
             PipelineJob.id == job_id,
             PipelineJob.lease_token == lease_token,
             PipelineJob.status == "running",
+            PipelineJob.lease_expires_at > now,
         )
+        .execution_options(synchronize_session=False)
         .values(
             last_heartbeat_at=now,
             lease_expires_at=now + timedelta(seconds=lease_duration_seconds),
         )
     )
     res = db.execute(stmt)
+    db.commit()
+    return bool(res.rowcount and res.rowcount > 0)
+
+
+def persist_job_operation_state(
+    db: Session,
+    job_id: uuid.UUID,
+    lease_token: uuid.UUID,
+    attempt: int,
+    operation_state: dict,
+) -> bool:
+    """Persist coarse telemetry only for the currently leased attempt."""
+    res = db.execute(
+        update(PipelineJob)
+        .where(
+            PipelineJob.id == job_id,
+            PipelineJob.status == "running",
+            PipelineJob.lease_token == lease_token,
+            PipelineJob.attempts == attempt,
+            PipelineJob.lease_expires_at > _now(),
+        )
+        .execution_options(synchronize_session=False)
+        .values(operation_state=operation_state)
+    )
     db.commit()
     return bool(res.rowcount and res.rowcount > 0)
 
@@ -186,6 +246,7 @@ def complete_job(
             PipelineJob.id == job_id,
             PipelineJob.lease_token == lease_token,
             PipelineJob.status == "running",
+            PipelineJob.lease_expires_at > now,
         )
     )
     if not target_video_id:
@@ -204,6 +265,7 @@ def complete_job(
             PipelineJob.id == job_id,
             PipelineJob.lease_token == lease_token,
             PipelineJob.status == "running",
+            PipelineJob.lease_expires_at > now,
         )
         .with_for_update()
     )
@@ -226,6 +288,17 @@ def complete_job(
         )
     )
 
+    # Unified creative output is the authority for every downstream artifact.
+    # Never publish a result after that package has been invalidated or superseded.
+    if job.step_name == "creative" and (step.status == "stale" or newer_job is not None):
+        job.status = "cancelled"
+        _set_attempt_state(job, "superseded", failure_code="superseded")
+        job.finished_at = now
+        job.lease_token = None
+        job.lease_expires_at = None
+        db.commit()
+        return False
+
     output_meta = (
         output.get("meta")
         if isinstance(output, dict) and isinstance(output.get("meta"), dict)
@@ -241,13 +314,13 @@ def complete_job(
         )
 
         vb_step = next((s for s in video.steps if s.name == "video_bible"), None)
-        script_step = next((s for s in video.steps if s.name == "script"), None)
+        script_data, _ = creative_components_from_steps(video.steps)
         curr_ad_hash = compute_audio_direction_hash(
             vb_step.output if (vb_step and isinstance(vb_step.output, dict)) else None
         )
         curr_vis_hash = compute_storyboard_visual_context_hash(
             step.output if isinstance(step.output, dict) else None,
-            script_step.output if (script_step and isinstance(script_step.output, dict)) else None,
+            {"script": script_data} if script_data else None,
         )
         out_ad_hash = output_meta.get("audio_direction_hash")
         out_vis_hash = output_meta.get("storyboard_visual_context_hash")
@@ -259,6 +332,7 @@ def complete_job(
             or (out_vis_hash is not None and out_vis_hash != curr_vis_hash)
         ):
             job.status = "cancelled"
+            _set_attempt_state(job, "superseded", failure_code="superseded")
             job.finished_at = now
             job.lease_token = None
             job.lease_expires_at = None
@@ -297,6 +371,7 @@ def complete_job(
 
         if is_stale:
             job.status = "cancelled"
+            _set_attempt_state(job, "superseded", failure_code="superseded")
             job.finished_at = now
             job.lease_token = None
             job.lease_expires_at = None
@@ -371,6 +446,13 @@ def complete_job(
     )
 
     job.status = "completed"
+    _set_attempt_state(
+        job,
+        "completed",
+        failure_code=None,
+        attempt_error=None,
+        completed_at=now.isoformat(),
+    )
     job.error = None
     job.finished_at = now
     job.lease_token = None
@@ -410,6 +492,11 @@ def fail_job(
     lease_token: uuid.UUID,
     error_message: str,
     base_retry_delay_seconds: int = 5,
+    retryable: bool = True,
+    failure_kind: str = "transient_provider",
+    max_retry_attempts: int = 2,
+    retry_after_seconds: float | None = None,
+    max_retry_delay_seconds: float = 300.0,
 ) -> bool:
     """Record job failure with exponential backoff retry or dead-letter transition."""
     now = _now()
@@ -419,6 +506,7 @@ def fail_job(
             PipelineJob.id == job_id,
             PipelineJob.lease_token == lease_token,
             PipelineJob.status == "running",
+            PipelineJob.lease_expires_at > now,
         )
     )
     if not target_video_id:
@@ -435,6 +523,7 @@ def fail_job(
             PipelineJob.id == job_id,
             PipelineJob.lease_token == lease_token,
             PipelineJob.status == "running",
+            PipelineJob.lease_expires_at > now,
         )
         .with_for_update()
     )
@@ -442,6 +531,28 @@ def fail_job(
         return False
 
     step = next((s for s in (video.steps if video else []) if s.name == job.step_name), None)
+
+    if failure_kind in ("cancelled", "lease_lost"):
+        job.status = "cancelled"
+        _set_attempt_state(
+            job,
+            "superseded" if failure_kind == "lease_lost" else "cancelled",
+            failure_code=failure_kind,
+            attempt_error=str(error_message).strip()[:1000],
+            failed_at=now.isoformat(),
+        )
+        job.finished_at = now
+        job.lease_token = None
+        job.lease_expires_at = None
+        job.error = str(error_message).strip()[:1000]
+        if step and step.status == "running":
+            step.status = "stale"
+            step.error = f"[{failure_kind}]: {job.error}"
+            step.finished_at = now
+        if video and video.status == "in_progress":
+            video.status = "in_progress"
+        db.commit()
+        return True
 
     # Check if a newer job was scheduled for this video step
     newer_job = None
@@ -466,6 +577,12 @@ def fail_job(
     if job.step_name in ("images", "render", "subtitles", "subtitle") or is_pending_audio_plan:
         if (step and step.status == "stale") or newer_job is not None:
             job.status = "cancelled"
+            _set_attempt_state(
+                job,
+                "superseded",
+                failure_code="superseded",
+                attempt_error=str(error_message).strip()[:1000],
+            )
             job.finished_at = now
             job.lease_token = None
             job.lease_expires_at = None
@@ -475,19 +592,39 @@ def fail_job(
     # Clean error summary: truncate excessive stack traces and sanitize
     clean_error = str(error_message).strip()[:1000]
 
-    if job.attempts < job.max_attempts:
+    delay = max(float(base_retry_delay_seconds), float(retry_after_seconds or 0.0))
+    can_retry = (
+        retryable
+        and job.attempts < min(job.max_attempts, max_retry_attempts)
+        and delay <= max_retry_delay_seconds
+    )
+    if can_retry:
         # Exponential backoff: base_delay * 2^(attempts-1)
-        delay = base_retry_delay_seconds * (2 ** (job.attempts - 1))
+        delay = max(delay, float(base_retry_delay_seconds) * (2 ** (job.attempts - 1)))
         job.status = "queued"
         job.scheduled_at = now + timedelta(seconds=delay)
         job.lease_token = None
         job.lease_expires_at = None
         job.error = clean_error
+        _set_attempt_state(
+            job,
+            "retry_scheduled",
+            failure_code=failure_kind,
+            attempt_error=clean_error,
+            retry_scheduled_at=job.scheduled_at.isoformat(),
+        )
         if step:
-            step.error = f"[Attempt {job.attempts}/{job.max_attempts} failed, retrying in {delay}s]: {clean_error}"
+            step.error = f"[Attempt {job.attempts}/{job.max_attempts} failed ({failure_kind}), retrying in {delay:g}s]: {clean_error}"
     else:
         # Move to Dead Letter Queue
         job.status = "dead_letter"
+        _set_attempt_state(
+            job,
+            "failed",
+            failure_code=failure_kind,
+            attempt_error=clean_error,
+            failed_at=now.isoformat(),
+        )
         job.finished_at = now
         job.lease_token = None
         job.lease_expires_at = None
@@ -509,7 +646,10 @@ def fail_job(
                 step.status = "stale" if was_stale else "failed"
             else:
                 step.status = "failed"
-            step.error = f"[Dead letter after {job.attempts} attempts]: {clean_error}"
+            outcome = "retry limit reached" if retryable else f"permanent {failure_kind} failure"
+            if retryable and delay > max_retry_delay_seconds:
+                outcome = f"retry delay {delay:g}s exceeds automatic limit"
+            step.error = f"[Dead letter after {job.attempts} attempts: {outcome}]: {clean_error}"
             step.finished_at = now
         if video:
             video.status = "failed"
@@ -521,11 +661,16 @@ def fail_job(
 def reap_dead_jobs(
     db: Session,
     grace_period_seconds: int = 15,
+    retry_attempt_limit: int | None = None,
 ) -> int:
     """Reaper loop: find running jobs whose heartbeat lease has expired (e.g. worker was SIGKILLed or OOMed).
     Recovers the job for retry or marks as dead letter."""
     now = _now()
     cutoff = now - timedelta(seconds=grace_period_seconds)
+    if retry_attempt_limit is None:
+        from app.config import settings
+
+        retry_attempt_limit = settings.queue_retryable_max_attempts
 
     is_sqlite = db.bind is not None and db.bind.dialect.name == "sqlite"
     select_stmt = select(PipelineJob).where(
@@ -554,18 +699,66 @@ def reap_dead_jobs(
             continue
         step = next((s for s in (video.steps if video else []) if s.name == job.step_name), None)
         worker_info = job.worker_id or "unknown worker"
-        diagnostic = f"Lease expired (worker {worker_info} stopped heartbeats at {job.last_heartbeat_at})"
+        previous_state = dict(job.operation_state or {})
+        operation_deadline_value = previous_state.get("operation_deadline_at")
+        stage_deadline_value = previous_state.get("stage_deadline_at")
+        deadline_expired = False
+        operation_deadline_expired = False
+        if operation_deadline_value:
+            try:
+                deadline_at = datetime.fromisoformat(operation_deadline_value)
+                if deadline_at.tzinfo is None:
+                    deadline_at = deadline_at.replace(tzinfo=timezone.utc)
+                operation_deadline_expired = deadline_at <= now
+            except (TypeError, ValueError):
+                pass
+        if stage_deadline_value:
+            try:
+                deadline_at = datetime.fromisoformat(stage_deadline_value)
+                if deadline_at.tzinfo is None:
+                    deadline_at = deadline_at.replace(tzinfo=timezone.utc)
+                deadline_expired = deadline_at <= now
+            except (TypeError, ValueError):
+                pass
+        failure_code = (
+            "operation_deadline_exceeded"
+            if operation_deadline_expired
+            else "stage_deadline_exceeded"
+            if deadline_expired
+            else "worker_lost"
+        )
+        diagnostic = (
+            f"Operation deadline expired while worker {worker_info} was executing"
+            if operation_deadline_expired
+            else f"Stage deadline expired while worker {worker_info} was executing"
+            if deadline_expired
+            else f"Lease expired (worker {worker_info} stopped heartbeats at {job.last_heartbeat_at})"
+        )
 
-        if job.attempts < job.max_attempts:
+        if job.attempts < min(job.max_attempts, retry_attempt_limit):
             job.status = "queued"
             job.scheduled_at = now  # Requeue immediately
             job.lease_token = None
             job.lease_expires_at = None
             job.error = diagnostic
+            _set_attempt_state(
+                job,
+                "retry_scheduled",
+                failure_code=failure_code,
+                attempt_error=diagnostic,
+                retry_scheduled_at=now.isoformat(),
+            )
             if step:
                 step.error = f"[Reaped & Requeued]: {diagnostic}"
         else:
             job.status = "dead_letter"
+            _set_attempt_state(
+                job,
+                "failed",
+                failure_code=failure_code,
+                attempt_error=diagnostic,
+                failed_at=now.isoformat(),
+            )
             job.finished_at = now
             job.lease_token = None
             job.lease_expires_at = None

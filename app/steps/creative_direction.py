@@ -1,7 +1,8 @@
-"""Creative Direction step implementation for Shorts Studio.
+"""Legacy Creative Direction generation and shared output validation.
 
-Evaluates video topic, description, and channel context to establish format archetype,
-visual genre, protagonist profile, emotional arc, and creative constraints before script generation.
+New videos use the unified Creative stage. This handler remains registered so
+persisted pre-cutover jobs can finish; ``validate_creative_direction`` is also
+shared by unified-package validation.
 """
 
 from __future__ import annotations

@@ -31,7 +31,7 @@ from app.db import Base, get_db
 from app.deps import current_user, get_owned_channel, get_owned_video
 from app.main import app
 from app.models import Channel, PipelineJob, User, Video, VideoStep, VideoStepRevision
-from app.pipeline import init_steps, record_revision
+from app.pipeline import LEGACY_EIGHT_STEPS, init_steps, record_revision
 from app.queue.engine import claim_next_job, complete_job, enqueue_step_job
 from app.steps.images import (
     compute_image_cache_key,
@@ -110,7 +110,7 @@ def client(db_session: Session, test_user: User) -> TestClient:
 
 def _populate_mock_completed_pipeline(db: Session, video: Video) -> None:
     """Helper to populate a video with full 8-step completed pipeline outputs."""
-    init_steps(db, video)
+    init_steps(db, video, steps=LEGACY_EIGHT_STEPS)
     
     # 1. Creative Direction
     cd_step = next(s for s in video.steps if s.name == "creative_direction")
@@ -3411,7 +3411,8 @@ def test_legacy_image_metadata_compatibility_preserved(db_session: Session, test
     legacy_rel_file = f"{video.id}/images/legacy_scene_01.png"
     legacy_abs_file = tmp_path / legacy_rel_file
     legacy_abs_file.parent.mkdir(parents=True, exist_ok=True)
-    legacy_abs_file.write_bytes(b"LEGACY_COMMITTED_IMAGE_DATA")
+    from app.images.mock import create_solid_png
+    legacy_abs_file.write_bytes(create_solid_png(8, 8, 12, 34, 56))
 
     import copy
     new_output = copy.deepcopy(img_step.output)

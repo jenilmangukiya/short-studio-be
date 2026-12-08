@@ -114,6 +114,7 @@ def create_llm_instance(
             timeout_seconds=settings.llm_timeout_seconds,
             max_output_tokens=effective_max_tokens,
             temperature=settings.llm_temperature,
+            operation_timeout_seconds=settings.llm_operation_timeout_seconds,
         )
 
     if clean_provider == "gemini":
@@ -129,6 +130,7 @@ def create_llm_instance(
             timeout_seconds=settings.llm_timeout_seconds,
             max_output_tokens=effective_max_tokens,
             temperature=settings.llm_temperature,
+            operation_timeout_seconds=settings.llm_operation_timeout_seconds,
         )
 
     if clean_provider == "openai":
@@ -144,6 +146,7 @@ def create_llm_instance(
             timeout_seconds=settings.llm_timeout_seconds,
             max_output_tokens=effective_max_tokens,
             temperature=settings.llm_temperature,
+            operation_timeout_seconds=settings.llm_operation_timeout_seconds,
         )
 
     raise LLMConfigError(

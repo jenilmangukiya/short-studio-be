@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import copy
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -24,7 +24,7 @@ from sqlalchemy.pool import StaticPool
 from app.db import Base
 from app.models import Channel, PipelineJob, User, Video, VideoStep
 from app.pipeline import (
-    STEPS,
+    LEGACY_EIGHT_STEPS,
     PipelineError,
     init_steps,
     record_revision,
@@ -183,7 +183,7 @@ def _create_video_with_pipeline(session: Session) -> Video:
     session.add(video)
     session.flush()
 
-    init_steps(session, video, steps=STEPS)
+    init_steps(session, video, steps=LEGACY_EIGHT_STEPS)
 
     # Populate upstream script step
     script_step = next(s for s in video.steps if s.name == "script")
@@ -836,6 +836,7 @@ def test_concurrency_fencing_worker_a_worker_b_replacement_scenario(db_session):
         step_name="render",
         status="running",
         lease_token=lease_a,
+        lease_expires_at=now + timedelta(minutes=5),
         scheduled_at=now,
     )
     db_session.add(job_a)
@@ -867,6 +868,7 @@ def test_concurrency_fencing_worker_a_worker_b_replacement_scenario(db_session):
         step_name="render",
         status="running",
         lease_token=lease_b,
+        lease_expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
         scheduled_at=datetime.now(timezone.utc),
     )
     db_session.add(job_b)

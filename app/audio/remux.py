@@ -17,6 +17,7 @@ import json
 import logging
 import shutil
 import subprocess
+from app.operations import run_subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -327,13 +328,14 @@ def probe_mp4_streams(
         "-of", "json",
         str(p),
     ]
-    res = subprocess.run(
+    res = run_subprocess(
         cmd,
+        operation="audio.remux_ffprobe_summary",
+        timeout_seconds=timeout_seconds,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         check=True,
-        timeout=timeout_seconds,
     )
     data = json.loads(res.stdout)
     streams = data.get("streams") or []
@@ -379,7 +381,7 @@ def compute_video_packet_timing_hash(
     p = Path(media_path)
     if not p.is_file() or p.stat().st_size == 0:
         raise FileNotFoundError(f"MP4 file missing or empty: '{p}'")
-    proc = subprocess.run(
+    proc = run_subprocess(
         [
             "ffprobe",
             "-v", "error",
@@ -388,10 +390,11 @@ def compute_video_packet_timing_hash(
             "-of", "csv=p=0",
             str(p),
         ],
+        operation="audio.remux_ffprobe_packet_hash",
+        timeout_seconds=timeout_seconds,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=True,
-        timeout=timeout_seconds,
     )
     if not proc.stdout:
         raise RuntimeError(f"No video packet timing records returned by ffprobe for '{p}'.")
@@ -417,7 +420,7 @@ def compute_encoded_stream_hash(
         map_spec = "0:a:0"
         mux_fmt = "adts"
 
-    proc = subprocess.run(
+    proc = run_subprocess(
         [
             "ffmpeg",
             "-v", "error",
@@ -427,9 +430,10 @@ def compute_encoded_stream_hash(
             "-f", mux_fmt,
             "pipe:1",
         ],
+        operation=f"audio.remux_{stream_kind}_stream_hash",
+        timeout_seconds=timeout_seconds,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        timeout=timeout_seconds,
     )
     if proc.returncode != 0 or not proc.stdout:
         err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()[-300:]
@@ -1260,12 +1264,13 @@ class AudioRemuxService:
             raise RuntimeError(f"FFmpeg ({context}) produced an empty MP4 file.")
 
     def _run_ffmpeg(self, cmd: list[str], *, context: str) -> None:
-        res = subprocess.run(
+        res = run_subprocess(
             cmd,
+            operation=f"audio.remux_ffmpeg_{context}",
+            timeout_seconds=self.timeout_seconds,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=self.timeout_seconds,
         )
         if res.returncode != 0:
             err_tail = (res.stderr or "").strip()[-400:]

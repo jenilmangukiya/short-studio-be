@@ -1427,7 +1427,7 @@ def compose_final_prompt(
 ) -> str:
     """Compose the final image prompt for a scene with rich visual context.
 
-    When a Video Bible is provided (8-step pipeline), deterministically composes
+    When a Video Bible is provided, deterministically composes
     the prompt using bound entities, art direction, and camera instructions,
     adapting entities to the active visual style preset if present.
     When Video Bible is absent (legacy 6-step videos), preserves legacy composition.
