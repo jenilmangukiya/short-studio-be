@@ -14,7 +14,14 @@ from .exceptions import (
     LLMTimeoutError,
     LLMTransientError,
 )
-from app.operations import ensure_active, remaining_timeout, retry_scheduled, set_operation_request_id, sleep_with_deadline
+from app.operations import (
+    ensure_active,
+    request_timeout_with_budget,
+    retry_fits_request_budget,
+    retry_scheduled,
+    set_operation_request_id,
+    sleep_with_deadline,
+)
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -139,7 +146,7 @@ class GeminiLLM(BaseLLM):
 
         for attempt in range(max_retries + 1):
             ensure_active()
-            request_timeout = remaining_timeout(self.timeout_seconds)
+            request_timeout = request_timeout_with_budget(self.timeout_seconds)
             try:
                 response = func(request_timeout)
                 set_operation_request_id(getattr(response, "_request_id", None))
@@ -162,7 +169,7 @@ class GeminiLLM(BaseLLM):
                     if attempt < max_retries:
                         retry_after = self._retry_after_seconds(exc)
                         delay = retry_after if retry_after is not None else 0.5 + random.random() * 0.5
-                        if delay < remaining_timeout(self.timeout_seconds):
+                        if retry_fits_request_budget(delay, self.timeout_seconds):
                             retry_scheduled(delay_seconds=delay, retry=attempt + 1, max_retries=max_retries,
                                             provider=self.provider_name, model=self.model)
                             sleep_with_deadline(delay)
@@ -173,7 +180,7 @@ class GeminiLLM(BaseLLM):
                 if code == 429:
                     retry_after = self._retry_after_seconds(exc)
                     delay = float(retry_after) if retry_after is not None else 0.5 + random.random() * 0.5
-                    if attempt < max_retries and delay < remaining_timeout(self.timeout_seconds):
+                    if attempt < max_retries and retry_fits_request_budget(delay, self.timeout_seconds):
                         retry_scheduled(delay_seconds=delay, retry=attempt + 1, max_retries=max_retries,
                                         provider=self.provider_name, model=self.model)
                         sleep_with_deadline(delay)
@@ -185,7 +192,7 @@ class GeminiLLM(BaseLLM):
                     if attempt < max_retries:
                         retry_after = self._retry_after_seconds(exc)
                         delay = retry_after if retry_after is not None else 0.5 + random.random() * 0.5
-                        if delay < remaining_timeout(self.timeout_seconds):
+                        if retry_fits_request_budget(delay, self.timeout_seconds):
                             retry_scheduled(delay_seconds=delay, retry=attempt + 1, max_retries=max_retries,
                                             provider=self.provider_name, model=self.model)
                             sleep_with_deadline(delay)
@@ -197,7 +204,7 @@ class GeminiLLM(BaseLLM):
             except TimeoutError as exc:
                 if attempt < max_retries:
                     delay = 0.5 + random.random() * 0.5
-                    if delay < remaining_timeout(self.timeout_seconds):
+                    if retry_fits_request_budget(delay, self.timeout_seconds):
                         retry_scheduled(delay_seconds=delay, retry=attempt + 1, max_retries=max_retries,
                                         provider=self.provider_name, model=self.model)
                         sleep_with_deadline(delay)

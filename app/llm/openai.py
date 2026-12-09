@@ -14,7 +14,14 @@ from .exceptions import (
     LLMTimeoutError,
     LLMTransientError,
 )
-from app.operations import remaining_timeout, retry_scheduled, set_operation_request_id, sleep_with_deadline, ensure_active
+from app.operations import (
+    ensure_active,
+    request_timeout_with_budget,
+    retry_fits_request_budget,
+    retry_scheduled,
+    set_operation_request_id,
+    sleep_with_deadline,
+)
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -106,6 +113,22 @@ class OpenAILLM(BaseLLM):
             or (headers.get("x-request-id") if hasattr(headers, "get") else None)
         )
 
+    @staticmethod
+    def _underlying_http_timeout_type(exc: BaseException) -> str | None:
+        """Return only the sanitized HTTPX/httpcore timeout class, never exception text."""
+        seen: set[int] = set()
+        pending = [getattr(exc, "__cause__", None), getattr(exc, "__context__", None)]
+        while pending:
+            cause = pending.pop(0)
+            if cause is None or id(cause) in seen:
+                continue
+            seen.add(id(cause))
+            module = type(cause).__module__
+            if module == "httpx" or module.startswith("httpx.") or module.startswith("httpcore."):
+                return f"{module}.{type(cause).__name__}"
+            pending.extend((getattr(cause, "__cause__", None), getattr(cause, "__context__", None)))
+        return None
+
     def _call_with_retry(self, action_desc: str, func):
         """Single retry owner: at most one app retry; SDK retries are disabled."""
         import openai
@@ -114,7 +137,7 @@ class OpenAILLM(BaseLLM):
 
         for attempt in range(max_retries + 1):
             ensure_active()
-            request_timeout = remaining_timeout(self.timeout_seconds)
+            request_timeout = request_timeout_with_budget(self.timeout_seconds)
             try:
                 response = func(request_timeout)
                 set_operation_request_id(getattr(response, "_request_id", None))
@@ -130,7 +153,7 @@ class OpenAILLM(BaseLLM):
                 self._capture_request_id(exc)
                 retry_after = self._retry_after_seconds(exc)
                 delay = retry_after if retry_after is not None else 0.5 + random.random() * 0.5
-                if attempt < max_retries and delay < (remaining_timeout(self.timeout_seconds)):
+                if attempt < max_retries and retry_fits_request_budget(delay, self.timeout_seconds):
                     retry_scheduled(delay_seconds=delay, retry=attempt + 1, max_retries=max_retries,
                                     provider=self.provider_name, model=self.model)
                     sleep_with_deadline(delay)
@@ -140,17 +163,21 @@ class OpenAILLM(BaseLLM):
                 self._capture_request_id(exc)
                 if attempt < max_retries:
                     delay = 0.5 + random.random() * 0.5
-                    if delay < remaining_timeout(self.timeout_seconds):
+                    if retry_fits_request_budget(delay, self.timeout_seconds):
                         retry_scheduled(delay_seconds=delay, retry=attempt + 1, max_retries=max_retries,
                                         provider=self.provider_name, model=self.model)
                         sleep_with_deadline(delay)
                         continue
-                raise LLMTimeoutError(f"OpenAI request timed out after {request_timeout:.1f}s: {exc}") from None
+                subtype = self._underlying_http_timeout_type(exc)
+                diagnostic = f" (underlying {subtype})" if subtype else ""
+                raise LLMTimeoutError(
+                    f"OpenAI request timed out after {request_timeout:.1f}s{diagnostic}"
+                ) from None
             except (openai.InternalServerError, openai.APIConnectionError) as exc:
                 self._capture_request_id(exc)
                 if attempt < max_retries:
                     delay = 0.5 + random.random() * 0.5
-                    if delay < remaining_timeout(self.timeout_seconds):
+                    if retry_fits_request_budget(delay, self.timeout_seconds):
                         retry_scheduled(delay_seconds=delay, retry=attempt + 1, max_retries=max_retries,
                                         provider=self.provider_name, model=self.model)
                         sleep_with_deadline(delay)

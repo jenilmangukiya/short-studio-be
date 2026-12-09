@@ -103,18 +103,28 @@ def create_llm_instance(
     clean_provider = provider.lower().strip()
 
     task_max_tokens = None
+    task_timeout = None
+    task_operation_timeout = None
     if task:
         clean_task = task.lower().strip()
         task_max_tokens = getattr(settings, f"llm_max_output_tokens_{clean_task}", None)
+        task_timeout = getattr(settings, f"llm_timeout_seconds_{clean_task}", None)
+        task_operation_timeout = getattr(settings, f"llm_operation_timeout_seconds_{clean_task}", None)
     effective_max_tokens = int(task_max_tokens or settings.llm_max_output_tokens)
+    effective_timeout = float(task_timeout if task_timeout is not None else settings.llm_timeout_seconds)
+    effective_operation_timeout = float(
+        task_operation_timeout
+        if task_operation_timeout is not None
+        else settings.llm_operation_timeout_seconds
+    )
 
     if clean_provider == "mock":
         return MockLLM(
             model=model or "mock-model",
-            timeout_seconds=settings.llm_timeout_seconds,
+            timeout_seconds=effective_timeout,
             max_output_tokens=effective_max_tokens,
             temperature=settings.llm_temperature,
-            operation_timeout_seconds=settings.llm_operation_timeout_seconds,
+            operation_timeout_seconds=effective_operation_timeout,
         )
 
     if clean_provider == "gemini":
@@ -127,10 +137,10 @@ def create_llm_instance(
             model=resolved_model.strip(),
             api_key=settings.gemini_api_key,
             thinking_level=settings.gemini_thinking_level,
-            timeout_seconds=settings.llm_timeout_seconds,
+            timeout_seconds=effective_timeout,
             max_output_tokens=effective_max_tokens,
             temperature=settings.llm_temperature,
-            operation_timeout_seconds=settings.llm_operation_timeout_seconds,
+            operation_timeout_seconds=effective_operation_timeout,
         )
 
     if clean_provider == "openai":
@@ -143,10 +153,10 @@ def create_llm_instance(
             model=resolved_model.strip(),
             api_key=settings.openai_api_key,
             reasoning_effort=settings.openai_reasoning_effort,
-            timeout_seconds=settings.llm_timeout_seconds,
+            timeout_seconds=effective_timeout,
             max_output_tokens=effective_max_tokens,
             temperature=settings.llm_temperature,
-            operation_timeout_seconds=settings.llm_operation_timeout_seconds,
+            operation_timeout_seconds=effective_operation_timeout,
         )
 
     raise LLMConfigError(

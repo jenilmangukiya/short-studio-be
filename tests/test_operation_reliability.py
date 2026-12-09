@@ -24,7 +24,7 @@ from app.operations import (
 from app.queue.failures import classify_failure
 from app.queue.worker import HeartbeatThread
 from app.queue.worker import resolve_stage_attempt_timeout
-from app.llm.exceptions import LLMConfigError, LLMRateLimitError, LLMValidationError
+from app.llm.exceptions import LLMConfigError, LLMRateLimitError, LLMTimeoutError, LLMValidationError
 
 
 class TinyOutput(BaseModel):
@@ -33,7 +33,7 @@ class TinyOutput(BaseModel):
 
 class CorrectingLLM(BaseLLM):
     def __init__(self):
-        super().__init__("fake", operation_timeout_seconds=10)
+        super().__init__("fake", operation_timeout_seconds=60)
         self.calls = 0
 
     @property
@@ -51,9 +51,9 @@ class CorrectingLLM(BaseLLM):
 
 
 def test_openai_application_retry_is_single_owner_and_deadline_caps_retry(monkeypatch, caplog):
-    llm = OpenAILLM("fake", api_key="test-only", timeout_seconds=4)
+    llm = OpenAILLM("fake", api_key="test-only", timeout_seconds=40)
     now = [0.0]
-    deadline = Deadline.after(4, clock=lambda: now[0])
+    deadline = Deadline.after(40, clock=lambda: now[0])
     calls = []
     monkeypatch.setattr("app.llm.openai.random.random", lambda: 0.0)
     monkeypatch.setattr("app.llm.openai.sleep_with_deadline", lambda delay: now.__setitem__(0, now[0] + delay))
@@ -61,7 +61,7 @@ def test_openai_application_retry_is_single_owner_and_deadline_caps_retry(monkey
     def request(timeout):
         calls.append(timeout)
         if len(calls) == 1:
-            now[0] += 3.4
+            now[0] += 8.4
             raise TimeoutError("fake timeout")
         return "success"
 
@@ -70,9 +70,85 @@ def test_openai_application_retry_is_single_owner_and_deadline_caps_retry(monkey
             assert llm._call_with_retry("fake request", request) == "success"
 
     assert len(calls) == 2
-    assert calls[0] == 4
-    assert calls[1] == pytest.approx(0.1, abs=1e-6)
+    assert calls[0] == 40
+    assert calls[1] == pytest.approx(31.1, abs=1e-6)
     assert '"event": "retry_scheduled"' in caplog.text
+
+
+def test_openai_retry_is_not_started_without_minimum_request_budget(monkeypatch):
+    llm = OpenAILLM("fake", api_key="test-only", timeout_seconds=300)
+    now = [0.0]
+    calls = []
+    monkeypatch.setattr("app.llm.openai.random.random", lambda: 0.0)
+    monkeypatch.setattr("app.llm.openai.sleep_with_deadline", lambda delay: now.__setitem__(0, now[0] + delay))
+
+    def request(timeout):
+        calls.append(timeout)
+        now[0] += 10.0
+        raise TimeoutError("fake timeout")
+
+    with deadline_scope(Deadline.after(40, clock=lambda: now[0])):
+        with pytest.raises(LLMTimeoutError):
+            llm._call_with_retry("fake request", request)
+
+    assert calls == [40.0]
+
+
+def test_storyboard_request_timeout_obeys_shorter_operation_and_stage_deadlines():
+    llm = OpenAILLM("fake", api_key="test-only", timeout_seconds=300, operation_timeout_seconds=360)
+
+    with execution_scope(video_id="v", job_id="j", stage="storyboard", attempt=1, timeout_seconds=600):
+        with operation_scope("storyboard.llm", timeout_seconds=360):
+            from app.operations import request_timeout_with_budget
+
+            assert request_timeout_with_budget(llm.timeout_seconds) == 300
+            assert llm.operation_timeout_seconds == 360
+            with operation_scope("storyboard.llm.nested", timeout_seconds=90):
+                assert request_timeout_with_budget(llm.timeout_seconds) <= 90
+
+    with execution_scope(video_id="v", job_id="j", stage="storyboard", attempt=1, timeout_seconds=180):
+        with operation_scope("storyboard.llm", timeout_seconds=360):
+            from app.operations import request_timeout_with_budget
+
+            assert request_timeout_with_budget(llm.timeout_seconds) <= 180
+
+
+def test_structured_validation_correction_is_skipped_when_budget_is_exhausted(monkeypatch):
+    class NearlyExpiredLLM(CorrectingLLM):
+        def _execute_structured(self, prompt, response_model, system_prompt):
+            self.calls += 1
+            return {"unexpected": True}, 1, 1, None, "stop"
+
+    def insufficient_budget(_seconds):
+        raise OperationDeadlineExceeded("Insufficient operation/stage budget")
+
+    monkeypatch.setattr("app.llm.base.request_timeout_with_budget", insufficient_budget)
+    llm = NearlyExpiredLLM()
+    with pytest.raises(OperationDeadlineExceeded, match="Insufficient operation/stage budget"):
+        llm.generate_structured("safe prompt", TinyOutput)
+    assert llm.calls == 1
+
+
+def test_openai_timeout_error_preserves_only_sanitized_httpx_subtype():
+    import httpx
+    import openai
+
+    llm = OpenAILLM("fake", api_key="test-only", timeout_seconds=300)
+    wrapped = openai.APITimeoutError(request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"))
+    wrapped.__cause__ = httpx.ReadTimeout("sensitive URL and transport details")
+
+    now = [0.0]
+
+    def timeout_request(_timeout):
+        now[0] += 1.0
+        raise wrapped
+
+    with deadline_scope(Deadline.after(31, clock=lambda: now[0])):
+        with pytest.raises(LLMTimeoutError) as exc_info:
+            llm._call_with_retry("fake request", timeout_request)
+
+    assert "httpx.ReadTimeout" in str(exc_info.value)
+    assert "sensitive URL" not in str(exc_info.value)
 
 
 def test_no_provider_request_starts_after_deadline(monkeypatch):

@@ -13,8 +13,10 @@ class Settings(BaseSettings):
 
     # LLM global settings
     llm_provider: str = "mock"
-    llm_timeout_seconds: float = 30.0
+    llm_timeout_seconds: float = 120.0
     llm_operation_timeout_seconds: float = 300.0
+    llm_timeout_seconds_storyboard: float = 300.0
+    llm_operation_timeout_seconds_storyboard: float = 360.0
     pipeline_stage_attempt_timeout_seconds: float = 900.0
     storyboard_stage_attempt_timeout_seconds: float = 600.0
     queue_retryable_max_attempts: int = 2
@@ -41,6 +43,7 @@ class Settings(BaseSettings):
     # is retained for already-persisted legacy jobs.
     llm_provider_script: str | None = None
     llm_model_script: str | None = None
+    # Storyboard gets a longer request and operation budget; stage deadline stays separate.
     llm_provider_storyboard: str | None = None
     llm_model_storyboard: str | None = None
     llm_provider_metadata: str | None = None

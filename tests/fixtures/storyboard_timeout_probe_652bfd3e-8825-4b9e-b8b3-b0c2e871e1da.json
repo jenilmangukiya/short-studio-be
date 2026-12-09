@@ -1,0 +1,1340 @@
+{
+  "diagnostic_fixture": true,
+  "video_id": "652bfd3e-8825-4b9e-b8b3-b0c2e871e1da",
+  "job_id": "f71a7d51-94c8-4b4a-8738-414b0102c998",
+  "request": {
+    "prompt_version": "storyboard-v9:ccecf98f",
+    "prompt_sha256": "2d031ac4b9d6d005e44cd166c4e38c177d1fc6636f270c2e5c29b7b3d5f7f837",
+    "prompt_chars": 19410,
+    "prompt_bytes": 19420,
+    "raw_schema_sha256": "25d5410a8892c88f40ca459dfa83ed65f84f773b824a31cb2b7c5b76d59d7bc4",
+    "strict_response_schema_sha256": "f68bf166ce6d02f66c163f3f058df0c4d4195c1157da5e3b409e33d8520f56f0",
+    "model": "gpt-6.1-terra",
+    "reasoning_effort": "medium",
+    "max_completion_tokens": 32768,
+    "request_timeout_seconds": 300.0,
+    "enclosing_deadline_seconds": 360,
+    "sdk_retries": 0,
+    "application_retries": 0,
+    "stream": false,
+    "temperature_sent": false,
+    "system_message": null
+  },
+  "generation": {
+    "request_started_at": "2026-12-08T18:10:17.528864+00:00",
+    "completed_at": "2026-12-08T18:12:38.228100+00:00",
+    "elapsed_seconds": 140.6985,
+    "provider_request_id": "req_ee84479095e24b51ad1ec723bb0f6749",
+    "usage": {
+      "input_tokens": 6501,
+      "output_tokens": 12422,
+      "reasoning_tokens": 642,
+      "cached_input_tokens": 0
+    },
+    "estimated_cost_usd": 0.068611,
+    "finish_reason": "stop",
+    "schema_validation": "passed",
+    "deterministic_validators": {
+      "narrative_and_beat_integrity": "passed",
+      "soft_check_warnings": [
+        "[Advisory] Storyboard uses only 3 distinct shot types across 10 scenes (target: at least 4 distinct shot types for visual diversity).",
+        "[Advisory] Scenes 8 and 9 have identical shot type 'medium'.",
+        "[Advisory] Scenes 9 and 10 have identical shot type 'medium'."
+      ],
+      "connected_storyboard_warnings": [
+        "Scene 2 switches environment from 'env_shop_interior' to 'env_shop_exterior' under transition 'establishing'. Environment shifts require motivated transitions: explanatory_cutaway, location_change, resolution_return, spatial_cutaway, surreal_metaphor.",
+        "Scene 3 switches environment from 'env_shop_exterior' to 'env_shop_interior' under transition 'establishing'. Environment shifts require motivated transitions: explanatory_cutaway, location_change, resolution_return, spatial_cutaway, surreal_metaphor.",
+        "[Advisory] Scenes 1 to 3 repeat the same camera shot type 'medium' without framing variety.",
+        "[Advisory] Scenes 2 to 4 repeat the same camera shot type 'medium' without framing variety.",
+        "[Advisory] Scenes 3 to 5 repeat the same camera shot type 'medium' without framing variety.",
+        "[Advisory] Scenes 4 to 6 repeat the same camera shot type 'medium' without framing variety.",
+        "[Advisory] Scenes 5 to 7 repeat the same camera shot type 'medium' without framing variety.",
+        "Scene 8 switches environment from 'env_shop_interior' to 'env_old_kitchen' under transition 'establishing'. Environment shifts require motivated transitions: explanatory_cutaway, location_change, resolution_return, spatial_cutaway, surreal_metaphor.",
+        "[Advisory] Scenes 6 to 8 repeat the same camera shot type 'medium' without framing variety.",
+        "Scene 9 switches environment from 'env_old_kitchen' to 'env_shop_interior' under transition 'establishing'. Environment shifts require motivated transitions: explanatory_cutaway, location_change, resolution_return, spatial_cutaway, surreal_metaphor.",
+        "[Advisory] Scenes 7 to 9 repeat the same camera shot type 'medium' without framing variety.",
+        "Scene 10 switches environment from 'env_shop_interior' to 'env_writing_space' under transition 'establishing'. Environment shifts require motivated transitions: explanatory_cutaway, location_change, resolution_return, spatial_cutaway, surreal_metaphor.",
+        "[Advisory] Scenes 8 to 10 repeat the same camera shot type 'medium' without framing variety.",
+        "[Advisory] Storyboard uses only 1 distinct shot types across 10 scenes. Aim for at least 3-4 distinct framing perspectives (e.g. wide, medium, close-up, cutaway)."
+      ],
+      "production_beat_normalization": "passed"
+    },
+    "scene_count": 10,
+    "beat_count": 22,
+    "response_size_bytes": 52061
+  },
+  "raw_response_text": "{\n  \"subject_anchor\": \"Tiny clear glass bottles have rounded bodies, small stoppers, and matte cream paper labels.\",\n  \"environment_anchor\": \"\",\n  \"scenes\": [\n    {\n      \"narration\": \"The shop sold back all the time you'd ever wasted, bottled by the minute.\",\n      \"visual_intent\": \"establishing\",\n      \"visual_purpose\": \"Introduce the mysterious premise through a tangible bottle.\",\n      \"environment\": \"A narrow shop interior, with crowded shelves receding into shadow.\",\n      \"uses_anchor\": true,\n      \"entity_bindings\": {\n        \"character_id\": null,\n        \"secondary_character_ids\": [],\n        \"environment_id\": \"env_shop_interior\",\n        \"object_ids\": [\"obj_minute_bottles\"],\n        \"machine_ids\": [],\n        \"concept_id\": null\n      },\n      \"character_state\": null,\n      \"environment_state_override\": \"Warm light catches the glass against cool shadows.\",\n      \"transition_from_previous\": \"establishing\",\n      \"continuity_intent\": \"Center the bottle above a clear lower third; its paper label bears no visible markings.\",\n      \"visual_beats\": [\n        {\n          \"id\": \"beat_1_1\",\n          \"scene_id\": \"1\",\n          \"order\": 1,\n          \"narration_text\": \"The shop sold back all the time you'd ever wasted,\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"A tiny stoppered bottle glows on a shelf amid rows of similar bottles; its blank cream label faces forward. Keep the lower third uncluttered.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"establishing\",\n          \"visual_purpose\": \"Create an immediate, curious physical hook.\",\n          \"shot_type\": \"close-up\",\n          \"camera_angle\": \"Eye-level\",\n          \"focal_point\": \"The illuminated bottle\",\n          \"visual_technique\": \"physical_close_up\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": null,\n            \"secondary_character_ids\": [],\n            \"environment_id\": \"env_shop_interior\",\n            \"object_ids\": [\"obj_minute_bottles\"],\n            \"machine_ids\": [],\n            \"concept_id\": null\n          },\n          \"motion\": {\"movement\": \"push_in\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.42},\n          \"character_state\": null,\n          \"environment_state_override\": null,\n          \"transition_from_previous\": \"establishing\",\n          \"continuity_intent\": \"Keep the bottle in the upper-middle frame.\",\n          \"final_prompt\": null\n        },\n        {\n          \"id\": \"beat_1_2\",\n          \"scene_id\": \"1\",\n          \"order\": 2,\n          \"narration_text\": \"bottled by the minute.\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"A closer view reveals warm light suspended inside the small clear bottle, its stopper and blank paper label sharply defined. The lower third remains empty.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"detail_focus\",\n          \"visual_purpose\": \"Make the bottled minute feel precious and strange.\",\n          \"shot_type\": \"macro\",\n          \"camera_angle\": \"Eye-level\",\n          \"focal_point\": \"Light held inside the bottle\",\n          \"visual_technique\": \"physical_close_up\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": null,\n            \"secondary_character_ids\": [],\n            \"environment_id\": \"env_shop_interior\",\n            \"object_ids\": [\"obj_minute_bottles\"],\n            \"machine_ids\": [],\n            \"concept_id\": null\n          },\n          \"motion\": {\"movement\": \"push_in\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.42},\n          \"character_state\": null,\n          \"environment_state_override\": null,\n          \"transition_from_previous\": \"same_scene_reframe\",\n          \"continuity_intent\": \"Match the bottle and warm light from the preceding shot.\",\n          \"final_prompt\": null\n        }\n      ]\n    },\n    {\n      \"narration\": \"Mara found it on her walk home, squeezed between a laundromat and a locked gate.\",\n      \"visual_intent\": \"establishing\",\n      \"visual_purpose\": \"Introduce Mara and locate the hidden shop in her ordinary route.\",\n      \"environment\": \"A continuous urban facade with a laundromat, a narrow shop entrance, and a locked gate.\",\n      \"uses_anchor\": false,\n      \"entity_bindings\": {\n        \"character_id\": \"char_mara\",\n        \"secondary_character_ids\": [],\n        \"environment_id\": \"env_shop_exterior\",\n        \"object_ids\": [],\n        \"machine_ids\": [],\n        \"concept_id\": null\n      },\n      \"character_state\": {\n        \"pose_description\": \"Standing in her rust-brown coat, turned toward the narrow entrance.\",\n        \"expression_description\": \"Curious and slightly surprised.\",\n        \"action_in_progress\": \"Pausing on her walk home.\"\n      },\n      \"environment_state_override\": \"Cool evening light contrasts with warmth behind the shop door.\",\n      \"transition_from_previous\": \"location_change\",\n      \"continuity_intent\": \"Establish all three adjacent facade elements with Mara above a clear lower third.\",\n      \"visual_beats\": [\n        {\n          \"id\": \"beat_2_1\",\n          \"scene_id\": \"2\",\n          \"order\": 1,\n          \"narration_text\": \"Mara found it on her walk home,\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"Mara pauses on a cool evening street and turns toward a narrow, warmly lit doorway. Keep her face in the upper-middle frame and the lower third clear.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"human_experience\",\n          \"visual_purpose\": \"Introduce the protagonist's discovery.\",\n          \"shot_type\": \"medium\",\n          \"camera_angle\": \"Eye-level\",\n          \"focal_point\": \"Mara noticing the doorway\",\n          \"visual_technique\": \"cinematic_illustration\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": \"char_mara\",\n            \"secondary_character_ids\": [],\n            \"environment_id\": \"env_shop_exterior\",\n            \"object_ids\": [],\n            \"machine_ids\": [],\n            \"concept_id\": null\n          },\n          \"motion\": {\"movement\": \"push_in\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.4},\n          \"character_state\": {\n            \"pose_description\": \"Turned toward the shop entrance.\",\n            \"expression_description\": \"Curious.\",\n            \"action_in_progress\": \"Pausing mid-walk.\"\n          },\n          \"environment_state_override\": null,\n          \"transition_from_previous\": \"location_change\",\n          \"continuity_intent\": \"Shift from the bottle to the person who will discover it.\",\n          \"final_prompt\": null\n        },\n        {\n          \"id\": \"beat_2_2\",\n          \"scene_id\": \"2\",\n          \"order\": 2,\n          \"narration_text\": \"squeezed between a laundromat and a locked gate.\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"The narrow illuminated entrance is visibly squeezed between washing machines behind a laundromat window and a closed metal gate. Mara stands near the doorway; all surfaces are free of visible writing.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"environmental_context\",\n          \"visual_purpose\": \"Reveal the unlikely location of the shop.\",\n          \"shot_type\": \"wide\",\n          \"camera_angle\": \"Eye-level\",\n          \"focal_point\": \"The narrow shop entrance\",\n          \"visual_technique\": \"cinematic_illustration\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": \"char_mara\",\n            \"secondary_character_ids\": [],\n            \"environment_id\": \"env_shop_exterior\",\n            \"object_ids\": [],\n            \"machine_ids\": [],\n            \"concept_id\": null\n          },\n          \"motion\": {\"movement\": \"pull_out\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.42},\n          \"character_state\": {\n            \"pose_description\": \"Standing near the entrance.\",\n            \"expression_description\": \"Intrigued.\",\n            \"action_in_progress\": \"Studying the shopfront.\"\n          },\n          \"environment_state_override\": null,\n          \"transition_from_previous\": \"same_scene_reframe\",\n          \"continuity_intent\": \"Retain the same street and warm doorway, with the lower third uncluttered.\",\n          \"final_prompt\": null\n        }\n      ]\n    },\n    {\n      \"narration\": \"Inside, the shelves were crowded with tiny glass bottles, each labeled with a date and a familiar regret.\",\n      \"visual_intent\": \"environmental_context\",\n      \"visual_purpose\": \"Reveal the shop's inventory and Mara's recognition.\",\n      \"environment\": \"The narrow shop interior, with shelves along both walls and a clear central passage.\",\n      \"uses_anchor\": true,\n      \"entity_bindings\": {\n        \"character_id\": \"char_mara\",\n        \"secondary_character_ids\": [],\n        \"environment_id\": \"env_shop_interior\",\n        \"object_ids\": [\"obj_minute_bottles\"],\n        \"machine_ids\": [],\n        \"concept_id\": null\n      },\n      \"character_state\": {\n        \"pose_description\": \"Standing close to the shelves.\",\n        \"expression_description\": \"Wonder turning to recognition.\",\n        \"action_in_progress\": \"Examining the bottles.\"\n      },\n      \"environment_state_override\": \"Warm shelf light against cool recesses.\",\n      \"transition_from_previous\": \"location_change\",\n      \"continuity_intent\": \"Introduce the interior passage and preserve blank labels throughout.\",\n      \"visual_beats\": [\n        {\n          \"id\": \"beat_3_1\",\n          \"scene_id\": \"3\",\n          \"order\": 1,\n          \"narration_text\": \"Inside, the shelves were crowded with tiny glass bottles,\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"Mara stands in the central passage, surrounded by shelves crowded with tiny stoppered glass bottles. Warm highlights pick out the glass; the lower third stays visually quiet.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"environmental_context\",\n          \"visual_purpose\": \"Establish the interior and the abundance of bottled minutes.\",\n          \"shot_type\": \"wide\",\n          \"camera_angle\": \"Eye-level\",\n          \"focal_point\": \"Mara among the bottle-lined shelves\",\n          \"visual_technique\": \"cinematic_illustration\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": \"char_mara\",\n            \"secondary_character_ids\": [],\n            \"environment_id\": \"env_shop_interior\",\n            \"object_ids\": [\"obj_minute_bottles\"],\n            \"machine_ids\": [],\n            \"concept_id\": null\n          },\n          \"motion\": {\"movement\": \"push_in\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.42},\n          \"character_state\": {\n            \"pose_description\": \"Standing in the aisle.\",\n            \"expression_description\": \"Wide-eyed wonder.\",\n            \"action_in_progress\": \"Looking along the shelves.\"\n          },\n          \"environment_state_override\": null,\n          \"transition_from_previous\": \"location_change\",\n          \"continuity_intent\": \"Bring the opening bottle's materials into a wider setting.\",\n          \"final_prompt\": null\n        },\n        {\n          \"id\": \"beat_3_2\",\n          \"scene_id\": \"3\",\n          \"order\": 2,\n          \"narration_text\": \"each labeled with a date and a familiar regret.\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"Mara lifts one bottle close to her face, her expression shifting with recognition. Its small cream label is blank, with no visible marks; her face and the bottle remain above the clear lower third.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"human_experience\",\n          \"visual_purpose\": \"Convey personal recognition without depicting written labels.\",\n          \"shot_type\": \"close-up\",\n          \"camera_angle\": \"Eye-level\",\n          \"focal_point\": \"Mara's reaction to the bottle\",\n          \"visual_technique\": \"in_scene_cue\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": \"char_mara\",\n            \"secondary_character_ids\": [],\n            \"environment_id\": \"env_shop_interior\",\n            \"object_ids\": [\"obj_minute_bottles\"],\n            \"machine_ids\": [],\n            \"concept_id\": null\n          },\n          \"motion\": {\"movement\": \"push_in\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.4},\n          \"character_state\": {\n            \"pose_description\": \"Holding a bottle near her face.\",\n            \"expression_description\": \"Startled recognition.\",\n            \"action_in_progress\": \"Examining the bottle.\"\n          },\n          \"environment_state_override\": null,\n          \"transition_from_previous\": \"same_scene_reframe\",\n          \"continuity_intent\": \"Keep the bottles and shelf lighting consistent.\",\n          \"final_prompt\": null\n        }\n      ]\n    },\n    {\n      \"narration\": \"The shopkeeper explained that she could spend a lost minute in any moment from her past. It wouldn't change the present, but she could be there again.\",\n      \"visual_intent\": \"mechanism_explanation\",\n      \"visual_purpose\": \"Establish the promise and limits of a returned minute.\",\n      \"environment\": \"The shop's central passage and a contained visual glimpse of a memory.\",\n      \"uses_anchor\": false,\n      \"entity_bindings\": {\n        \"character_id\": \"char_shopkeeper\",\n        \"secondary_character_ids\": [\"char_mara\"],\n        \"environment_id\": \"env_shop_interior\",\n        \"object_ids\": [\"obj_minute_bottles\"],\n        \"machine_ids\": [],\n        \"concept_id\": \"concept_returned_minute\"\n      },\n      \"character_state\": null,\n      \"environment_state_override\": null,\n      \"transition_from_previous\": \"same_scene_reframe\",\n      \"continuity_intent\": \"Keep the shop physically intact around the imagined memory.\",\n      \"visual_beats\": [\n        {\n          \"id\": \"beat_4_1\",\n          \"scene_id\": \"4\",\n          \"order\": 1,\n          \"narration_text\": \"The shopkeeper explained that she could spend a lost minute in any moment from her past.\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"The silver-haired shopkeeper gestures gently toward a small bottle on the counter, shelves behind them. Their face and hand remain in the upper-middle frame; the lower third is clear.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"mechanism_explanation\",\n          \"visual_purpose\": \"Introduce the shopkeeper as the guide to the transaction.\",\n          \"shot_type\": \"medium\",\n          \"camera_angle\": \"Eye-level\",\n          \"focal_point\": \"The shopkeeper's reassuring gesture\",\n          \"visual_technique\": \"cinematic_illustration\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": \"char_shopkeeper\",\n            \"secondary_character_ids\": [],\n            \"environment_id\": \"env_shop_interior\",\n            \"object_ids\": [\"obj_minute_bottles\"],\n            \"machine_ids\": [],\n            \"concept_id\": \"concept_returned_minute\"\n          },\n          \"motion\": {\"movement\": \"push_in\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.4},\n          \"character_state\": {\n            \"pose_description\": \"Upright behind the counter, one hand extended.\",\n            \"expression_description\": \"Gentle and restrained.\",\n            \"action_in_progress\": \"Explaining the purchase.\"\n          },\n          \"environment_state_override\": null,\n          \"transition_from_previous\": \"same_scene_reframe\",\n          \"continuity_intent\": \"Maintain the same shelf-lined shop.\",\n          \"final_prompt\": null\n        },\n        {\n          \"id\": \"beat_4_2\",\n          \"scene_id\": \"4\",\n          \"order\": 2,\n          \"narration_text\": \"It wouldn't change the present, but she could be there again.\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"Mara holds a bottle while a small, softly bounded warm recollection appears above it; the surrounding shelves remain solid and unchanged. Keep the lower third empty.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"abstract_visualization\",\n          \"visual_purpose\": \"Show the past as a contained visit separate from the present.\",\n          \"shot_type\": \"in-context\",\n          \"camera_angle\": \"Eye-level\",\n          \"focal_point\": \"The contained warm recollection\",\n          \"visual_technique\": \"in_scene_cue\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": \"char_mara\",\n            \"secondary_character_ids\": [],\n            \"environment_id\": \"env_shop_interior\",\n            \"object_ids\": [\"obj_minute_bottles\"],\n            \"machine_ids\": [],\n            \"concept_id\": \"concept_returned_minute\"\n          },\n          \"motion\": {\"movement\": \"drift\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.4},\n          \"character_state\": {\n            \"pose_description\": \"Holding the bottle before her.\",\n            \"expression_description\": \"Hopeful, attentive.\",\n            \"action_in_progress\": \"Considering the possibility.\"\n          },\n          \"environment_state_override\": null,\n          \"transition_from_previous\": \"same_scene_reframe\",\n          \"continuity_intent\": \"The imagined memory does not alter the shop around it.\",\n          \"final_prompt\": null\n        }\n      ]\n    },\n    {\n      \"narration\": \"Mara bought a minute from a traffic jam and used it to sit beside her childhood dog.\",\n      \"visual_intent\": \"action_event\",\n      \"visual_purpose\": \"Show the first purchase and its tender use.\",\n      \"environment\": \"The shop counter, followed by a softly bounded childhood recollection.\",\n      \"uses_anchor\": false,\n      \"entity_bindings\": {\n        \"character_id\": \"char_mara\",\n        \"secondary_character_ids\": [\"char_childhood_dog\"],\n        \"environment_id\": null,\n        \"object_ids\": [\"obj_minute_bottles\"],\n        \"machine_ids\": [],\n        \"concept_id\": \"concept_returned_minute\"\n      },\n      \"character_state\": null,\n      \"environment_state_override\": null,\n      \"transition_from_previous\": \"same_scene_reframe\",\n      \"continuity_intent\": \"Move from the concrete transaction into a distinct warm memory.\",\n      \"visual_beats\": [\n        {\n          \"id\": \"beat_5_1\",\n          \"scene_id\": \"5\",\n          \"order\": 1,\n          \"narration_text\": \"Mara bought a minute from a traffic jam\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"At the shop counter, Mara takes a tiny bottle with a blank cream label. A small reflected glimpse of stopped cars in its glass distinguishes this minute; the lower third is clear.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"action_event\",\n          \"visual_purpose\": \"Make the first transaction concrete.\",\n          \"shot_type\": \"close-up\",\n          \"camera_angle\": \"Slightly high angle\",\n          \"focal_point\": \"Mara's hand taking the bottle\",\n          \"visual_technique\": \"in_scene_cue\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": \"char_mara\",\n            \"secondary_character_ids\": [],\n            \"environment_id\": \"env_shop_interior\",\n            \"object_ids\": [\"obj_minute_bottles\"],\n            \"machine_ids\": [],\n            \"concept_id\": \"concept_returned_minute\"\n          },\n          \"motion\": {\"movement\": \"push_in\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.43},\n          \"character_state\": {\n            \"pose_description\": \"Reaching across the counter.\",\n            \"expression_description\": \"Quietly hopeful.\",\n            \"action_in_progress\": \"Taking the purchased bottle.\"\n          },\n          \"environment_state_override\": null,\n          \"transition_from_previous\": \"same_scene_reframe\",\n          \"continuity_intent\": \"Keep the bottle consistent with the shop inventory.\",\n          \"final_prompt\": null\n        },\n        {\n          \"id\": \"beat_5_2\",\n          \"scene_id\": \"5\",\n          \"order\": 2,\n          \"narration_text\": \"and used it to sit beside her childhood dog.\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"In a softly bounded warm recollection, Mara sits beside her brown dog and rests a hand against its cream chest. Their faces sit in the upper-middle frame above a quiet lower third.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"human_experience\",\n          \"visual_purpose\": \"Give the returned minute emotional warmth.\",\n          \"shot_type\": \"medium\",\n          \"camera_angle\": \"Eye-level\",\n          \"focal_point\": \"Mara and her childhood dog\",\n          \"visual_technique\": \"cinematic_illustration\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": \"char_mara\",\n            \"secondary_character_ids\": [\"char_childhood_dog\"],\n            \"environment_id\": \"env_dog_memory\",\n            \"object_ids\": [],\n            \"machine_ids\": [],\n            \"concept_id\": \"concept_returned_minute\"\n          },\n          \"motion\": {\"movement\": \"drift\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.42},\n          \"character_state\": {\n            \"pose_description\": \"Seated beside the dog.\",\n            \"expression_description\": \"Tender and relieved.\",\n            \"action_in_progress\": \"Stroking the dog.\"\n          },\n          \"environment_state_override\": \"Warm recollection surrounded by a soft boundary.\",\n          \"transition_from_previous\": \"surreal_metaphor\",\n          \"continuity_intent\": \"Separate the memory from the unchanged shop.\",\n          \"final_prompt\": null\n        }\n      ]\n    },\n    {\n      \"narration\": \"When she returned, she couldn't remember what fresh bread smelled like. That was the price, the shopkeeper said. Each purchase cost a memory, and the shop chose which one.\",\n      \"visual_intent\": \"human_experience\",\n      \"visual_purpose\": \"Reveal the unexpected cost and the shop's control over it.\",\n      \"environment\": \"The same narrow shop interior and counter.\",\n      \"uses_anchor\": false,\n      \"entity_bindings\": {\n        \"character_id\": \"char_mara\",\n        \"secondary_character_ids\": [\"char_shopkeeper\"],\n        \"environment_id\": \"env_shop_interior\",\n        \"object_ids\": [],\n        \"machine_ids\": [],\n        \"concept_id\": \"concept_memory_price\"\n      },\n      \"character_state\": null,\n      \"environment_state_override\": \"Cool shop shadows return around the warm counter light.\",\n      \"transition_from_previous\": \"resolution_return\",\n      \"continuity_intent\": \"Return to the same unchanged shop to distinguish the present from the recollection.\",\n      \"visual_beats\": [\n        {\n          \"id\": \"beat_6_1\",\n          \"scene_id\": \"6\",\n          \"order\": 1,\n          \"narration_text\": \"When she returned, she couldn't remember what fresh bread smelled like.\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"Back at the shop counter, Mara looks puzzled at a small loaf of fresh bread. Faint warm scent-like wisps dissolve before reaching her; the lower third remains clear.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"human_experience\",\n          \"visual_purpose\": \"Make the loss of a sensory memory visible without implying the bread itself has vanished.\",\n          \"shot_type\": \"medium\",\n          \"camera_angle\": \"Eye-level\",\n          \"focal_point\": \"Mara's puzzled face and the fading wisps\",\n          \"visual_technique\": \"in_scene_cue\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": \"char_mara\",\n            \"secondary_character_ids\": [],\n            \"environment_id\": \"env_shop_interior\",\n            \"object_ids\": [],\n            \"machine_ids\": [],\n            \"concept_id\": \"concept_memory_price\"\n          },\n          \"motion\": {\"movement\": \"push_in\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.4},\n          \"character_state\": {\n            \"pose_description\": \"Leaning slightly toward the loaf.\",\n            \"expression_description\": \"Confused and unsettled.\",\n            \"action_in_progress\": \"Trying to recall its smell.\"\n          },\n          \"environment_state_override\": null,\n          \"transition_from_previous\": \"resolution_return\",\n          \"continuity_intent\": \"Match the shop counter and shelves from before the memory.\",\n          \"final_prompt\": null\n        },\n        {\n          \"id\": \"beat_6_2\",\n          \"scene_id\": \"6\",\n          \"order\": 2,\n          \"narration_text\": \"That was the price, the shopkeeper said.\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"The shopkeeper faces Mara across the counter, their expression gentle but grave. The shelves behind them remain unchanged and the lower third uncluttered.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"human_experience\",\n          \"visual_purpose\": \"Deliver the cost through the shopkeeper's restrained reaction.\",\n          \"shot_type\": \"close-up\",\n          \"camera_angle\": \"Eye-level\",\n          \"focal_point\": \"The shopkeeper's grave expression\",\n          \"visual_technique\": \"cinematic_illustration\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": \"char_shopkeeper\",\n            \"secondary_character_ids\": [],\n            \"environment_id\": \"env_shop_interior\",\n            \"object_ids\": [],\n            \"machine_ids\": [],\n            \"concept_id\": \"concept_memory_price\"\n          },\n          \"motion\": {\"movement\": \"static\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.4},\n          \"character_state\": {\n            \"pose_description\": \"Standing upright behind the counter.\",\n            \"expression_description\": \"Gentle but solemn.\",\n            \"action_in_progress\": \"Explaining the price.\"\n          },\n          \"environment_state_override\": null,\n          \"transition_from_previous\": \"action_reaction\",\n          \"continuity_intent\": \"Remain across the same counter from Mara.\",\n          \"final_prompt\": null\n        },\n        {\n          \"id\": \"beat_6_3\",\n          \"scene_id\": \"6\",\n          \"order\": 3,\n          \"narration_text\": \"Each purchase cost a memory, and the shop chose which one.\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"Mara watches a warm impression of the loaf fade beside the still-present bottle on the counter. Her apprehensive face is visible above the objects; the lower third is empty.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"abstract_visualization\",\n          \"visual_purpose\": \"Connect the purchase to an involuntary loss of memory.\",\n          \"shot_type\": \"in-context\",\n          \"camera_angle\": \"Eye-level\",\n          \"focal_point\": \"The fading impression beside the bottle\",\n          \"visual_technique\": \"in_scene_cue\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": \"char_mara\",\n            \"secondary_character_ids\": [],\n            \"environment_id\": \"env_shop_interior\",\n            \"object_ids\": [\"obj_minute_bottles\"],\n            \"machine_ids\": [],\n            \"concept_id\": \"concept_memory_price\"\n          },\n          \"motion\": {\"movement\": \"static\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.43},\n          \"character_state\": {\n            \"pose_description\": \"Still at the counter.\",\n            \"expression_description\": \"Apprehensive.\",\n            \"action_in_progress\": \"Absorbing the rule.\"\n          },\n          \"environment_state_override\": null,\n          \"transition_from_previous\": \"action_reaction\",\n          \"continuity_intent\": \"Use the same loaf association while leaving the physical shop intact.\",\n          \"final_prompt\": null\n        }\n      ]\n    },\n    {\n      \"narration\": \"Then Mara spotted a bottle labeled with the afternoon she had ignored her mother's last phone call. She bought it before she could change her mind.\",\n      \"visual_intent\": \"action_event\",\n      \"visual_purpose\": \"Show Mara recognizing and impulsively buying a more consequential minute.\",\n      \"environment\": \"The bottle-lined shelves and counter inside the shop.\",\n      \"uses_anchor\": true,\n      \"entity_bindings\": {\n        \"character_id\": \"char_mara\",\n        \"secondary_character_ids\": [],\n        \"environment_id\": \"env_shop_interior\",\n        \"object_ids\": [\"obj_minute_bottles\"],\n        \"machine_ids\": [],\n        \"concept_id\": null\n      },\n      \"character_state\": {\n        \"pose_description\": \"Reaching toward a shelf.\",\n        \"expression_description\": \"Grief followed by resolve.\",\n        \"action_in_progress\": \"Choosing a bottle.\"\n      },\n      \"environment_state_override\": null,\n      \"transition_from_previous\": \"same_scene_reframe\",\n      \"continuity_intent\": \"Distinguish the missed-call bottle through Mara's reaction and a phone-shaped reflection, not writing.\",\n      \"visual_beats\": [\n        {\n          \"id\": \"beat_7_1\",\n          \"scene_id\": \"7\",\n          \"order\": 1,\n          \"narration_text\": \"Then Mara spotted a bottle labeled with the afternoon she had ignored her mother's last phone call.\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"Mara freezes before a shelf, looking at a bottle whose glass catches the faint reflection of a dark handheld phone. Its cream paper label is blank; her face and the bottle sit above the clear lower third.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"detail_focus\",\n          \"visual_purpose\": \"Identify the missed-call minute through visual association and Mara's reaction.\",\n          \"shot_type\": \"close-up\",\n          \"camera_angle\": \"Over Mara's shoulder\",\n          \"focal_point\": \"The bottle and Mara's reflected reaction\",\n          \"visual_technique\": \"in_scene_cue\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": \"char_mara\",\n            \"secondary_character_ids\": [],\n            \"environment_id\": \"env_shop_interior\",\n            \"object_ids\": [\"obj_minute_bottles\", \"obj_phone\"],\n            \"machine_ids\": [],\n            \"concept_id\": null\n          },\n          \"motion\": {\"movement\": \"push_in\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.4},\n          \"character_state\": {\n            \"pose_description\": \"Frozen close to the shelf.\",\n            \"expression_description\": \"Stricken recognition.\",\n            \"action_in_progress\": \"Staring at the bottle.\"\n          },\n          \"environment_state_override\": null,\n          \"transition_from_previous\": \"same_scene_reframe\",\n          \"continuity_intent\": \"Keep the bottle design consistent while using a different reflection from the traffic-jam minute.\",\n          \"final_prompt\": null\n        },\n        {\n          \"id\": \"beat_7_2\",\n          \"scene_id\": \"7\",\n          \"order\": 2,\n          \"narration_text\": \"She bought it before she could change her mind.\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"Mara holds the chosen bottle firmly at the shop counter, her face set with resolve. The paper label is blank and the lower third remains clear.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"action_event\",\n          \"visual_purpose\": \"Show her decisive second purchase.\",\n          \"shot_type\": \"medium\",\n          \"camera_angle\": \"Eye-level\",\n          \"focal_point\": \"Mara's determined face and the bottle\",\n          \"visual_technique\": \"cinematic_illustration\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": \"char_mara\",\n            \"secondary_character_ids\": [],\n            \"environment_id\": \"env_shop_interior\",\n            \"object_ids\": [\"obj_minute_bottles\"],\n            \"machine_ids\": [],\n            \"concept_id\": null\n          },\n          \"motion\": {\"movement\": \"push_in\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.42},\n          \"character_state\": {\n            \"pose_description\": \"Standing at the counter, gripping the bottle.\",\n            \"expression_description\": \"Determined despite anxiety.\",\n            \"action_in_progress\": \"Completing the purchase.\"\n          },\n          \"environment_state_override\": null,\n          \"transition_from_previous\": \"same_scene_reframe\",\n          \"continuity_intent\": \"Carry the same selected bottle from shelf to counter.\",\n          \"final_prompt\": null\n        }\n      ]\n    },\n    {\n      \"narration\": \"For one minute, she was back in her old kitchen, holding the phone. Her mother told her about a bird nesting outside her window. Mara listened until the line went quiet.\",\n      \"visual_intent\": \"human_experience\",\n      \"visual_purpose\": \"Let the returned call unfold as an intimate, separate moment.\",\n      \"environment\": \"Mara's old kitchen and her mother's separate location at the other end of the call.\",\n      \"uses_anchor\": false,\n      \"entity_bindings\": {\n        \"character_id\": \"char_mara\",\n        \"secondary_character_ids\": [\"char_mother\"],\n        \"environment_id\": \"env_old_kitchen\",\n        \"object_ids\": [\"obj_phone\"],\n        \"machine_ids\": [],\n        \"concept_id\": \"concept_returned_minute\"\n      },\n      \"character_state\": null,\n      \"environment_state_override\": \"Warm recollection lighting.\",\n      \"transition_from_previous\": \"surreal_metaphor\",\n      \"continuity_intent\": \"Keep mother and daughter in separate locations and return to Mara for the end of the call.\",\n      \"visual_beats\": [\n        {\n          \"id\": \"beat_8_1\",\n          \"scene_id\": \"8\",\n          \"order\": 1,\n          \"narration_text\": \"For one minute, she was back in her old kitchen, holding the phone.\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"Mara stands alone in her modest old kitchen, holding a dark handheld phone to her ear. Warm light catches the cupboards; her face stays in the upper-middle frame above a clear lower third.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"human_experience\",\n          \"visual_purpose\": \"Establish the returned minute and Mara's presence in it.\",\n          \"shot_type\": \"medium\",\n          \"camera_angle\": \"Eye-level\",\n          \"focal_point\": \"Mara holding the phone\",\n          \"visual_technique\": \"cinematic_illustration\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": \"char_mara\",\n            \"secondary_character_ids\": [],\n            \"environment_id\": \"env_old_kitchen\",\n            \"object_ids\": [\"obj_phone\"],\n            \"machine_ids\": [],\n            \"concept_id\": \"concept_returned_minute\"\n          },\n          \"motion\": {\"movement\": \"push_in\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.4},\n          \"character_state\": {\n            \"pose_description\": \"Standing with the phone at her ear.\",\n            \"expression_description\": \"Astonished and vulnerable.\",\n            \"action_in_progress\": \"Listening to the call.\"\n          },\n          \"environment_state_override\": \"Warm memory light.\",\n          \"transition_from_previous\": \"surreal_metaphor\",\n          \"continuity_intent\": \"The kitchen is a contained recollection, not an altered present.\",\n          \"final_prompt\": null\n        },\n        {\n          \"id\": \"beat_8_2\",\n          \"scene_id\": \"8\",\n          \"order\": 2,\n          \"narration_text\": \"Her mother told her about a bird nesting outside her window.\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"At a separate window, Mara's mother holds a phone and looks toward a small bird settling into a nest just outside. Her face and the bird occupy the upper-middle frame; the lower third stays clear.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"human_experience\",\n          \"visual_purpose\": \"Show the mother's ordinary, cherished detail from the other end of the call.\",\n          \"shot_type\": \"medium\",\n          \"camera_angle\": \"Eye-level\",\n          \"focal_point\": \"The mother and the nesting bird\",\n          \"visual_technique\": \"cinematic_illustration\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": \"char_mother\",\n            \"secondary_character_ids\": [],\n            \"environment_id\": null,\n            \"object_ids\": [],\n            \"machine_ids\": [],\n            \"concept_id\": \"concept_returned_minute\"\n          },\n          \"motion\": {\"movement\": \"drift\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.4},\n          \"character_state\": {\n            \"pose_description\": \"Standing beside her window with a phone.\",\n            \"expression_description\": \"Warm and absorbed.\",\n            \"action_in_progress\": \"Talking about the bird.\"\n          },\n          \"environment_state_override\": \"Soft warm light at a separate window.\",\n          \"transition_from_previous\": \"location_change\",\n          \"continuity_intent\": \"Keep the mother physically separate from Mara's kitchen.\",\n          \"final_prompt\": null\n        },\n        {\n          \"id\": \"beat_8_3\",\n          \"scene_id\": \"8\",\n          \"order\": 3,\n          \"narration_text\": \"Mara listened until the line went quiet.\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"Back in the old kitchen, Mara holds the phone motionless against her ear, eyes soft and glistening. The kitchen recedes into stillness and the lower third remains uncluttered.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"human_experience\",\n          \"visual_purpose\": \"Give the call a quiet, emotionally complete ending.\",\n          \"shot_type\": \"close-up\",\n          \"camera_angle\": \"Eye-level\",\n          \"focal_point\": \"Mara listening in silence\",\n          \"visual_technique\": \"cinematic_illustration\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": \"char_mara\",\n            \"secondary_character_ids\": [],\n            \"environment_id\": \"env_old_kitchen\",\n            \"object_ids\": [\"obj_phone\"],\n            \"machine_ids\": [],\n            \"concept_id\": \"concept_returned_minute\"\n          },\n          \"motion\": {\"movement\": \"static\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.4},\n          \"character_state\": {\n            \"pose_description\": \"Holding the phone to her ear.\",\n            \"expression_description\": \"Tender and sorrowful.\",\n            \"action_in_progress\": \"Listening as the call ends.\"\n          },\n          \"environment_state_override\": \"Warm memory light.\",\n          \"transition_from_previous\": \"location_change\",\n          \"continuity_intent\": \"Return to the same kitchen and phone without placing her mother in the room.\",\n          \"final_prompt\": null\n        }\n      ]\n    },\n    {\n      \"narration\": \"Back in the shop, she remembered every word. But she could no longer remember the sound of her mother's voice.\",\n      \"visual_intent\": \"human_experience\",\n      \"visual_purpose\": \"Reveal that the call's content remains while its voice has been lost.\",\n      \"environment\": \"The same shop counter and shelves.\",\n      \"uses_anchor\": false,\n      \"entity_bindings\": {\n        \"character_id\": \"char_mara\",\n        \"secondary_character_ids\": [],\n        \"environment_id\": \"env_shop_interior\",\n        \"object_ids\": [],\n        \"machine_ids\": [],\n        \"concept_id\": \"concept_memory_price\"\n      },\n      \"character_state\": {\n        \"pose_description\": \"Standing still at the counter.\",\n        \"expression_description\": \"Relief giving way to grief.\",\n        \"action_in_progress\": \"Trying to recall the call.\"\n      },\n      \"environment_state_override\": \"Cool shadows return around warm shelf light.\",\n      \"transition_from_previous\": \"resolution_return\",\n      \"continuity_intent\": \"Return to the unchanged shop; preserve the bird image while the imagined voice fades.\",\n      \"visual_beats\": [\n        {\n          \"id\": \"beat_9_1\",\n          \"scene_id\": \"9\",\n          \"order\": 1,\n          \"narration_text\": \"Back in the shop, she remembered every word.\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"Mara stands at the same shop counter, holding a clear mental image of the nesting bird near her face. The surrounding shelves are unchanged and the lower third is clear.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"human_experience\",\n          \"visual_purpose\": \"Show that the substance of the conversation remains.\",\n          \"shot_type\": \"medium\",\n          \"camera_angle\": \"Eye-level\",\n          \"focal_point\": \"Mara and the intact image of the bird\",\n          \"visual_technique\": \"in_scene_cue\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": \"char_mara\",\n            \"secondary_character_ids\": [],\n            \"environment_id\": \"env_shop_interior\",\n            \"object_ids\": [],\n            \"machine_ids\": [],\n            \"concept_id\": \"concept_memory_price\"\n          },\n          \"motion\": {\"movement\": \"push_in\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.4},\n          \"character_state\": {\n            \"pose_description\": \"Standing still at the counter.\",\n            \"expression_description\": \"Quiet relief.\",\n            \"action_in_progress\": \"Recalling the conversation.\"\n          },\n          \"environment_state_override\": null,\n          \"transition_from_previous\": \"resolution_return\",\n          \"continuity_intent\": \"Match the shop's earlier layout and lighting.\",\n          \"final_prompt\": null\n        },\n        {\n          \"id\": \"beat_9_2\",\n          \"scene_id\": \"9\",\n          \"order\": 2,\n          \"narration_text\": \"But she could no longer remember the sound of her mother's voice.\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"Close on Mara's grieving face as a faint warm impression of her mother dissolves beside her; the small image of the nesting bird remains clear. Keep the lower third empty.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"human_experience\",\n          \"visual_purpose\": \"Convey the loss of the voice without erasing the remembered story.\",\n          \"shot_type\": \"close-up\",\n          \"camera_angle\": \"Eye-level\",\n          \"focal_point\": \"Mara's expression as the impression fades\",\n          \"visual_technique\": \"in_scene_cue\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": \"char_mara\",\n            \"secondary_character_ids\": [\"char_mother\"],\n            \"environment_id\": \"env_shop_interior\",\n            \"object_ids\": [],\n            \"machine_ids\": [],\n            \"concept_id\": \"concept_memory_price\"\n          },\n          \"motion\": {\"movement\": \"push_in\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.4},\n          \"character_state\": {\n            \"pose_description\": \"Still at the counter.\",\n            \"expression_description\": \"Grief and disbelief.\",\n            \"action_in_progress\": \"Trying to recall her mother's voice.\"\n          },\n          \"environment_state_override\": null,\n          \"transition_from_previous\": \"same_scene_reframe\",\n          \"continuity_intent\": \"The mother's image is a fading recollection, not a physical presence in the shop.\",\n          \"final_prompt\": null\n        }\n      ]\n    },\n    {\n      \"narration\": \"That night, Mara wrote down the story of the bird. She couldn't bring the voice back, but she could keep the words.\",\n      \"visual_intent\": \"narrative_resolution\",\n      \"visual_purpose\": \"End with Mara preserving what remains of her mother's story.\",\n      \"environment\": \"A quiet present-day nighttime interior with a chair and writing surface.\",\n      \"uses_anchor\": false,\n      \"entity_bindings\": {\n        \"character_id\": \"char_mara\",\n        \"secondary_character_ids\": [],\n        \"environment_id\": \"env_writing_space\",\n        \"object_ids\": [\"obj_writing_materials\"],\n        \"machine_ids\": [],\n        \"concept_id\": \"concept_memory_price\"\n      },\n      \"character_state\": {\n        \"pose_description\": \"Seated at a writing surface.\",\n        \"expression_description\": \"Sorrowful but quietly resolved.\",\n        \"action_in_progress\": \"Writing her mother's story.\"\n      },\n      \"environment_state_override\": \"Warm light on Mara and the paper, cool night shadows beyond.\",\n      \"transition_from_previous\": \"location_change\",\n      \"continuity_intent\": \"Close on the physical act of writing; show no visible writing or marks.\",\n      \"visual_beats\": [\n        {\n          \"id\": \"beat_10_1\",\n          \"scene_id\": \"10\",\n          \"order\": 1,\n          \"narration_text\": \"That night, Mara wrote down the story of the bird.\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"Mara sits at a small writing surface at night, moving a dark pen over cream paper. Warm light falls on her face and hands; the page has no visible marks and the lower third is clear.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"narrative_resolution\",\n          \"visual_purpose\": \"Show Mara choosing to preserve the story.\",\n          \"shot_type\": \"medium\",\n          \"camera_angle\": \"Slightly high angle\",\n          \"focal_point\": \"Mara writing at the table\",\n          \"visual_technique\": \"cinematic_illustration\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": \"char_mara\",\n            \"secondary_character_ids\": [],\n            \"environment_id\": \"env_writing_space\",\n            \"object_ids\": [\"obj_writing_materials\"],\n            \"machine_ids\": [],\n            \"concept_id\": \"concept_memory_price\"\n          },\n          \"motion\": {\"movement\": \"drift\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.42},\n          \"character_state\": {\n            \"pose_description\": \"Seated, leaning over the paper.\",\n            \"expression_description\": \"Quietly focused.\",\n            \"action_in_progress\": \"Writing the bird's story.\"\n          },\n          \"environment_state_override\": null,\n          \"transition_from_previous\": \"location_change\",\n          \"continuity_intent\": \"Move into the present-day writing space without implying it is the old kitchen.\",\n          \"final_prompt\": null\n        },\n        {\n          \"id\": \"beat_10_2\",\n          \"scene_id\": \"10\",\n          \"order\": 2,\n          \"narration_text\": \"She couldn't bring the voice back, but she could keep the words.\",\n          \"start_time\": null,\n          \"end_time\": null,\n          \"duration_seconds\": null,\n          \"start_word_index\": null,\n          \"end_word_index\": null,\n          \"timing_type\": \"unassigned\",\n          \"visual_description\": \"A closer view holds on Mara's hand moving the pen across the cream paper, with her thoughtful face softly visible beyond it. No marks or writing are visible; warm light surrounds the action and the lower third is uncluttered.\",\n          \"image_prompt\": \"\",\n          \"visual_intent\": \"narrative_resolution\",\n          \"visual_purpose\": \"Close on an intimate act of keeping what can still be kept.\",\n          \"shot_type\": \"close-up\",\n          \"camera_angle\": \"Oblique over-the-shoulder\",\n          \"focal_point\": \"Mara's hand and pen\",\n          \"visual_technique\": \"physical_close_up\",\n          \"image_strategy\": \"new_image\",\n          \"source_image_id\": null,\n          \"entity_bindings\": {\n            \"character_id\": \"char_mara\",\n            \"secondary_character_ids\": [],\n            \"environment_id\": \"env_writing_space\",\n            \"object_ids\": [\"obj_writing_materials\"],\n            \"machine_ids\": [],\n            \"concept_id\": \"concept_memory_price\"\n          },\n          \"motion\": {\"movement\": \"static\", \"intensity\": \"subtle\", \"focal_x\": 0.5, \"focal_y\": 0.45},\n          \"character_state\": {\n            \"pose_description\": \"Leaning over the page, pen in hand.\",\n            \"expression_description\": \"Sorrowful but resolved.\",\n            \"action_in_progress\": \"Continuing to write.\"\n          },\n          \"environment_state_override\": null,\n          \"transition_from_previous\": \"same_scene_reframe\",\n          \"continuity_intent\": \"Hold on the same writing action for a quiet, final image.\",\n          \"final_prompt\": null\n        }\n      ]\n    }\n  ]\n}",
+  "response": {
+    "subject_anchor": "Tiny clear glass bottles have rounded bodies, small stoppers, and matte cream paper labels.",
+    "environment_anchor": "",
+    "scenes": [
+      {
+        "narration": "The shop sold back all the time you'd ever wasted, bottled by the minute.",
+        "visual_intent": "establishing",
+        "visual_purpose": "Introduce the mysterious premise through a tangible bottle.",
+        "environment": "A narrow shop interior, with crowded shelves receding into shadow.",
+        "uses_anchor": true,
+        "entity_bindings": {
+          "character_id": null,
+          "secondary_character_ids": [],
+          "environment_id": "env_shop_interior",
+          "object_ids": [
+            "obj_minute_bottles"
+          ],
+          "machine_ids": [],
+          "concept_id": null
+        },
+        "character_state": null,
+        "environment_state_override": "Warm light catches the glass against cool shadows.",
+        "transition_from_previous": "establishing",
+        "continuity_intent": "Center the bottle above a clear lower third; its paper label bears no visible markings.",
+        "visual_beats": [
+          {
+            "id": "beat_1_1",
+            "scene_id": "1",
+            "order": 1,
+            "narration_text": "The shop sold back all the time you'd ever wasted,",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "A tiny stoppered bottle glows on a shelf amid rows of similar bottles; its blank cream label faces forward. Keep the lower third uncluttered.",
+            "image_prompt": "A tiny stoppered bottle glows on a shelf amid rows of similar bottles; its blank cream label faces forward. Keep the lower third uncluttered.",
+            "visual_intent": "establishing",
+            "visual_purpose": "Create an immediate, curious physical hook.",
+            "shot_type": "close-up",
+            "camera_angle": "Eye-level",
+            "focal_point": "The illuminated bottle",
+            "visual_technique": "physical_close_up",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": null,
+              "secondary_character_ids": [],
+              "environment_id": "env_shop_interior",
+              "object_ids": [
+                "obj_minute_bottles"
+              ],
+              "machine_ids": [],
+              "concept_id": null
+            },
+            "motion": {
+              "movement": "push_in",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.42
+            },
+            "character_state": null,
+            "environment_state_override": null,
+            "transition_from_previous": "establishing",
+            "continuity_intent": "Keep the bottle in the upper-middle frame.",
+            "final_prompt": null
+          },
+          {
+            "id": "beat_1_2",
+            "scene_id": "1",
+            "order": 2,
+            "narration_text": "bottled by the minute.",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "A closer view reveals warm light suspended inside the small clear bottle, its stopper and blank paper label sharply defined. The lower third remains empty.",
+            "image_prompt": "A closer view reveals warm light suspended inside the small clear bottle, its stopper and blank paper label sharply defined. The lower third remains empty.",
+            "visual_intent": "detail_focus",
+            "visual_purpose": "Make the bottled minute feel precious and strange.",
+            "shot_type": "macro",
+            "camera_angle": "Eye-level",
+            "focal_point": "Light held inside the bottle",
+            "visual_technique": "physical_close_up",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": null,
+              "secondary_character_ids": [],
+              "environment_id": "env_shop_interior",
+              "object_ids": [
+                "obj_minute_bottles"
+              ],
+              "machine_ids": [],
+              "concept_id": null
+            },
+            "motion": {
+              "movement": "push_in",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.42
+            },
+            "character_state": null,
+            "environment_state_override": null,
+            "transition_from_previous": "same_scene_reframe",
+            "continuity_intent": "Match the bottle and warm light from the preceding shot.",
+            "final_prompt": null
+          }
+        ]
+      },
+      {
+        "narration": "Mara found it on her walk home, squeezed between a laundromat and a locked gate.",
+        "visual_intent": "establishing",
+        "visual_purpose": "Introduce Mara and locate the hidden shop in her ordinary route.",
+        "environment": "A continuous urban facade with a laundromat, a narrow shop entrance, and a locked gate.",
+        "uses_anchor": false,
+        "entity_bindings": {
+          "character_id": "char_mara",
+          "secondary_character_ids": [],
+          "environment_id": "env_shop_exterior",
+          "object_ids": [],
+          "machine_ids": [],
+          "concept_id": null
+        },
+        "character_state": {
+          "pose_description": "Standing in her rust-brown coat, turned toward the narrow entrance.",
+          "expression_description": "Curious and slightly surprised.",
+          "action_in_progress": "Pausing on her walk home."
+        },
+        "environment_state_override": "Cool evening light contrasts with warmth behind the shop door.",
+        "transition_from_previous": "location_change",
+        "continuity_intent": "Establish all three adjacent facade elements with Mara above a clear lower third.",
+        "visual_beats": [
+          {
+            "id": "beat_2_1",
+            "scene_id": "2",
+            "order": 1,
+            "narration_text": "Mara found it on her walk home,",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "Mara pauses on a cool evening street and turns toward a narrow, warmly lit doorway. Keep her face in the upper-middle frame and the lower third clear.",
+            "image_prompt": "Mara pauses on a cool evening street and turns toward a narrow, warmly lit doorway. Keep her face in the upper-middle frame and the lower third clear.",
+            "visual_intent": "human_experience",
+            "visual_purpose": "Introduce the protagonist's discovery.",
+            "shot_type": "medium",
+            "camera_angle": "Eye-level",
+            "focal_point": "Mara noticing the doorway",
+            "visual_technique": "cinematic_illustration",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": "char_mara",
+              "secondary_character_ids": [],
+              "environment_id": "env_shop_exterior",
+              "object_ids": [],
+              "machine_ids": [],
+              "concept_id": null
+            },
+            "motion": {
+              "movement": "push_in",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.4
+            },
+            "character_state": {
+              "pose_description": "Turned toward the shop entrance.",
+              "expression_description": "Curious.",
+              "action_in_progress": "Pausing mid-walk."
+            },
+            "environment_state_override": null,
+            "transition_from_previous": "location_change",
+            "continuity_intent": "Shift from the bottle to the person who will discover it.",
+            "final_prompt": null
+          },
+          {
+            "id": "beat_2_2",
+            "scene_id": "2",
+            "order": 2,
+            "narration_text": "squeezed between a laundromat and a locked gate.",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "The narrow illuminated entrance is visibly squeezed between washing machines behind a laundromat window and a closed metal gate. Mara stands near the doorway; all surfaces are free of visible writing.",
+            "image_prompt": "The narrow illuminated entrance is visibly squeezed between washing machines behind a laundromat window and a closed metal gate. Mara stands near the doorway; all surfaces are free of visible writing.",
+            "visual_intent": "environmental_context",
+            "visual_purpose": "Reveal the unlikely location of the shop.",
+            "shot_type": "wide",
+            "camera_angle": "Eye-level",
+            "focal_point": "The narrow shop entrance",
+            "visual_technique": "cinematic_illustration",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": "char_mara",
+              "secondary_character_ids": [],
+              "environment_id": "env_shop_exterior",
+              "object_ids": [],
+              "machine_ids": [],
+              "concept_id": null
+            },
+            "motion": {
+              "movement": "pull_out",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.42
+            },
+            "character_state": {
+              "pose_description": "Standing near the entrance.",
+              "expression_description": "Intrigued.",
+              "action_in_progress": "Studying the shopfront."
+            },
+            "environment_state_override": null,
+            "transition_from_previous": "same_scene_reframe",
+            "continuity_intent": "Retain the same street and warm doorway, with the lower third uncluttered.",
+            "final_prompt": null
+          }
+        ]
+      },
+      {
+        "narration": "Inside, the shelves were crowded with tiny glass bottles, each labeled with a date and a familiar regret.",
+        "visual_intent": "environmental_context",
+        "visual_purpose": "Reveal the shop's inventory and Mara's recognition.",
+        "environment": "The narrow shop interior, with shelves along both walls and a clear central passage.",
+        "uses_anchor": true,
+        "entity_bindings": {
+          "character_id": "char_mara",
+          "secondary_character_ids": [],
+          "environment_id": "env_shop_interior",
+          "object_ids": [
+            "obj_minute_bottles"
+          ],
+          "machine_ids": [],
+          "concept_id": null
+        },
+        "character_state": {
+          "pose_description": "Standing close to the shelves.",
+          "expression_description": "Wonder turning to recognition.",
+          "action_in_progress": "Examining the bottles."
+        },
+        "environment_state_override": "Warm shelf light against cool recesses.",
+        "transition_from_previous": "location_change",
+        "continuity_intent": "Introduce the interior passage and preserve blank labels throughout.",
+        "visual_beats": [
+          {
+            "id": "beat_3_1",
+            "scene_id": "3",
+            "order": 1,
+            "narration_text": "Inside, the shelves were crowded with tiny glass bottles,",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "Mara stands in the central passage, surrounded by shelves crowded with tiny stoppered glass bottles. Warm highlights pick out the glass; the lower third stays visually quiet.",
+            "image_prompt": "Mara stands in the central passage, surrounded by shelves crowded with tiny stoppered glass bottles. Warm highlights pick out the glass; the lower third stays visually quiet.",
+            "visual_intent": "environmental_context",
+            "visual_purpose": "Establish the interior and the abundance of bottled minutes.",
+            "shot_type": "wide",
+            "camera_angle": "Eye-level",
+            "focal_point": "Mara among the bottle-lined shelves",
+            "visual_technique": "cinematic_illustration",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": "char_mara",
+              "secondary_character_ids": [],
+              "environment_id": "env_shop_interior",
+              "object_ids": [
+                "obj_minute_bottles"
+              ],
+              "machine_ids": [],
+              "concept_id": null
+            },
+            "motion": {
+              "movement": "push_in",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.42
+            },
+            "character_state": {
+              "pose_description": "Standing in the aisle.",
+              "expression_description": "Wide-eyed wonder.",
+              "action_in_progress": "Looking along the shelves."
+            },
+            "environment_state_override": null,
+            "transition_from_previous": "location_change",
+            "continuity_intent": "Bring the opening bottle's materials into a wider setting.",
+            "final_prompt": null
+          },
+          {
+            "id": "beat_3_2",
+            "scene_id": "3",
+            "order": 2,
+            "narration_text": "each labeled with a date and a familiar regret.",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "Mara lifts one bottle close to her face, her expression shifting with recognition. Its small cream label is blank, with no visible marks; her face and the bottle remain above the clear lower third.",
+            "image_prompt": "Mara lifts one bottle close to her face, her expression shifting with recognition. Its small cream label is blank, with no visible marks; her face and the bottle remain above the clear lower third.",
+            "visual_intent": "human_experience",
+            "visual_purpose": "Convey personal recognition without depicting written labels.",
+            "shot_type": "close-up",
+            "camera_angle": "Eye-level",
+            "focal_point": "Mara's reaction to the bottle",
+            "visual_technique": "in_scene_cue",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": "char_mara",
+              "secondary_character_ids": [],
+              "environment_id": "env_shop_interior",
+              "object_ids": [
+                "obj_minute_bottles"
+              ],
+              "machine_ids": [],
+              "concept_id": null
+            },
+            "motion": {
+              "movement": "push_in",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.4
+            },
+            "character_state": {
+              "pose_description": "Holding a bottle near her face.",
+              "expression_description": "Startled recognition.",
+              "action_in_progress": "Examining the bottle."
+            },
+            "environment_state_override": null,
+            "transition_from_previous": "same_scene_reframe",
+            "continuity_intent": "Keep the bottles and shelf lighting consistent.",
+            "final_prompt": null
+          }
+        ]
+      },
+      {
+        "narration": "The shopkeeper explained that she could spend a lost minute in any moment from her past. It wouldn't change the present, but she could be there again.",
+        "visual_intent": "mechanism_explanation",
+        "visual_purpose": "Establish the promise and limits of a returned minute.",
+        "environment": "The shop's central passage and a contained visual glimpse of a memory.",
+        "uses_anchor": false,
+        "entity_bindings": {
+          "character_id": "char_shopkeeper",
+          "secondary_character_ids": [
+            "char_mara"
+          ],
+          "environment_id": "env_shop_interior",
+          "object_ids": [
+            "obj_minute_bottles"
+          ],
+          "machine_ids": [],
+          "concept_id": "concept_returned_minute"
+        },
+        "character_state": null,
+        "environment_state_override": null,
+        "transition_from_previous": "same_scene_reframe",
+        "continuity_intent": "Keep the shop physically intact around the imagined memory.",
+        "visual_beats": [
+          {
+            "id": "beat_4_1",
+            "scene_id": "4",
+            "order": 1,
+            "narration_text": "The shopkeeper explained that she could spend a lost minute in any moment from her past.",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "The silver-haired shopkeeper gestures gently toward a small bottle on the counter, shelves behind them. Their face and hand remain in the upper-middle frame; the lower third is clear.",
+            "image_prompt": "The silver-haired shopkeeper gestures gently toward a small bottle on the counter, shelves behind them. Their face and hand remain in the upper-middle frame; the lower third is clear.",
+            "visual_intent": "mechanism_explanation",
+            "visual_purpose": "Introduce the shopkeeper as the guide to the transaction.",
+            "shot_type": "medium",
+            "camera_angle": "Eye-level",
+            "focal_point": "The shopkeeper's reassuring gesture",
+            "visual_technique": "cinematic_illustration",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": "char_shopkeeper",
+              "secondary_character_ids": [],
+              "environment_id": "env_shop_interior",
+              "object_ids": [
+                "obj_minute_bottles"
+              ],
+              "machine_ids": [],
+              "concept_id": "concept_returned_minute"
+            },
+            "motion": {
+              "movement": "push_in",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.4
+            },
+            "character_state": {
+              "pose_description": "Upright behind the counter, one hand extended.",
+              "expression_description": "Gentle and restrained.",
+              "action_in_progress": "Explaining the purchase."
+            },
+            "environment_state_override": null,
+            "transition_from_previous": "same_scene_reframe",
+            "continuity_intent": "Maintain the same shelf-lined shop.",
+            "final_prompt": null
+          },
+          {
+            "id": "beat_4_2",
+            "scene_id": "4",
+            "order": 2,
+            "narration_text": "It wouldn't change the present, but she could be there again.",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "Mara holds a bottle while a small, softly bounded warm recollection appears above it; the surrounding shelves remain solid and unchanged. Keep the lower third empty.",
+            "image_prompt": "Mara holds a bottle while a small, softly bounded warm recollection appears above it; the surrounding shelves remain solid and unchanged. Keep the lower third empty.",
+            "visual_intent": "abstract_visualization",
+            "visual_purpose": "Show the past as a contained visit separate from the present.",
+            "shot_type": "in-context",
+            "camera_angle": "Eye-level",
+            "focal_point": "The contained warm recollection",
+            "visual_technique": "in_scene_cue",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": "char_mara",
+              "secondary_character_ids": [],
+              "environment_id": "env_shop_interior",
+              "object_ids": [
+                "obj_minute_bottles"
+              ],
+              "machine_ids": [],
+              "concept_id": "concept_returned_minute"
+            },
+            "motion": {
+              "movement": "drift",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.4
+            },
+            "character_state": {
+              "pose_description": "Holding the bottle before her.",
+              "expression_description": "Hopeful, attentive.",
+              "action_in_progress": "Considering the possibility."
+            },
+            "environment_state_override": null,
+            "transition_from_previous": "same_scene_reframe",
+            "continuity_intent": "The imagined memory does not alter the shop around it.",
+            "final_prompt": null
+          }
+        ]
+      },
+      {
+        "narration": "Mara bought a minute from a traffic jam and used it to sit beside her childhood dog.",
+        "visual_intent": "action_event",
+        "visual_purpose": "Show the first purchase and its tender use.",
+        "environment": "The shop counter, followed by a softly bounded childhood recollection.",
+        "uses_anchor": false,
+        "entity_bindings": {
+          "character_id": "char_mara",
+          "secondary_character_ids": [
+            "char_childhood_dog"
+          ],
+          "environment_id": null,
+          "object_ids": [
+            "obj_minute_bottles"
+          ],
+          "machine_ids": [],
+          "concept_id": "concept_returned_minute"
+        },
+        "character_state": null,
+        "environment_state_override": null,
+        "transition_from_previous": "same_scene_reframe",
+        "continuity_intent": "Move from the concrete transaction into a distinct warm memory.",
+        "visual_beats": [
+          {
+            "id": "beat_5_1",
+            "scene_id": "5",
+            "order": 1,
+            "narration_text": "Mara bought a minute from a traffic jam",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "At the shop counter, Mara takes a tiny bottle with a blank cream label. A small reflected glimpse of stopped cars in its glass distinguishes this minute; the lower third is clear.",
+            "image_prompt": "At the shop counter, Mara takes a tiny bottle with a blank cream label. A small reflected glimpse of stopped cars in its glass distinguishes this minute; the lower third is clear.",
+            "visual_intent": "action_event",
+            "visual_purpose": "Make the first transaction concrete.",
+            "shot_type": "close-up",
+            "camera_angle": "Slightly high angle",
+            "focal_point": "Mara's hand taking the bottle",
+            "visual_technique": "in_scene_cue",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": "char_mara",
+              "secondary_character_ids": [],
+              "environment_id": "env_shop_interior",
+              "object_ids": [
+                "obj_minute_bottles"
+              ],
+              "machine_ids": [],
+              "concept_id": "concept_returned_minute"
+            },
+            "motion": {
+              "movement": "push_in",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.43
+            },
+            "character_state": {
+              "pose_description": "Reaching across the counter.",
+              "expression_description": "Quietly hopeful.",
+              "action_in_progress": "Taking the purchased bottle."
+            },
+            "environment_state_override": null,
+            "transition_from_previous": "same_scene_reframe",
+            "continuity_intent": "Keep the bottle consistent with the shop inventory.",
+            "final_prompt": null
+          },
+          {
+            "id": "beat_5_2",
+            "scene_id": "5",
+            "order": 2,
+            "narration_text": "and used it to sit beside her childhood dog.",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "In a softly bounded warm recollection, Mara sits beside her brown dog and rests a hand against its cream chest. Their faces sit in the upper-middle frame above a quiet lower third.",
+            "image_prompt": "In a softly bounded warm recollection, Mara sits beside her brown dog and rests a hand against its cream chest. Their faces sit in the upper-middle frame above a quiet lower third.",
+            "visual_intent": "human_experience",
+            "visual_purpose": "Give the returned minute emotional warmth.",
+            "shot_type": "medium",
+            "camera_angle": "Eye-level",
+            "focal_point": "Mara and her childhood dog",
+            "visual_technique": "cinematic_illustration",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": "char_mara",
+              "secondary_character_ids": [
+                "char_childhood_dog"
+              ],
+              "environment_id": "env_dog_memory",
+              "object_ids": [],
+              "machine_ids": [],
+              "concept_id": "concept_returned_minute"
+            },
+            "motion": {
+              "movement": "drift",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.42
+            },
+            "character_state": {
+              "pose_description": "Seated beside the dog.",
+              "expression_description": "Tender and relieved.",
+              "action_in_progress": "Stroking the dog."
+            },
+            "environment_state_override": "Warm recollection surrounded by a soft boundary.",
+            "transition_from_previous": "surreal_metaphor",
+            "continuity_intent": "Separate the memory from the unchanged shop.",
+            "final_prompt": null
+          }
+        ]
+      },
+      {
+        "narration": "When she returned, she couldn't remember what fresh bread smelled like. That was the price, the shopkeeper said. Each purchase cost a memory, and the shop chose which one.",
+        "visual_intent": "human_experience",
+        "visual_purpose": "Reveal the unexpected cost and the shop's control over it.",
+        "environment": "The same narrow shop interior and counter.",
+        "uses_anchor": false,
+        "entity_bindings": {
+          "character_id": "char_mara",
+          "secondary_character_ids": [
+            "char_shopkeeper"
+          ],
+          "environment_id": "env_shop_interior",
+          "object_ids": [],
+          "machine_ids": [],
+          "concept_id": "concept_memory_price"
+        },
+        "character_state": null,
+        "environment_state_override": "Cool shop shadows return around the warm counter light.",
+        "transition_from_previous": "resolution_return",
+        "continuity_intent": "Return to the same unchanged shop to distinguish the present from the recollection.",
+        "visual_beats": [
+          {
+            "id": "beat_6_1",
+            "scene_id": "6",
+            "order": 1,
+            "narration_text": "When she returned, she couldn't remember what fresh bread smelled like.",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "Back at the shop counter, Mara looks puzzled at a small loaf of fresh bread. Faint warm scent-like wisps dissolve before reaching her; the lower third remains clear.",
+            "image_prompt": "Back at the shop counter, Mara looks puzzled at a small loaf of fresh bread. Faint warm scent-like wisps dissolve before reaching her; the lower third remains clear.",
+            "visual_intent": "human_experience",
+            "visual_purpose": "Make the loss of a sensory memory visible without implying the bread itself has vanished.",
+            "shot_type": "medium",
+            "camera_angle": "Eye-level",
+            "focal_point": "Mara's puzzled face and the fading wisps",
+            "visual_technique": "in_scene_cue",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": "char_mara",
+              "secondary_character_ids": [],
+              "environment_id": "env_shop_interior",
+              "object_ids": [],
+              "machine_ids": [],
+              "concept_id": "concept_memory_price"
+            },
+            "motion": {
+              "movement": "push_in",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.4
+            },
+            "character_state": {
+              "pose_description": "Leaning slightly toward the loaf.",
+              "expression_description": "Confused and unsettled.",
+              "action_in_progress": "Trying to recall its smell."
+            },
+            "environment_state_override": null,
+            "transition_from_previous": "resolution_return",
+            "continuity_intent": "Match the shop counter and shelves from before the memory.",
+            "final_prompt": null
+          },
+          {
+            "id": "beat_6_2",
+            "scene_id": "6",
+            "order": 2,
+            "narration_text": "That was the price, the shopkeeper said.",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "The shopkeeper faces Mara across the counter, their expression gentle but grave. The shelves behind them remain unchanged and the lower third uncluttered.",
+            "image_prompt": "The shopkeeper faces Mara across the counter, their expression gentle but grave. The shelves behind them remain unchanged and the lower third uncluttered.",
+            "visual_intent": "human_experience",
+            "visual_purpose": "Deliver the cost through the shopkeeper's restrained reaction.",
+            "shot_type": "close-up",
+            "camera_angle": "Eye-level",
+            "focal_point": "The shopkeeper's grave expression",
+            "visual_technique": "cinematic_illustration",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": "char_shopkeeper",
+              "secondary_character_ids": [],
+              "environment_id": "env_shop_interior",
+              "object_ids": [],
+              "machine_ids": [],
+              "concept_id": "concept_memory_price"
+            },
+            "motion": {
+              "movement": "static",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.4
+            },
+            "character_state": {
+              "pose_description": "Standing upright behind the counter.",
+              "expression_description": "Gentle but solemn.",
+              "action_in_progress": "Explaining the price."
+            },
+            "environment_state_override": null,
+            "transition_from_previous": "action_reaction",
+            "continuity_intent": "Remain across the same counter from Mara.",
+            "final_prompt": null
+          },
+          {
+            "id": "beat_6_3",
+            "scene_id": "6",
+            "order": 3,
+            "narration_text": "Each purchase cost a memory, and the shop chose which one.",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "Mara watches a warm impression of the loaf fade beside the still-present bottle on the counter. Her apprehensive face is visible above the objects; the lower third is empty.",
+            "image_prompt": "Mara watches a warm impression of the loaf fade beside the still-present bottle on the counter. Her apprehensive face is visible above the objects; the lower third is empty.",
+            "visual_intent": "abstract_visualization",
+            "visual_purpose": "Connect the purchase to an involuntary loss of memory.",
+            "shot_type": "in-context",
+            "camera_angle": "Eye-level",
+            "focal_point": "The fading impression beside the bottle",
+            "visual_technique": "in_scene_cue",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": "char_mara",
+              "secondary_character_ids": [],
+              "environment_id": "env_shop_interior",
+              "object_ids": [
+                "obj_minute_bottles"
+              ],
+              "machine_ids": [],
+              "concept_id": "concept_memory_price"
+            },
+            "motion": {
+              "movement": "static",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.43
+            },
+            "character_state": {
+              "pose_description": "Still at the counter.",
+              "expression_description": "Apprehensive.",
+              "action_in_progress": "Absorbing the rule."
+            },
+            "environment_state_override": null,
+            "transition_from_previous": "action_reaction",
+            "continuity_intent": "Use the same loaf association while leaving the physical shop intact.",
+            "final_prompt": null
+          }
+        ]
+      },
+      {
+        "narration": "Then Mara spotted a bottle labeled with the afternoon she had ignored her mother's last phone call. She bought it before she could change her mind.",
+        "visual_intent": "action_event",
+        "visual_purpose": "Show Mara recognizing and impulsively buying a more consequential minute.",
+        "environment": "The bottle-lined shelves and counter inside the shop.",
+        "uses_anchor": true,
+        "entity_bindings": {
+          "character_id": "char_mara",
+          "secondary_character_ids": [],
+          "environment_id": "env_shop_interior",
+          "object_ids": [
+            "obj_minute_bottles"
+          ],
+          "machine_ids": [],
+          "concept_id": null
+        },
+        "character_state": {
+          "pose_description": "Reaching toward a shelf.",
+          "expression_description": "Grief followed by resolve.",
+          "action_in_progress": "Choosing a bottle."
+        },
+        "environment_state_override": null,
+        "transition_from_previous": "same_scene_reframe",
+        "continuity_intent": "Distinguish the missed-call bottle through Mara's reaction and a phone-shaped reflection, not writing.",
+        "visual_beats": [
+          {
+            "id": "beat_7_1",
+            "scene_id": "7",
+            "order": 1,
+            "narration_text": "Then Mara spotted a bottle labeled with the afternoon she had ignored her mother's last phone call.",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "Mara freezes before a shelf, looking at a bottle whose glass catches the faint reflection of a dark handheld phone. Its cream paper label is blank; her face and the bottle sit above the clear lower third.",
+            "image_prompt": "Mara freezes before a shelf, looking at a bottle whose glass catches the faint reflection of a dark handheld phone. Its cream paper label is blank; her face and the bottle sit above the clear lower third.",
+            "visual_intent": "detail_focus",
+            "visual_purpose": "Identify the missed-call minute through visual association and Mara's reaction.",
+            "shot_type": "close-up",
+            "camera_angle": "Over Mara's shoulder",
+            "focal_point": "The bottle and Mara's reflected reaction",
+            "visual_technique": "in_scene_cue",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": "char_mara",
+              "secondary_character_ids": [],
+              "environment_id": "env_shop_interior",
+              "object_ids": [
+                "obj_minute_bottles",
+                "obj_phone"
+              ],
+              "machine_ids": [],
+              "concept_id": null
+            },
+            "motion": {
+              "movement": "push_in",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.4
+            },
+            "character_state": {
+              "pose_description": "Frozen close to the shelf.",
+              "expression_description": "Stricken recognition.",
+              "action_in_progress": "Staring at the bottle."
+            },
+            "environment_state_override": null,
+            "transition_from_previous": "same_scene_reframe",
+            "continuity_intent": "Keep the bottle design consistent while using a different reflection from the traffic-jam minute.",
+            "final_prompt": null
+          },
+          {
+            "id": "beat_7_2",
+            "scene_id": "7",
+            "order": 2,
+            "narration_text": "She bought it before she could change her mind.",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "Mara holds the chosen bottle firmly at the shop counter, her face set with resolve. The paper label is blank and the lower third remains clear.",
+            "image_prompt": "Mara holds the chosen bottle firmly at the shop counter, her face set with resolve. The paper label is blank and the lower third remains clear.",
+            "visual_intent": "action_event",
+            "visual_purpose": "Show her decisive second purchase.",
+            "shot_type": "medium",
+            "camera_angle": "Eye-level",
+            "focal_point": "Mara's determined face and the bottle",
+            "visual_technique": "cinematic_illustration",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": "char_mara",
+              "secondary_character_ids": [],
+              "environment_id": "env_shop_interior",
+              "object_ids": [
+                "obj_minute_bottles"
+              ],
+              "machine_ids": [],
+              "concept_id": null
+            },
+            "motion": {
+              "movement": "push_in",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.42
+            },
+            "character_state": {
+              "pose_description": "Standing at the counter, gripping the bottle.",
+              "expression_description": "Determined despite anxiety.",
+              "action_in_progress": "Completing the purchase."
+            },
+            "environment_state_override": null,
+            "transition_from_previous": "same_scene_reframe",
+            "continuity_intent": "Carry the same selected bottle from shelf to counter.",
+            "final_prompt": null
+          }
+        ]
+      },
+      {
+        "narration": "For one minute, she was back in her old kitchen, holding the phone. Her mother told her about a bird nesting outside her window. Mara listened until the line went quiet.",
+        "visual_intent": "human_experience",
+        "visual_purpose": "Let the returned call unfold as an intimate, separate moment.",
+        "environment": "Mara's old kitchen and her mother's separate location at the other end of the call.",
+        "uses_anchor": false,
+        "entity_bindings": {
+          "character_id": "char_mara",
+          "secondary_character_ids": [
+            "char_mother"
+          ],
+          "environment_id": "env_old_kitchen",
+          "object_ids": [
+            "obj_phone"
+          ],
+          "machine_ids": [],
+          "concept_id": "concept_returned_minute"
+        },
+        "character_state": null,
+        "environment_state_override": "Warm recollection lighting.",
+        "transition_from_previous": "surreal_metaphor",
+        "continuity_intent": "Keep mother and daughter in separate locations and return to Mara for the end of the call.",
+        "visual_beats": [
+          {
+            "id": "beat_8_1",
+            "scene_id": "8",
+            "order": 1,
+            "narration_text": "For one minute, she was back in her old kitchen, holding the phone.",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "Mara stands alone in her modest old kitchen, holding a dark handheld phone to her ear. Warm light catches the cupboards; her face stays in the upper-middle frame above a clear lower third.",
+            "image_prompt": "Mara stands alone in her modest old kitchen, holding a dark handheld phone to her ear. Warm light catches the cupboards; her face stays in the upper-middle frame above a clear lower third.",
+            "visual_intent": "human_experience",
+            "visual_purpose": "Establish the returned minute and Mara's presence in it.",
+            "shot_type": "medium",
+            "camera_angle": "Eye-level",
+            "focal_point": "Mara holding the phone",
+            "visual_technique": "cinematic_illustration",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": "char_mara",
+              "secondary_character_ids": [],
+              "environment_id": "env_old_kitchen",
+              "object_ids": [
+                "obj_phone"
+              ],
+              "machine_ids": [],
+              "concept_id": "concept_returned_minute"
+            },
+            "motion": {
+              "movement": "push_in",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.4
+            },
+            "character_state": {
+              "pose_description": "Standing with the phone at her ear.",
+              "expression_description": "Astonished and vulnerable.",
+              "action_in_progress": "Listening to the call."
+            },
+            "environment_state_override": "Warm memory light.",
+            "transition_from_previous": "surreal_metaphor",
+            "continuity_intent": "The kitchen is a contained recollection, not an altered present.",
+            "final_prompt": null
+          },
+          {
+            "id": "beat_8_2",
+            "scene_id": "8",
+            "order": 2,
+            "narration_text": "Her mother told her about a bird nesting outside her window.",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "At a separate window, Mara's mother holds a phone and looks toward a small bird settling into a nest just outside. Her face and the bird occupy the upper-middle frame; the lower third stays clear.",
+            "image_prompt": "At a separate window, Mara's mother holds a phone and looks toward a small bird settling into a nest just outside. Her face and the bird occupy the upper-middle frame; the lower third stays clear.",
+            "visual_intent": "human_experience",
+            "visual_purpose": "Show the mother's ordinary, cherished detail from the other end of the call.",
+            "shot_type": "medium",
+            "camera_angle": "Eye-level",
+            "focal_point": "The mother and the nesting bird",
+            "visual_technique": "cinematic_illustration",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": "char_mother",
+              "secondary_character_ids": [],
+              "environment_id": null,
+              "object_ids": [],
+              "machine_ids": [],
+              "concept_id": "concept_returned_minute"
+            },
+            "motion": {
+              "movement": "drift",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.4
+            },
+            "character_state": {
+              "pose_description": "Standing beside her window with a phone.",
+              "expression_description": "Warm and absorbed.",
+              "action_in_progress": "Talking about the bird."
+            },
+            "environment_state_override": "Soft warm light at a separate window.",
+            "transition_from_previous": "location_change",
+            "continuity_intent": "Keep the mother physically separate from Mara's kitchen.",
+            "final_prompt": null
+          },
+          {
+            "id": "beat_8_3",
+            "scene_id": "8",
+            "order": 3,
+            "narration_text": "Mara listened until the line went quiet.",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "Back in the old kitchen, Mara holds the phone motionless against her ear, eyes soft and glistening. The kitchen recedes into stillness and the lower third remains uncluttered.",
+            "image_prompt": "Back in the old kitchen, Mara holds the phone motionless against her ear, eyes soft and glistening. The kitchen recedes into stillness and the lower third remains uncluttered.",
+            "visual_intent": "human_experience",
+            "visual_purpose": "Give the call a quiet, emotionally complete ending.",
+            "shot_type": "close-up",
+            "camera_angle": "Eye-level",
+            "focal_point": "Mara listening in silence",
+            "visual_technique": "cinematic_illustration",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": "char_mara",
+              "secondary_character_ids": [],
+              "environment_id": "env_old_kitchen",
+              "object_ids": [
+                "obj_phone"
+              ],
+              "machine_ids": [],
+              "concept_id": "concept_returned_minute"
+            },
+            "motion": {
+              "movement": "static",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.4
+            },
+            "character_state": {
+              "pose_description": "Holding the phone to her ear.",
+              "expression_description": "Tender and sorrowful.",
+              "action_in_progress": "Listening as the call ends."
+            },
+            "environment_state_override": "Warm memory light.",
+            "transition_from_previous": "location_change",
+            "continuity_intent": "Return to the same kitchen and phone without placing her mother in the room.",
+            "final_prompt": null
+          }
+        ]
+      },
+      {
+        "narration": "Back in the shop, she remembered every word. But she could no longer remember the sound of her mother's voice.",
+        "visual_intent": "human_experience",
+        "visual_purpose": "Reveal that the call's content remains while its voice has been lost.",
+        "environment": "The same shop counter and shelves.",
+        "uses_anchor": false,
+        "entity_bindings": {
+          "character_id": "char_mara",
+          "secondary_character_ids": [],
+          "environment_id": "env_shop_interior",
+          "object_ids": [],
+          "machine_ids": [],
+          "concept_id": "concept_memory_price"
+        },
+        "character_state": {
+          "pose_description": "Standing still at the counter.",
+          "expression_description": "Relief giving way to grief.",
+          "action_in_progress": "Trying to recall the call."
+        },
+        "environment_state_override": "Cool shadows return around warm shelf light.",
+        "transition_from_previous": "resolution_return",
+        "continuity_intent": "Return to the unchanged shop; preserve the bird image while the imagined voice fades.",
+        "visual_beats": [
+          {
+            "id": "beat_9_1",
+            "scene_id": "9",
+            "order": 1,
+            "narration_text": "Back in the shop, she remembered every word.",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "Mara stands at the same shop counter, holding a clear mental image of the nesting bird near her face. The surrounding shelves are unchanged and the lower third is clear.",
+            "image_prompt": "Mara stands at the same shop counter, holding a clear mental image of the nesting bird near her face. The surrounding shelves are unchanged and the lower third is clear.",
+            "visual_intent": "human_experience",
+            "visual_purpose": "Show that the substance of the conversation remains.",
+            "shot_type": "medium",
+            "camera_angle": "Eye-level",
+            "focal_point": "Mara and the intact image of the bird",
+            "visual_technique": "in_scene_cue",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": "char_mara",
+              "secondary_character_ids": [],
+              "environment_id": "env_shop_interior",
+              "object_ids": [],
+              "machine_ids": [],
+              "concept_id": "concept_memory_price"
+            },
+            "motion": {
+              "movement": "push_in",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.4
+            },
+            "character_state": {
+              "pose_description": "Standing still at the counter.",
+              "expression_description": "Quiet relief.",
+              "action_in_progress": "Recalling the conversation."
+            },
+            "environment_state_override": null,
+            "transition_from_previous": "resolution_return",
+            "continuity_intent": "Match the shop's earlier layout and lighting.",
+            "final_prompt": null
+          },
+          {
+            "id": "beat_9_2",
+            "scene_id": "9",
+            "order": 2,
+            "narration_text": "But she could no longer remember the sound of her mother's voice.",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "Close on Mara's grieving face as a faint warm impression of her mother dissolves beside her; the small image of the nesting bird remains clear. Keep the lower third empty.",
+            "image_prompt": "Close on Mara's grieving face as a faint warm impression of her mother dissolves beside her; the small image of the nesting bird remains clear. Keep the lower third empty.",
+            "visual_intent": "human_experience",
+            "visual_purpose": "Convey the loss of the voice without erasing the remembered story.",
+            "shot_type": "close-up",
+            "camera_angle": "Eye-level",
+            "focal_point": "Mara's expression as the impression fades",
+            "visual_technique": "in_scene_cue",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": "char_mara",
+              "secondary_character_ids": [
+                "char_mother"
+              ],
+              "environment_id": "env_shop_interior",
+              "object_ids": [],
+              "machine_ids": [],
+              "concept_id": "concept_memory_price"
+            },
+            "motion": {
+              "movement": "push_in",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.4
+            },
+            "character_state": {
+              "pose_description": "Still at the counter.",
+              "expression_description": "Grief and disbelief.",
+              "action_in_progress": "Trying to recall her mother's voice."
+            },
+            "environment_state_override": null,
+            "transition_from_previous": "same_scene_reframe",
+            "continuity_intent": "The mother's image is a fading recollection, not a physical presence in the shop.",
+            "final_prompt": null
+          }
+        ]
+      },
+      {
+        "narration": "That night, Mara wrote down the story of the bird. She couldn't bring the voice back, but she could keep the words.",
+        "visual_intent": "narrative_resolution",
+        "visual_purpose": "End with Mara preserving what remains of her mother's story.",
+        "environment": "A quiet present-day nighttime interior with a chair and writing surface.",
+        "uses_anchor": false,
+        "entity_bindings": {
+          "character_id": "char_mara",
+          "secondary_character_ids": [],
+          "environment_id": "env_writing_space",
+          "object_ids": [
+            "obj_writing_materials"
+          ],
+          "machine_ids": [],
+          "concept_id": "concept_memory_price"
+        },
+        "character_state": {
+          "pose_description": "Seated at a writing surface.",
+          "expression_description": "Sorrowful but quietly resolved.",
+          "action_in_progress": "Writing her mother's story."
+        },
+        "environment_state_override": "Warm light on Mara and the paper, cool night shadows beyond.",
+        "transition_from_previous": "location_change",
+        "continuity_intent": "Close on the physical act of writing; show no visible writing or marks.",
+        "visual_beats": [
+          {
+            "id": "beat_10_1",
+            "scene_id": "10",
+            "order": 1,
+            "narration_text": "That night, Mara wrote down the story of the bird.",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "Mara sits at a small writing surface at night, moving a dark pen over cream paper. Warm light falls on her face and hands; the page has no visible marks and the lower third is clear.",
+            "image_prompt": "Mara sits at a small writing surface at night, moving a dark pen over cream paper. Warm light falls on her face and hands; the page has no visible marks and the lower third is clear.",
+            "visual_intent": "narrative_resolution",
+            "visual_purpose": "Show Mara choosing to preserve the story.",
+            "shot_type": "medium",
+            "camera_angle": "Slightly high angle",
+            "focal_point": "Mara writing at the table",
+            "visual_technique": "cinematic_illustration",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": "char_mara",
+              "secondary_character_ids": [],
+              "environment_id": "env_writing_space",
+              "object_ids": [
+                "obj_writing_materials"
+              ],
+              "machine_ids": [],
+              "concept_id": "concept_memory_price"
+            },
+            "motion": {
+              "movement": "drift",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.42
+            },
+            "character_state": {
+              "pose_description": "Seated, leaning over the paper.",
+              "expression_description": "Quietly focused.",
+              "action_in_progress": "Writing the bird's story."
+            },
+            "environment_state_override": null,
+            "transition_from_previous": "location_change",
+            "continuity_intent": "Move into the present-day writing space without implying it is the old kitchen.",
+            "final_prompt": null
+          },
+          {
+            "id": "beat_10_2",
+            "scene_id": "10",
+            "order": 2,
+            "narration_text": "She couldn't bring the voice back, but she could keep the words.",
+            "start_time": null,
+            "end_time": null,
+            "duration_seconds": null,
+            "start_word_index": null,
+            "end_word_index": null,
+            "timing_type": "unassigned",
+            "visual_description": "A closer view holds on Mara's hand moving the pen across the cream paper, with her thoughtful face softly visible beyond it. No marks or writing are visible; warm light surrounds the action and the lower third is uncluttered.",
+            "image_prompt": "A closer view holds on Mara's hand moving the pen across the cream paper, with her thoughtful face softly visible beyond it. No marks or writing are visible; warm light surrounds the action and the lower third is uncluttered.",
+            "visual_intent": "narrative_resolution",
+            "visual_purpose": "Close on an intimate act of keeping what can still be kept.",
+            "shot_type": "close-up",
+            "camera_angle": "Oblique over-the-shoulder",
+            "focal_point": "Mara's hand and pen",
+            "visual_technique": "physical_close_up",
+            "image_strategy": "new_image",
+            "source_image_id": null,
+            "entity_bindings": {
+              "character_id": "char_mara",
+              "secondary_character_ids": [],
+              "environment_id": "env_writing_space",
+              "object_ids": [
+                "obj_writing_materials"
+              ],
+              "machine_ids": [],
+              "concept_id": "concept_memory_price"
+            },
+            "motion": {
+              "movement": "static",
+              "intensity": "subtle",
+              "focal_x": 0.5,
+              "focal_y": 0.45
+            },
+            "character_state": {
+              "pose_description": "Leaning over the page, pen in hand.",
+              "expression_description": "Sorrowful but resolved.",
+              "action_in_progress": "Continuing to write."
+            },
+            "environment_state_override": null,
+            "transition_from_previous": "same_scene_reframe",
+            "continuity_intent": "Hold on the same writing action for a quiet, final image.",
+            "final_prompt": null
+          }
+        ]
+      }
+    ]
+  }
+}

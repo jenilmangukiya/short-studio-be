@@ -16,7 +16,7 @@ from .exceptions import (
     LLMTruncatedError,
 )
 from .types import LLMResult
-from app.operations import ensure_active, operation_scope, retry_scheduled
+from app.operations import ensure_active, operation_scope, request_timeout_with_budget, retry_scheduled
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -128,6 +128,9 @@ class BaseLLM(ABC):
                                  round(time.perf_counter() - start, 4), task, think_tokens, finish)
 
             ensure_active()
+            # Validation correction is another provider request. Do not start it
+            # unless the shared operation and stage deadlines leave a useful window.
+            request_timeout_with_budget(self.operation_timeout_seconds)
             retry_scheduled(delay_seconds=0, retry=1, max_retries=1, provider=self.provider_name, model=self.model)
             retry_prompt = (
                 f"{prompt}\n\n"

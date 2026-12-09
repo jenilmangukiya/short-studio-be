@@ -38,6 +38,22 @@ def test_factory_picks_default_provider(monkeypatch):
     assert llm.model == "mock-model"
 
 
+def test_storyboard_uses_task_timeout_overrides_and_other_tasks_keep_defaults(monkeypatch):
+    monkeypatch.setattr(settings, "llm_provider", "mock")
+    monkeypatch.setattr(settings, "llm_timeout_seconds", 120.0)
+    monkeypatch.setattr(settings, "llm_operation_timeout_seconds", 300.0)
+    monkeypatch.setattr(settings, "llm_timeout_seconds_storyboard", 300.0)
+    monkeypatch.setattr(settings, "llm_operation_timeout_seconds_storyboard", 360.0)
+
+    storyboard = get_llm("storyboard")
+    script = get_llm("script")
+
+    assert storyboard.timeout_seconds == 300.0
+    assert storyboard.operation_timeout_seconds == 360.0
+    assert script.timeout_seconds == 120.0
+    assert script.operation_timeout_seconds == 300.0
+
+
 def test_per_task_override_wins_over_default(monkeypatch):
     """Test that per-task provider and model overrides take precedence over global defaults."""
     monkeypatch.setattr(settings, "llm_provider", "mock")

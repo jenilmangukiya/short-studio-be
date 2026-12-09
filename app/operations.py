@@ -17,6 +17,7 @@ from typing import Callable, Iterator
 
 logger = logging.getLogger("shorts_studio.operation")
 WAIT_LOG_INTERVAL_SECONDS = 30.0
+MIN_LLM_REQUEST_BUDGET_SECONDS = 30.0
 
 
 class OperationDeadlineExceeded(TimeoutError):
@@ -181,6 +182,25 @@ def remaining_timeout(configured_seconds: float) -> float:
     ensure_active()
     deadline = current_deadline()
     return deadline.cap(configured_seconds) if deadline else float(configured_seconds)
+
+
+def request_timeout_with_budget(configured_seconds: float) -> float:
+    """Return a bounded request timeout only when a meaningful request can still start."""
+    effective = remaining_timeout(configured_seconds)
+    if effective < MIN_LLM_REQUEST_BUDGET_SECONDS:
+        raise OperationDeadlineExceeded(
+            "Insufficient operation/stage budget to start an LLM request "
+            f"(minimum {MIN_LLM_REQUEST_BUDGET_SECONDS:.0f}s)"
+        )
+    return effective
+
+
+def retry_fits_request_budget(delay_seconds: float, configured_seconds: float) -> bool:
+    """Whether retry delay plus a minimum useful request window fits remaining time."""
+    return (
+        max(0.0, float(delay_seconds)) + MIN_LLM_REQUEST_BUDGET_SECONDS
+        <= remaining_timeout(configured_seconds)
+    )
 
 
 def _record(event: str, *, operation: str | None = None, **fields: object) -> None:

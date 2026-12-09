@@ -28,7 +28,13 @@ from app.audio.resolver import AudioResolver
 from app.llm import LLMError, get_llm
 from app.models import Video, VideoStep
 from app.steps.storyboard_checkpoints import checkpoint_identity, read_checkpoint, save_checkpoint
-from app.operations import operation_scope
+from app.operations import (
+    MIN_LLM_REQUEST_BUDGET_SECONDS,
+    current_execution,
+    log_operation_event,
+    operation_scope,
+    remaining_timeout,
+)
 from app.steps.duration import resolve_video_target_duration
 from app.schemas import (
     BeatMotionPlan,
@@ -2302,41 +2308,55 @@ def generate_storyboard_step(
 
         # Retry once if actionable issues exist
         if actionable_issues:
-            attempts = 2
-            retry_prompt = (
-                f"{prompt}\n\n"
-                f"[IMPORTANT FEEDBACK: Your previous output had the following soft-check issues:\n"
-                + "\n".join(f"- {w}" for w in actionable_issues)
-                + "\nPlease regenerate the structured output, strictly fixing these issues while maintaining the StoryboardLLMOutput schema.]"
-            )
-            try:
-                retry_result = llm.generate_structured(
-                    prompt=retry_prompt,
-                    response_model=StoryboardLLMOutput,
-                    task="storyboard",
+            retry_budget = remaining_timeout(llm.timeout_seconds)
+            if retry_budget < MIN_LLM_REQUEST_BUDGET_SECONDS:
+                execution = current_execution()
+                log_operation_event(
+                    "retry_skipped",
+                    video_id=getattr(video, "id", None),
+                    job_id=execution.job_id if execution else None,
+                    stage="storyboard",
+                    attempt=execution.attempt if execution else None,
+                    operation="storyboard.quality_correction",
+                    reason="insufficient_request_budget",
+                    remaining_budget_seconds=round(retry_budget, 3),
                 )
-                output_obj = retry_result.output
-                raw_scenes = output_obj.scenes
-                subject_anchor = output_obj.subject_anchor or subject_anchor
-                environment_anchor = getattr(output_obj, "environment_anchor", "") or environment_anchor
-                total_in_tokens += retry_result.input_tokens or 0
-                total_out_tokens += retry_result.output_tokens or 0
-                last_attempt_out_tokens = retry_result.output_tokens or 0
-                if retry_result.thinking_tokens is not None:
-                    total_think_tokens = (total_think_tokens or 0) + retry_result.thinking_tokens
-                total_latency += retry_result.latency_seconds
-                # Re-evaluate warnings for Attempt 2
-                warnings = validate_storyboard_soft_checks(
-                    raw_scenes,
-                    script_narration,
-                    subject_anchor=subject_anchor,
-                    visual_style=visual_style,
-                    environment_anchor=environment_anchor,
-                    target_duration=canonical_dur,
+            else:
+                attempts = 2
+                retry_prompt = (
+                    f"{prompt}\n\n"
+                    f"[IMPORTANT FEEDBACK: Your previous output had the following soft-check issues:\n"
+                    + "\n".join(f"- {w}" for w in actionable_issues)
+                    + "\nPlease regenerate the structured output, strictly fixing these issues while maintaining the StoryboardLLMOutput schema.]"
                 )
-            except Exception:
-                # If retry fails, retain original output and warnings
-                pass
+                try:
+                    retry_result = llm.generate_structured(
+                        prompt=retry_prompt,
+                        response_model=StoryboardLLMOutput,
+                        task="storyboard",
+                    )
+                    output_obj = retry_result.output
+                    raw_scenes = output_obj.scenes
+                    subject_anchor = output_obj.subject_anchor or subject_anchor
+                    environment_anchor = getattr(output_obj, "environment_anchor", "") or environment_anchor
+                    total_in_tokens += retry_result.input_tokens or 0
+                    total_out_tokens += retry_result.output_tokens or 0
+                    last_attempt_out_tokens = retry_result.output_tokens or 0
+                    if retry_result.thinking_tokens is not None:
+                        total_think_tokens = (total_think_tokens or 0) + retry_result.thinking_tokens
+                    total_latency += retry_result.latency_seconds
+                    # Re-evaluate warnings for Attempt 2
+                    warnings = validate_storyboard_soft_checks(
+                        raw_scenes,
+                        script_narration,
+                        subject_anchor=subject_anchor,
+                        visual_style=visual_style,
+                        environment_anchor=environment_anchor,
+                        target_duration=canonical_dur,
+                    )
+                except Exception:
+                    # If retry fails, retain original output and warnings
+                    pass
 
     if not raw_scenes:
         raise PipelineError("Storyboard generation produced no scenes")
