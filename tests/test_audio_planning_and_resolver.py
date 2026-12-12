@@ -515,6 +515,41 @@ def test_music_only_ambience_only_sfx_only_and_combined_plans(tmp_path):
     ]
 
 
+def test_music_substitution_cannot_replace_explicit_piano_but_dark_drone_still_matches(tmp_path):
+    cat, _ = _build_fixture_catalog(tmp_path)
+    resolver = AudioResolver(catalog=cat, auto_discovery_enabled=False)
+
+    piano_intent = AudioIntention(
+        intention_id="music_soft_piano",
+        asset_type="music",
+        description="A sparse, curious instrumental texture; soft piano, delicate sustained tones.",
+        identity_tags=["soft piano", "delicate", "sustain", "instrumental"],
+        moods=["mysterious", "intimate"],
+        energy="low",
+        anchor=AudioTimingAnchor(kind="entire_video"),
+        playback=AudioPlaybackIntent(behavior="loop_or_extend", duration_mode="match_anchor", allow_looping=True),
+        allow_creative_substitution=True,
+    )
+    piano_result = resolver.resolve_plan([piano_intent]).items[0]
+    assert piano_result.status == "unresolved_no_match"
+    assert piano_result.selected_asset_id is None
+
+    drone_intent = AudioIntention(
+        intention_id="music_dark_drone",
+        asset_type="music",
+        description="A dark mysterious ambient synthesizer drone.",
+        identity_tags=["dark", "ambient", "drone", "synthesizer", "instrumental"],
+        moods=["mysterious", "dark", "suspenseful"],
+        energy="low",
+        anchor=AudioTimingAnchor(kind="entire_video"),
+        playback=AudioPlaybackIntent(behavior="loop_or_extend", duration_mode="match_anchor", allow_looping=True),
+        allow_creative_substitution=True,
+    )
+    drone_result = resolver.resolve_plan([drone_intent]).items[0]
+    assert drone_result.status == "resolved"
+    assert drone_result.selected_asset_id == "music_dark_mystery"
+
+
 def test_video_bible_music_cues_merge_without_duplication():
     vb_dir = AudioDirection(
         use_background_music=True,

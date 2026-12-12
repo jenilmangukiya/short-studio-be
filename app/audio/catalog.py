@@ -107,6 +107,7 @@ _TOKEN_CANONICAL_OVERRIDES: dict[str, str] = {
     "woods": "woods",   # Lexicalized plural meaning forest/woodland, distinct from material 'wood'
     "moving": "move",   # Avoid broken consonant stem 'mov'
     "moved": "move",
+    "curious": "curious",  # Keep this mood-family term intact instead of stemming -ious to "cury".
 }
 
 

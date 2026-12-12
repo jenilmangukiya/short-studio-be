@@ -47,6 +47,7 @@ from sqlalchemy.pool import StaticPool
 from app.audio.ai_planner import (
     AudioPlanningLLMOutput,
     build_audio_plan_prompt,
+    load_audio_plan_prompt_template,
     plan_and_resolve_audio_for_storyboard,
 )
 from app.audio.catalog import (
@@ -70,7 +71,8 @@ from app.audio.processor import (
     CANONICAL_SAMPLE_RATE,
     seconds_to_samples,
 )
-from app.audio.resolver import AudioResolver
+from app.steps.video_bible import load_prompt_template as load_video_bible_prompt_template
+from app.audio.resolver import AudioResolver, check_contextual_suitability
 from app.audio.timeline import (
     AudioTimelineResolver,
     AudioTimingContext,
@@ -745,7 +747,7 @@ def test_build_audio_plan_prompt_includes_full_context_and_excludes_visual_leaka
         voiceover_data={"voiceover": {"total_duration_seconds": 5.25, "items": [{"index": 1, "duration_seconds": 5.25}]}},
     )
 
-    assert pre_ver.startswith("audio-plan-v3:")
+    assert pre_ver.startswith("audio-plan-v5:")
     assert post_ver == pre_ver
 
     for label, prompt in [("pre_vo", pre_vo_prompt), ("post_vo", post_vo_prompt)]:
@@ -760,6 +762,48 @@ def test_build_audio_plan_prompt_includes_full_context_and_excludes_visual_leaka
     assert "5.25s" in post_vo_prompt
     assert "Authoritative Voiceover Duration" in post_vo_prompt
     assert "Estimated Pacing Context (Pre-Voiceover)" in pre_vo_prompt
+
+
+def test_adaptive_sound_design_policy_is_aligned_in_video_bible_and_audio_planner() -> None:
+    """Upstream and downstream prompts support flexible, sparse, still-image-aware audio plans."""
+    audio_prompt, audio_version = load_audio_plan_prompt_template()
+    bible_prompt, bible_version = load_video_bible_prompt_template()
+
+    assert audio_version.startswith("audio-plan-v5:")
+    assert bible_version.startswith("vb-rules-")
+    for expected in (
+        "Plan the Listening Experience First",
+        "SFX-led",
+        "Music-led",
+        "Narration-led",
+        "Narration-only is valid",
+        "one coherent, narration-friendly music bed",
+        "Ambience is optional",
+        "physical effects and storytelling accents",
+        "non-diegetic storytelling accent",
+        "still illustrations with camera motion",
+        "not only the setting",
+        "should not omit a cue merely to stay sparse",
+        "Do not invent character animation, UI animation, object movement, actions, or camera movements",
+        "Do not add a whoosh to every cut",
+        "0.5–3 seconds is often suitable, not a fixed limit",
+        "never truncate an event",
+        "meaningful story change",
+        "geography, historical detail, or narrative prose",
+    ):
+        assert expected.lower() in audio_prompt.lower(), expected
+
+    for expected in (
+        "narration-led, SFX-led, music-led",
+        "prefer one coherent, narration-friendly cue for `entire_video`",
+        "Music is optional",
+        "a setting does not automatically need a continuous hum or noise bed",
+        "physical Foley or non-diegetic storytelling accents",
+    ):
+        assert expected.lower() in bible_prompt.lower(), expected
+
+    # Remove the former instruction that privileged multiple section-specific cues.
+    assert "always choose `'custom_music'` whenever" not in audio_prompt.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -1082,7 +1126,7 @@ def test_sfx_physical_material_mismatch_guard(tmp_path: Path) -> None:
 
 
 def test_real_catalog_resolver_matching_and_contextual_safety() -> None:
-    """Read-only offline validation against the actual local 94-recording catalog."""
+    """Read-only offline validation against the actual local audio catalog."""
     lib_dir = Path(app_settings.audio_library_dir)
     if not (lib_dir / "catalog.json").exists():
         pytest.skip("Local audio library catalog not available")
@@ -1231,7 +1275,7 @@ def test_real_catalog_resolver_matching_and_contextual_safety() -> None:
                 anchor=AudioTimingAnchor(kind="entire_video"),
                 playback=AudioPlaybackIntent(behavior="continuous", duration_mode="match_anchor"),
             ),
-            None,
+            "unresolved",
         ),
         (
             AudioIntention(
@@ -1314,6 +1358,10 @@ def test_real_catalog_resolver_matching_and_contextual_safety() -> None:
     ]
     for intent, expected_id in diverse_cases:
         item = _resolve(intent)
+        if expected_id == "unresolved":
+            assert item.status in ("unresolved_no_match", "unresolved_context_incompatible")
+            assert item.selected_asset_id is None
+            continue
         assert item.status == "resolved", (
             f"Expected {intent.intention_id} to resolve, got {item.status} ({item.unresolved_reason})"
         )
@@ -1679,3 +1727,91 @@ def test_rich_125s_soundtrack_scalability_chunking_and_aac_peak(tmp_path: Path) 
         f"pcm_tp={mix_res.final_pcm_measurements.true_peak_dbtp:.2f} "
         f"aac_tp={aac_meas.true_peak_dbtp:.2f}"
     )
+
+
+def test_specific_appliance_ambience_does_not_substitute_for_generic_room_tone() -> None:
+    lib_dir = Path(app_settings.audio_library_dir)
+    if not (lib_dir / "catalog.json").exists():
+        pytest.skip("Local audio library catalog not available")
+    catalog = AudioLibraryCatalog(lib_dir)
+    fridge = catalog.get("amb_indoor_fridge_room_hum")
+    ventilation = catalog.get("amb_indoor_ventilation_hum")
+    assert fridge is not None and ventilation is not None
+
+    generic_shop_tone = AudioIntention(
+        intention_id="generic_shop_room_tone",
+        asset_type="ambience",
+        description="Very quiet, still interior room tone.",
+        identity_tags=["room tone", "interior"],
+        environments=["shop interior"],
+        events=["room tone"],
+        anchor=AudioTimingAnchor(kind="entire_video"),
+        playback=AudioPlaybackIntent(behavior="continuous", duration_mode="match_anchor"),
+        allow_creative_substitution=True,
+    )
+    for asset in (fridge, ventilation):
+        suitable, reason = check_contextual_suitability(asset, generic_shop_tone)
+        assert not suitable
+        assert reason and "cannot substitute for generic room tone" in reason
+
+    generic_result = AudioResolver(catalog).resolve_plan([generic_shop_tone]).items[0]
+    assert generic_result.selected_asset_id not in {
+        "amb_indoor_fridge_room_hum",
+        "amb_indoor_ventilation_hum",
+    }
+
+    explicit_fridge = generic_shop_tone.model_copy(
+        update={
+            "intention_id": "explicit_fridge_hum",
+            "description": "A quiet shop refrigerator compressor hum.",
+            "identity_tags": ["refrigerator", "compressor", "hum"],
+            "events": ["refrigerator hum"],
+        }
+    )
+    explicit_vent = generic_shop_tone.model_copy(
+        update={
+            "intention_id": "explicit_ventilation_hum",
+            "description": "Quiet kitchen ventilation hood hum.",
+            "identity_tags": ["ventilation", "hood", "hum"],
+            "events": ["ventilation hum"],
+        }
+    )
+    assert check_contextual_suitability(fridge, explicit_fridge)[0]
+    assert check_contextual_suitability(ventilation, explicit_vent)[0]
+
+
+def test_bottle_handoff_does_not_match_cork_action_without_action_identity() -> None:
+    lib_dir = Path(app_settings.audio_library_dir)
+    if not (lib_dir / "catalog.json").exists():
+        pytest.skip("Local audio library catalog not available")
+    catalog = AudioLibraryCatalog(lib_dir)
+    cork = catalog.get("sfx_oga_bottle_glass_cork")
+    assert cork is not None
+
+    bottle_handoff = AudioIntention(
+        intention_id="bottle_handoff",
+        asset_type="sfx",
+        description="A small, soft glass-handling sound as Mara takes each bottle.",
+        identity_tags=["glass", "bottle", "handling"],
+        environments=["shop counter"],
+        events=["bottle handoff", "bottle grasp"],
+        anchor=AudioTimingAnchor(kind="beat_start", scene_index=1, beat_id="beat_1_1"),
+        playback=AudioPlaybackIntent(behavior="one_shot", duration_mode="natural"),
+        allow_creative_substitution=False,
+    )
+    suitable, reason = check_contextual_suitability(cork, bottle_handoff)
+    assert not suitable
+    assert reason == "SFX action mismatch: cork manipulation cannot stand in for bottle grasping or handoff."
+    bottle_result = AudioResolver(catalog).resolve_plan([bottle_handoff]).items[0]
+    assert bottle_result.selected_asset_id != "sfx_oga_bottle_glass_cork"
+
+    # The source remains valid when the requested event actually is cork handling.
+    explicit_cork = bottle_handoff.model_copy(
+        update={
+            "intention_id": "explicit_cork_handling",
+            "description": "A short glass bottle cork handling sound.",
+            "identity_tags": ["glass", "bottle", "cork"],
+            "events": ["cork handling"],
+        }
+    )
+    assert check_contextual_suitability(cork, explicit_cork)[0]

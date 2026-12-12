@@ -199,7 +199,7 @@ _STRICT_UNSUPPORTED_GENRE_TOKENS: frozenset[str] = frozenset({
     "jazz", "funk", "funky", "rock", "metal", "hiphop", "rap", "reggae",
     "ukulele", "banjo", "saxophone", "sax", "dubstep", "techno", "edm",
     "country", "salsa", "flamenco", "samba", "opera", "disco", "blues",
-    "punk", "bluegrass", "mariachi", "trap", "bossa", "tropical",
+    "punk", "bluegrass", "mariachi", "trap", "bossa", "tropical", "piano",
 })
 
 _MOOD_FAMILIES: tuple[frozenset[str], ...] = (
@@ -452,6 +452,19 @@ _PHYSICAL_MATERIAL_FAMILIES: dict[str, frozenset[str]] = {
     "fire": frozenset({"fire", "flame", "blaze", "ember", "campfire", "hearth"}),
     "water": frozenset({"water", "ocean", "sea", "wave", "waves", "river", "stream", "brook", "rain", "splash", "surf", "waterfall", "drip"}),
 }
+
+_AMBIENCE_SOURCE_MECHANISM_TOKENS: frozenset[str] = frozenset({
+    "appliance", "compressor", "cooker", "dishwasher", "exhaust", "fan", "fridge",
+    "hvac", "microwave", "refrigerator", "vent", "ventilation",
+})
+
+_SFX_TRANSFER_ACTION_TOKENS: frozenset[str] = frozenset({
+    "exchange", "give", "grasp", "grab", "handoff", "pass", "pickup", "receive", "take",
+})
+
+_SFX_CORK_ACTION_TOKENS: frozenset[str] = frozenset({
+    "cork", "corkscrew", "uncork", "uncorking",
+})
 
 RecordingStructure = Literal[
     "single_event",
@@ -771,6 +784,24 @@ def check_contextual_suitability(
         asset_env_raw = _raw_tokens(list(asset.environments or []))
         asset_name_event_raw = _raw_tokens([asset.name] + list(asset.events or []))
 
+        # A location match must not turn a named machine recording into generic room air.
+        # Allow it only when the intention explicitly requests that sound source.
+        request_core = _raw_tokens(
+            [intention.description]
+            + list(intention.identity_tags or [])
+            + list(intention.events or [])
+        )
+        request_says_room_tone = bool(
+            {"room", "tone"} <= request_core
+            or {"interior", "room"} <= request_core and "tone" in request_core
+        )
+        asset_mechanisms = asset_factual_raw & _AMBIENCE_SOURCE_MECHANISM_TOKENS
+        if request_says_room_tone and asset_mechanisms and not (request_core & _AMBIENCE_SOURCE_MECHANISM_TOKENS):
+            return (
+                False,
+                f"Specific machinery ambience ({', '.join(sorted(asset_mechanisms))}) cannot substitute for generic room tone.",
+            )
+
         wants_outdoor_cue = bool(req_raw & (_OUTDOOR_WILDLIFE_ASSET_TOKENS | {"window", "outside", "exterior", "rain", "storm", "wind"}))
         is_enclosed_indoor = bool(ctx_raw & _INDOOR_ENCLOSED_CONTEXT_TOKENS) and not bool(ctx_raw & _OUTDOOR_ONLY_CONTEXT_TOKENS)
         if is_enclosed_indoor and not wants_outdoor_cue:
@@ -866,6 +897,28 @@ def check_contextual_suitability(
                     f"SFX physical material mismatch: candidate is {', '.join(sorted(asset_materials))} "
                     f"but intention specifies {', '.join(sorted(req_materials))}.",
                 )
+
+        # Object overlap alone is insufficient when a cue specifies a different physical
+        # action. A bottle being handed over is not evidence of a cork being removed.
+        request_action_context = _raw_tokens(
+            [intention.description]
+            + list(intention.identity_tags or [])
+            + list(intention.events or [])
+        )
+        candidate_sound_identity = _raw_tokens(
+            [asset.name, asset.description]
+            + list(asset.tags or [])
+            + list(asset.events or [])
+        )
+        if (
+            request_action_context & _SFX_TRANSFER_ACTION_TOKENS
+            and candidate_sound_identity & _SFX_CORK_ACTION_TOKENS
+            and not request_action_context & _SFX_CORK_ACTION_TOKENS
+        ):
+            return (
+                False,
+                "SFX action mismatch: cork manipulation cannot stand in for bottle grasping or handoff.",
+            )
 
     return True, None
 

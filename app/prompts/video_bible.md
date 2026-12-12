@@ -1,4 +1,4 @@
-version: video-bible-v4
+version: video-bible-v5
 
 # Video Bible Guidelines for Short-Form Video
 
@@ -59,16 +59,16 @@ Only define entities that are genuinely used by the narration script. Avoid extr
 - `caption_safe_zone`: "lower 35% of viewport".
 
 ## 4. Audio Direction & Sound Design
-Define creative audio direction only. NEVER invent filenames, asset IDs, source timestamps, or recording durations.
+Define a concise overall listening direction only. NEVER invent filenames, asset IDs, source timestamps, or recording durations. Let the complete narration and story determine whether this should be narration-led, SFX-led, music-led, or a restrained blend; these are planning descriptions, not modes.
 - `voice_identifier`: Kokoro TTS voice name (default: "am_adam" unless instructed otherwise by the user or channel).
 - `default_speech_speed`: 1.0 (or 0.94 to 1.05 if pacing requires).
-- `use_background_music`: Boolean. Set `false` when unadorned narration or pure environmental ambience serves the story better; do not force music into every video.
-- `music_cues`: List of 0 or more music direction cues (empty when `use_background_music=false`). Support shifts in musical direction across narrative sections when justified by the story. Each cue specifies:
+- `use_background_music`: Boolean. Music is optional. Set `false` when narration, silence, or selective sound effects serve the complete story better; do not add music by default.
+- `music_cues`: List of 0 or more music direction cues (empty when `use_background_music=false`). When music fits, prefer one coherent, narration-friendly cue for `entire_video`. Add section-specific cues only when a meaningful story change justifies a distinct musical treatment or deliberate quiet break. Each cue specifies:
   - `section`: Narrative scope (`entire_video`, `opening`, `investigation`, `climax`, `resolution`, etc.).
   - `description`: Concise musical mood and texture (instrumental, narration-friendly).
   - `moods`, `energy` (`low`/`medium`/`high`), `musical_characteristics` (concise musical tags/phrases such as `["sustained strings", "low ambient drone", "slow", "instrumental"]` — put negative rules like `"no_vocals"` or `"no_percussion"` in `context_constraints` rather than here), `prominence` (`background`/`subtle`/`moderate`/`featured`).
-- `ambience_approach`: Overall environmental ambience philosophy (set `"none"` if unadorned narration or silence is preferred).
-- `sound_design_preferences`: Grounded sound design direction, realism and texture notes, and where intentional silence adds impact — flexible creative guidance for the downstream audio planner, not an exhaustive list of permitted sounds (set `"none"` if no sound effects are desired).
+- `ambience_approach`: Optional, sparse environmental ambience philosophy. Set `"none"` when ambience adds little beyond naming the location; a setting does not automatically need a continuous hum or noise bed.
+- `sound_design_preferences`: Concise guidance for recognizable, event-specific physical Foley or non-diegetic storytelling accents, plus where silence adds impact. Mention sounds only when tied to visible or reasonably implied events, meaningful reveals, or supported camera motion. The downstream planner may choose fewer sounds or none (set `"none"` when appropriate).
 - `context_constraints`: Setting, historical era, or explicit negative acoustic restrictions (e.g. `historical_19th_century`, `no_vocals`, `no_modern_traffic`, `abandoned_no_voices`, `indoor_enclosed`) to prevent anachronistic or distracting audio.
 
 ## 5. Subtitle Styling

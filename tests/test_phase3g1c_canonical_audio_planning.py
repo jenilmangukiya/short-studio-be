@@ -447,6 +447,9 @@ class _ScriptedTwoStageLLM:
     def __init__(self, visual_responses: list, audio_responses: list, on_after_visual=None):
         self.provider_name = "scripted_test"
         self.model = "scripted-model-v1"
+        # Storyboard retry budgets query the provider's configured request timeout.
+        # Keep this fake aligned with the real LLM interface without changing runtime behavior.
+        self.timeout_seconds = 120.0
         self._visual = list(visual_responses)
         self._audio = list(audio_responses)
         self._on_after_visual = on_after_visual
@@ -747,6 +750,31 @@ def test_intentional_silence_omit_music_custom_music_and_empty_planned_cues_reje
     assert res_omit.outcome == "planned"
     assert res_omit.music_decision == "omit_music"
     assert [it.intention.asset_type for it in res_omit.resolved_plan.items] == ["ambience", "sfx"]
+
+    # 3C2. SFX-led narration can omit both background music and continuous ambience.
+    sfx_only = _make_valid_audio_output().audio_intentions[-1]
+    llm_sfx_only = _ScriptedTwoStageLLM(
+        [],
+        [
+            AudioPlanningLLMOutput(
+                music_decision="omit_music",
+                sound_design_decision="planned_cues",
+                audio_intentions=[sfx_only],
+            )
+        ],
+    )
+    res_sfx_only = plan_and_resolve_audio_for_storyboard(
+        topic="Endurance",
+        script_narration=narration,
+        scenes=scenes,
+        video_bible_data=vb_dict,
+        strict_mode=True,
+        llm=llm_sfx_only,
+        audio_catalog=cat,
+    )
+    assert res_sfx_only.music_decision == "omit_music"
+    assert [it.intention.asset_type for it in res_sfx_only.resolved_plan.items] == ["sfx"]
+    assert res_sfx_only.resolved_plan.intentional_silence is False
 
     # 3D. `music_decision="custom_music"` uses custom music without duplicating Video Bible music cue
     custom_music_cue = AudioIntention(

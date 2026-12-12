@@ -427,6 +427,7 @@ def _rms_db(x: np.ndarray) -> float:
 def test_token_normalization_and_negation_semantics():
     # Chained over-stemming fixed: 'strings' -> 'string' (never 'str')
     assert _normalize_token("strings") == "string"
+    assert _normalize_token("curious") == "curious"
     assert _normalize_token("string") == "string"
     assert _normalize_token("springs") == "spring"
     assert _normalize_token("spring") == "spring"
@@ -457,6 +458,30 @@ def test_token_normalization_and_negation_semantics():
     assert "ambient" in q_toks
     assert "ocean" in q_toks
     assert "wave" in q_toks
+
+
+def test_curious_music_mood_matches_related_mood_family(tmp_path: Path):
+    cat, _ = _build_diverse_synthetic_catalog(tmp_path)
+    resolver = AudioResolver(catalog=cat)
+    asset = cat.get("mus_calm_explainer").model_copy(update={"moods": ["calm"]})
+    intention = AudioIntention(
+        intention_id="curious_music",
+        asset_type="music",
+        description="Gentle ambient instrumental",
+        identity_tags=["gentle", "ambient"],
+        moods=["curious"],
+        energy="low",
+        anchor=AudioTimingAnchor(kind="entire_video"),
+        playback=AudioPlaybackIntent(behavior="loop_or_extend", duration_mode="match_anchor"),
+        prominence="subtle",
+        allow_creative_substitution=True,
+    )
+
+    scored = resolver._score_candidate(asset, intention)
+
+    assert scored is not None
+    assert scored["used_creative"] is True
+    assert "calm" in scored["matched_terms"]
 
 
 # ---------------------------------------------------------------------------
