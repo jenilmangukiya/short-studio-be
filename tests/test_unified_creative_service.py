@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from app.llm.base import BaseLLM
@@ -74,19 +76,45 @@ def _llm(word_count: int = 145, recommended: int = 60, hook: str = "The silver d
     )
 
 
-def test_prompt_includes_references_once_and_preserves_boundaries_and_user_notes():
+def test_v4_prompt_includes_new_references_once_and_preserves_boundaries_and_user_notes():
     template, version = load_creative_prompt_template()
+    legacy_visual = "LEGACY_VISUAL_RULES_MUST_NOT_REACH_CREATIVE"
+    private_render_rule = "PRIVATE_RENDER_ANATOMY_RULE"
+    references = Path("app/prompts/creative_v4_references.md").read_text(encoding="utf-8").rstrip()
     prompt = build_creative_prompt(
         template,
         topic="A village receives letters from tomorrow",
         description="Make the mystery funny, but keep the science accurate.",
         channel_name="Curious Stories",
-        channel_settings={"voice_speed": 1.1},
+        channel_niche="Everyday mysteries",
+        channel_settings={
+            "voice_speed": 1.1,
+            "voice": "am_adam",
+            "subtitle_style": "clean_cinematic",
+            "image_budget_usd": 100,
+            "visual_style": legacy_visual,
+            "storytelling_preferences": "Keep explanations curious and accessible.",
+        },
+        visual_style_id="stylized_2d_narrative",
+        visual_style_snapshot={
+            "id": "stylized_2d_narrative",
+            "category": "illustrated_2d",
+            "rules": {"character_anatomy": private_render_rule},
+            "assets": {"style_benchmark": "/private/reference.png"},
+            "render_profile": {"default_transition": "private-transition"},
+        },
         duration_mode="auto",
         voice_speed=1.1,
     )
-    assert version.startswith("creative-v1:")
+    assert version.startswith("creative-v4:")
+    assert prompt.count(references) == 1
     for reference_title in (
+        "The Town Where Things Warn You Before Breaking",
+        "The Door in the Middle of Nowhere",
+        "Why Metal Feels Colder Than Wood",
+    ):
+        assert prompt.count(reference_title) == 1
+    for retired_title in (
         "Every Time Someone Says Your Name, You Get $1",
         "The Ocean Pulls Back",
         "The Stairs to Heaven",
@@ -94,13 +122,34 @@ def test_prompt_includes_references_once_and_preserves_boundaries_and_user_notes
         "Every Tuesday at Noon, the Floor Turns Into Lava",
         "The Stairs That Catch Thieves",
     ):
-        assert prompt.count(reference_title) == 1
-    assert "creative quality benchmarks" in prompt
-    assert "fiction may invent characters" in prompt.lower()
-    assert "keep its factual explanation accurate" in prompt
+        assert retired_title not in prompt
+    assert "makes interesting ideas come alive through natural spoken narration" in prompt
+    assert "meaningful new question" in prompt
+    assert "When written signs, messages, receipts, or labels matter" in prompt
+    assert "logical consistency, and first-listen comprehension" in prompt
+    assert "Fiction may invent characters and events" in prompt
+    assert "keep its factual explanations accurate" in prompt
     assert "Make the mystery funny" in prompt
     assert "30 through 180 seconds" in prompt
+    assert "Voice speed for the application's spoken-duration estimate: 1.1" in prompt
+    assert "Keep explanations curious and accessible." in prompt
+    assert '"selected_visual_medium": "2D illustrated visuals"' in prompt
+    assert legacy_visual not in prompt
+    assert private_render_rule not in prompt
+    for excluded in ("visual_style_snapshot", "subtitle_style", "image_budget_usd", "voice\": \"am_adam"):
+        assert excluded not in prompt
     assert "{{" not in prompt
+
+
+def test_narration_schema_descriptions_support_first_listen_comprehension():
+    assert "understandable" in ScriptOutput.model_fields["hook"].description
+    narration_description = ScriptOutput.model_fields["narration"].description
+    assert "natural spoken language" in narration_description
+    assert "understandable progression" in narration_description
+    assert "Must begin verbatim with hook" in narration_description
+    narrative_plan_description = CreativeDirectionOutput.model_fields["narrative_plan"].description
+    assert "backstage description" in narrative_plan_description
+    assert "consistent with the narration" in narrative_plan_description
 
 
 def test_one_structured_call_returns_valid_package_and_shared_metadata():

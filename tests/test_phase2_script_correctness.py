@@ -235,7 +235,8 @@ def test_script_template_includes_reference_narrations_as_benchmarks_not_sources
 
 def test_script_schema_description_allows_any_approved_treatment():
     description = ScriptOutput.model_fields["narration"].description
-    assert "coherent narration suited to the approved creative treatment" in description
+    assert "natural spoken language" in description
+    assert "understandable progression" in description
     assert "unfold as one connected story" not in description
 
 

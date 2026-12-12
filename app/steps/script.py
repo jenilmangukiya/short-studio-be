@@ -170,15 +170,14 @@ class ScriptOutput(BaseModel):
     )
     hook: str = Field(
         description=(
-            "Attention-grabbing opening hook or scene-setting cold open (single sentence or short multi-sentence opening), "
-            "creating immediate curiosity, mystery, or atmosphere without filler or meta-clichés"
+            "The narration's natural opening, understandable and engaging in context; the narration must begin verbatim with it. "
+            "Use the opening that best suits the subject, without a required formula."
         )
     )
     narration: str = Field(
         description=(
-            "The full spoken narration text, plain conversational spoken text only, "
-            "scaled to the target word count and duration specified in instructions, "
-            "must begin verbatim with the hook sentence(s) and form coherent narration suited to the approved creative treatment"
+            "The complete narration as natural spoken language, with understandable progression and a meaningful ending suited to the subject. "
+            "Keep it coherent, suitable for text-to-speech, and within the supplied duration guidance. Must begin verbatim with hook."
         )
     )
     claims_to_verify: list[str] = Field(

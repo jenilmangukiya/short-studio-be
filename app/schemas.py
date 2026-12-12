@@ -378,7 +378,12 @@ class CreativeDirectionOutput(BaseModel):
     tone: str
     protagonist_config: ProtagonistConfig
     creative_constraints: list[str] = Field(default_factory=list)
-    narrative_plan: NarrativePlan | None = Field(default=None, description="Detailed narrative storytelling plan")
+    narrative_plan: NarrativePlan | None = Field(
+        default=None,
+        description=(
+            "Brief backstage description of the completed narration's progression and payoff, consistent with the narration."
+        ),
+    )
     recommended_duration_seconds: int = Field(
         default=60,
         ge=30,

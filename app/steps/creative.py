@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, ValidationError
 from app.llm import get_llm
 from app.llm.base import BaseLLM
 from app.schemas import CreativeDirectionOutput
+from app.styles.registry import LEGACY_DEFAULT_PRESET, get_style_by_id
 from app.steps.creative_direction import validate_creative_direction
 from app.steps.duration import MAX_ALLOWED_DURATION_SECONDS, MIN_ALLOWED_DURATION_SECONDS
 from app.steps.script import (
@@ -26,7 +27,7 @@ from app.steps.script import (
 )
 
 PROMPT_FILE_PATH = Path(__file__).resolve().parent.parent / "prompts" / "unified_creative.md"
-STORYTELLING_REFERENCES_PATH = PROMPT_FILE_PATH.with_name("storytelling_references.md")
+STORYTELLING_REFERENCES_PATH = PROMPT_FILE_PATH.with_name("creative_v4_references.md")
 
 
 class CreativeGenerationError(ValueError):
@@ -217,12 +218,56 @@ def _project_context(
     if channel_niche:
         data["channel_niche"] = channel_niche
     if channel_settings:
-        data["channel_settings_descriptive_context"] = channel_settings
-    if visual_style_id:
-        data["visual_style_id"] = visual_style_id
-    if visual_style_snapshot:
-        data["visual_style_snapshot"] = visual_style_snapshot
+        for key in ("storytelling_preferences", "creative_preferences", "narrative_preferences"):
+            if channel_settings.get(key):
+                data["channel_storytelling_preferences"] = channel_settings[key]
+                break
+    medium = _selected_visual_medium(
+        visual_style_id, visual_style_snapshot, channel_settings
+    )
+    if medium:
+        data["selected_visual_medium"] = medium
     return json.dumps(data, ensure_ascii=False, indent=2, default=str)
+
+
+def _selected_visual_medium(
+    visual_style_id: str | None,
+    visual_style_snapshot: dict[str, Any] | None,
+    channel_settings: dict[str, Any] | None,
+) -> str | None:
+    """Expose only a short medium label, never persisted visual-production rules."""
+    category = None
+    if isinstance(visual_style_snapshot, dict):
+        category = visual_style_snapshot.get("category")
+    elif visual_style_snapshot is not None:
+        category = getattr(visual_style_snapshot, "category", None)
+
+    if not category and visual_style_id:
+        try:
+            category = get_style_by_id(visual_style_id).category
+        except KeyError:
+            # Preserve existing style validation in downstream stages; context assembly
+            # must not serialize or reinterpret an invalid production configuration.
+            category = None
+
+    labels = {
+        "illustrated_2d": "2D illustrated visuals",
+        "3d_render": "3D rendered visuals",
+        "photorealistic": "photorealistic visuals",
+        "hybrid": "hybrid visual medium",
+    }
+    if category in labels:
+        return labels[category]
+
+    # Preserve the legacy channel visual fallback without serializing its detailed
+    # instructions. If no such fallback exists, the established default is Clean 3D.
+    has_legacy_visual_context = any(
+        (channel_settings or {}).get(key)
+        for key in ("visual_style", "style_prompt", "visual_direction")
+    )
+    if visual_style_id is None and visual_style_snapshot is None and not has_legacy_visual_context:
+        return labels.get(LEGACY_DEFAULT_PRESET.category)
+    return None
 
 
 def build_creative_prompt(
