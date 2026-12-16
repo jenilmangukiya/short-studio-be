@@ -1,4 +1,4 @@
-"""Single-call creative concept and narration generation service."""
+"""Two-pass Creative generation: narration first, metadata second."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.llm import get_llm
 from app.llm.base import BaseLLM
@@ -28,6 +28,8 @@ from app.steps.script import (
 
 PROMPT_FILE_PATH = Path(__file__).resolve().parent.parent / "prompts" / "unified_creative.md"
 STORYTELLING_REFERENCES_PATH = PROMPT_FILE_PATH.with_name("creative_v4_references.md")
+WRITER_PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "creative_writer_v1.md"
+METADATA_PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "creative_metadata_v1.md"
 
 
 class CreativeGenerationError(ValueError):
@@ -35,9 +37,20 @@ class CreativeGenerationError(ValueError):
 
 
 class CreativeGenerationResponse(BaseModel):
-    """The only data requested from the model; metadata and warnings are local."""
+    """Legacy combined schema retained for compatibility with old responses."""
 
     script: ScriptOutput
+    creative_direction: CreativeDirectionOutput
+
+
+class CreativeMetadataResponse(BaseModel):
+    """Metadata for completed narration. The schema cannot return narration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str
+    hook: str
+    claims_to_verify: list[str] = Field(default_factory=list)
     creative_direction: CreativeDirectionOutput
 
 
@@ -336,73 +349,102 @@ def _validate_hook_consistency(script: ScriptOutput) -> None:
         raise CreativeGenerationError("Narration must begin with the complete hook.")
 
 
-def generate_creative_package(
-    *,
-    topic: str,
-    description: str | None = None,
-    channel_name: str | None = None,
-    channel_niche: str | None = None,
-    channel_settings: dict[str, Any] | None = None,
-    visual_style_id: str | None = None,
-    visual_style_snapshot: dict[str, Any] | None = None,
-    duration_mode: str = "auto",
-    target_duration: int | None = None,
-    previous_package: dict[str, Any] | None = None,
-    revision_instruction: str | None = None,
-    llm: BaseLLM | None = None,
-) -> CreativePackage:
-    """Make one structured generation call and return one validated package.
+def build_writer_prompt(*, topic: str, description: str | None = None,
+                        channel_name: str | None = None, channel_niche: str | None = None,
+                        channel_settings: dict[str, Any] | None = None,
+                        visual_style_id: str | None = None,
+                        visual_style_snapshot: dict[str, Any] | None = None,
+                        duration_mode: str = "auto", target_duration: int | None = None,
+                        voice_speed: float = 1.0,
+                        previous_narration: str | None = None,
+                        revision_instruction: str | None = None) -> tuple[str, str]:
+    """Load the standalone Writer prompt with the same allowlisted project context."""
+    if not WRITER_PROMPT_PATH.exists():
+        raise FileNotFoundError(f"Creative Writer prompt not found: {WRITER_PROMPT_PATH}")
+    template = WRITER_PROMPT_PATH.read_text(encoding="utf-8")
+    if duration_mode == "auto":
+        if target_duration is not None:
+            raise CreativeGenerationError("Automatic duration cannot include a manual target.")
+        duration = ("Natural length for a complete narration. Existing duration validation requires an estimated "
+                    f"spoken duration from 30 through 180 seconds. Voice speed: {voice_speed:g}.")
+    elif duration_mode == "manual":
+        if target_duration is None or not MIN_ALLOWED_DURATION_SECONDS <= int(target_duration) <= MAX_ALLOWED_DURATION_SECONDS:
+            raise CreativeGenerationError("Manual duration must be between 30 and 180 seconds.")
+        duration = (f"Shape narration for the manual target of {int(target_duration)} seconds, using existing "
+                    f"duration validation tolerance. Voice speed: {voice_speed:g}.")
+    else:
+        raise CreativeGenerationError("duration_mode must be 'auto' or 'manual'.")
+    context = _project_context(topic, description, channel_name, channel_niche, channel_settings,
+                              visual_style_id, visual_style_snapshot)
+    resolved = template.replace("{{PROJECT_CONTEXT}}", context).replace("{{DURATION_GUIDANCE}}", duration)
+    if previous_narration:
+        resolved += "\n\n## Previous narration to revise\n" + previous_narration
+    if revision_instruction and revision_instruction.strip():
+        resolved += "\n\n## User revision request\n" + revision_instruction.strip()
+    if "{{" in resolved:
+        raise CreativeGenerationError("Creative Writer prompt contains unresolved placeholders.")
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:8]
+    return resolved, f"writer-v1:{digest}"
 
-    When no LLM is injected, this uses the existing Script task routing so its
-    configured provider/model remain effective until the unified stage is wired
-    into runtime task routing.
-    """
+
+def build_metadata_prompt(*, topic: str, narration: str,
+                          description: str | None = None, channel_name: str | None = None,
+                          channel_niche: str | None = None,
+                          channel_settings: dict[str, Any] | None = None,
+                          visual_style_id: str | None = None,
+                          visual_style_snapshot: dict[str, Any] | None = None,
+                          previous_package: dict[str, Any] | None = None,
+                          revision_instruction: str | None = None) -> str:
+    """Build metadata-only request grounded in the finished Writer narration."""
+    if not METADATA_PROMPT_PATH.exists():
+        raise FileNotFoundError(f"Creative metadata prompt not found: {METADATA_PROMPT_PATH}")
+    rules = METADATA_PROMPT_PATH.read_text(encoding="utf-8")
+    context = _project_context(topic, description, channel_name, channel_niche, channel_settings,
+                              visual_style_id, visual_style_snapshot)
+    prompt = (f"{rules}\n\n## Project Context\n{context}\n\n## Finished Narration (immutable)\n"
+              f"{narration}\n\nReturn only title, hook, claims_to_verify, and creative_direction. "
+              "Do not return or rewrite the full narration. Copy its opening verbatim as the hook; that hook is the only narration excerpt to include.")
+    if previous_package:
+        prompt += "\n\n## Previous Package Context\n" + json.dumps(previous_package, ensure_ascii=False, indent=2)
+    if revision_instruction and revision_instruction.strip():
+        prompt += "\n\n## User Revision Request\n" + revision_instruction.strip()
+    return prompt
+
+
+def generate_creative_package(
+    *, topic: str, description: str | None = None, channel_name: str | None = None,
+    channel_niche: str | None = None, channel_settings: dict[str, Any] | None = None,
+    visual_style_id: str | None = None, visual_style_snapshot: dict[str, Any] | None = None,
+    duration_mode: str = "auto", target_duration: int | None = None,
+    previous_package: dict[str, Any] | None = None,
+    revision_instruction: str | None = None, llm: BaseLLM | None = None,
+) -> CreativePackage:
+    """Generate and validate narration before requesting metadata for that narration."""
     clean_topic = (topic or "").strip()
     if not clean_topic:
         raise CreativeGenerationError("A topic is required for creative generation.")
     speed = _voice_speed(channel_settings)
-    template, prompt_version = load_creative_prompt_template()
-    prompt = build_creative_prompt(
-        template,
-        topic=clean_topic,
-        description=description,
-        channel_name=channel_name,
-        channel_niche=channel_niche,
-        channel_settings=channel_settings,
-        visual_style_id=visual_style_id,
-        visual_style_snapshot=visual_style_snapshot,
-        duration_mode=duration_mode,
-        target_duration=target_duration,
-        voice_speed=speed,
-        previous_package=previous_package,
+    writer_prompt, writer_version = build_writer_prompt(
+        topic=clean_topic, description=description, channel_name=channel_name,
+        channel_niche=channel_niche, channel_settings=channel_settings,
+        visual_style_id=visual_style_id, visual_style_snapshot=visual_style_snapshot,
+        duration_mode=duration_mode, target_duration=target_duration, voice_speed=speed,
+        previous_narration=(previous_package or {}).get("script", {}).get("narration"),
         revision_instruction=revision_instruction,
     )
-
     active_llm = llm or get_llm(task="script")
-    result = active_llm.generate_structured_once(
-        prompt=prompt,
-        response_model=CreativeGenerationResponse,
-        task="creative",
-    )
-    try:
-        generated = CreativeGenerationResponse.model_validate(result.output)
-    except ValidationError as exc:
-        raise CreativeGenerationError(f"Unified creative response is invalid: {exc}") from exc
+    writer_result = active_llm.generate(prompt=writer_prompt, task="script")
+    if not isinstance(writer_result.output, str) or not writer_result.output.strip():
+        raise CreativeGenerationError("Writer returned empty or non-text narration.")
+    narration = writer_result.output
 
-    _validate_hook_consistency(generated.script)
-    estimated_seconds = estimate_spoken_duration_seconds(generated.script.narration, voice_speed=speed)
+    estimated_seconds = estimate_spoken_duration_seconds(narration, voice_speed=speed)
     if duration_mode == "auto":
         if not MIN_ALLOWED_DURATION_SECONDS <= estimated_seconds <= MAX_ALLOWED_DURATION_SECONDS:
             raise CreativeGenerationError(
                 f"Estimated narration duration {estimated_seconds:.1f}s is outside the supported 30–180 second range."
             )
         resolved_duration = int(round(estimated_seconds))
-        generated.creative_direction.recommended_duration_seconds = resolved_duration
-        generated.creative_direction.resolved_target_duration = resolved_duration
-        generated.creative_direction.duration_rationale = (
-            f"Resolved from the completed narration using the application spoken-duration estimator "
-            f"at voice speed {speed:g} ({estimated_seconds:.1f} seconds)."
-        )
         target_duration_range = None
         target_word_range = calculate_target_word_count_range(
             (MIN_ALLOWED_DURATION_SECONDS, MAX_ALLOWED_DURATION_SECONDS), speaking_speed=speed
@@ -410,69 +452,102 @@ def generate_creative_package(
     else:
         assert target_duration is not None
         resolved_duration = int(target_duration)
-        generated.creative_direction.resolved_target_duration = resolved_duration
         target_duration_range = resolve_requested_duration(explicit_duration=resolved_duration)
-        target_word_range = calculate_target_word_count_range(
-            target_duration_range, speaking_speed=speed
-        )
+        target_word_range = calculate_target_word_count_range(target_duration_range, speaking_speed=speed)
 
-    warnings = validate_script_soft_checks(
-        generated.script,
-        target_duration=target_duration_range,
-        target_word_range=target_word_range,
-        voice_speed=speed,
-    )
-    if not normalize_for_comparison(generated.script.narration).startswith(
-        normalize_for_comparison(generated.script.hook).rstrip(".!? ")
-    ):
-        raise CreativeGenerationError("Narration must begin with the complete hook.")
-
+    provisional = ScriptOutput(title=clean_topic, hook="", narration=narration, claims_to_verify=[])
     hard_failures = check_objective_technical_failures(
-        generated.script,
-        target_word_range=target_word_range,
-        target_duration_range=target_duration_range,
-        voice_speed=speed,
+        provisional, target_word_range=target_word_range,
+        target_duration_range=target_duration_range, voice_speed=speed,
     )
     if hard_failures:
-        raise CreativeGenerationError("Generated narration failed technical validation: " + "; ".join(hard_failures))
+        raise CreativeGenerationError("Writer narration failed technical validation: " + "; ".join(hard_failures))
 
-    warnings.extend(validate_creative_direction(generated.creative_direction, topic=clean_topic))
-    if not generated.creative_direction.storytelling_angle.strip():
+    metadata_version = hashlib.sha256(METADATA_PROMPT_PATH.read_bytes()).hexdigest()[:8]
+    metadata_prompt = build_metadata_prompt(
+        topic=clean_topic, narration=narration, description=description,
+        channel_name=channel_name, channel_niche=channel_niche, channel_settings=channel_settings,
+        visual_style_id=visual_style_id, visual_style_snapshot=visual_style_snapshot,
+    )
+    # Do not catch/relabel provider failures here: worker classification controls retry policy.
+    # A retryable failure restarts this handler and may repeat the already completed Writer call.
+    metadata_result = active_llm.generate_structured_once(
+        prompt=metadata_prompt, response_model=CreativeMetadataResponse, task="creative_direction"
+    )
+    try:
+        metadata = CreativeMetadataResponse.model_validate(metadata_result.output)
+    except ValidationError as exc:
+        raise CreativeGenerationError(f"Creative metadata response is invalid: {exc}") from exc
+
+    script = ScriptOutput(
+        title=metadata.title, hook=metadata.hook, narration=narration,
+        claims_to_verify=metadata.claims_to_verify,
+    )
+    direction = metadata.creative_direction
+    _validate_hook_consistency(script)
+    direction.resolved_target_duration = resolved_duration
+    if duration_mode == "auto":
+        direction.recommended_duration_seconds = resolved_duration
+        direction.duration_rationale = (
+            f"Resolved from the completed narration using the application spoken-duration estimator "
+            f"at voice speed {speed:g} ({estimated_seconds:.1f} seconds)."
+        )
+    warnings = validate_script_soft_checks(
+        script, target_duration=target_duration_range,
+        target_word_range=target_word_range, voice_speed=speed,
+    )
+    hard_failures = check_objective_technical_failures(
+        script, target_word_range=target_word_range,
+        target_duration_range=target_duration_range, voice_speed=speed,
+    )
+    if hard_failures:
+        raise CreativeGenerationError("Writer narration failed technical validation: " + "; ".join(hard_failures))
+    warnings.extend(validate_creative_direction(direction, topic=clean_topic))
+    if not direction.storytelling_angle.strip():
         warnings.append("Creative Direction has no storytelling angle for the completed narration.")
-    if not generated.creative_direction.tone.strip():
+    if not direction.tone.strip():
         warnings.append("Creative Direction has no tone for the completed narration.")
 
     try:
-        package_script = ScriptOutput.model_validate(generated.script)
-        package_direction = CreativeDirectionOutput.model_validate(generated.creative_direction)
+        package_script = ScriptOutput.model_validate(script)
+        package_direction = CreativeDirectionOutput.model_validate(direction)
+        # Round-trip through the actual package schema before this handler can publish it.
+        package = CreativePackage(
+            script=package_script, creative_direction=package_direction, warnings=warnings,
+            meta={},
+        )
     except ValidationError as exc:
         raise CreativeGenerationError(f"Generated creative package is invalid: {exc}") from exc
 
+    writer_provider = getattr(active_llm, "provider_name", writer_result.provider)
+    writer_model = getattr(active_llm, "model", writer_result.model)
     meta = {
-        "generation_id": str(uuid4()),
-        "task": "creative",
-        "provider": getattr(active_llm, "provider_name", result.provider),
-        "model": getattr(active_llm, "model", result.model),
+        "generation_id": str(uuid4()), "task": "creative",
+        "provider": writer_provider, "model": writer_model,
         "reasoning_effort": getattr(active_llm, "reasoning_effort", None)
         or getattr(active_llm, "thinking_level", None),
-        "prompt_version": prompt_version,
-        "input_tokens": result.input_tokens,
-        "output_tokens": result.output_tokens,
-        "reasoning_tokens": result.thinking_tokens,
-        "latency_seconds": round(result.latency_seconds, 4),
-        "attempts": 1,
+        "prompt_version": f"{writer_version}+creative-metadata-v1:{metadata_version}",
+        "writer_prompt_version": writer_version,
+        "input_tokens": (writer_result.input_tokens or 0) + (metadata_result.input_tokens or 0),
+        "output_tokens": (writer_result.output_tokens or 0) + (metadata_result.output_tokens or 0),
+        "reasoning_tokens": (writer_result.thinking_tokens or 0) + (metadata_result.thinking_tokens or 0),
+        "latency_seconds": round(writer_result.latency_seconds + metadata_result.latency_seconds, 4),
+        "writer_input_tokens": writer_result.input_tokens,
+        "writer_output_tokens": writer_result.output_tokens,
+        "writer_reasoning_tokens": writer_result.thinking_tokens,
+        "writer_latency_seconds": round(writer_result.latency_seconds, 4),
+        "metadata_input_tokens": metadata_result.input_tokens,
+        "metadata_output_tokens": metadata_result.output_tokens,
+        "metadata_reasoning_tokens": metadata_result.thinking_tokens,
+        "metadata_latency_seconds": round(metadata_result.latency_seconds, 4),
+        "attempts": 2, "writer_attempts": 1, "metadata_attempts": 1,
         "duration_mode": duration_mode,
         "revision": bool(previous_package or revision_instruction),
         "target_duration_seconds": int(target_duration) if duration_mode == "manual" else None,
         "estimated_duration_seconds": estimated_seconds,
-        "resolved_duration_seconds": resolved_duration,
-        "voice_speed": speed,
+        "resolved_duration_seconds": resolved_duration, "voice_speed": speed,
         "validation_status": "passed_with_warnings" if warnings else "passed",
         "revision_instruction": revision_instruction,
     }
-    return CreativePackage(
-        script=package_script,
-        creative_direction=package_direction,
-        warnings=warnings,
-        meta=meta,
-    )
+    package.meta = meta
+    return CreativePackage.model_validate(package.model_dump(mode="python"))

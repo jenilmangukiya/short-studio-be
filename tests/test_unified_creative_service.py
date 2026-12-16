@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from app.llm.base import BaseLLM
 from app.llm.exceptions import LLMValidationError
+from app.llm.openai import OpenAILLM
 from app.schemas import CreativeDirectionOutput, ProtagonistConfig
 from app.steps.creative import (
     CreativeGenerationError,
     CreativeGenerationResponse,
+    CreativeMetadataResponse,
     CreativePackage,
     build_creative_prompt,
     generate_creative_package,
+    creative_components_from_steps,
+    project_pipeline_outputs,
     load_creative_prompt_template,
 )
 from app.steps.duration import MAX_ALLOWED_DURATION_SECONDS, MIN_ALLOWED_DURATION_SECONDS
@@ -55,19 +61,33 @@ class CountingLLM(BaseLLM):
         super().__init__(model="test-model", max_output_tokens=2048)
         self.response = response
         self.calls = 0
+        self.text_calls = 0
+        self.metadata_calls = 0
         self.last_prompt = ""
+        self.fail_metadata = False
 
     @property
     def provider_name(self) -> str:
         return "mock"
 
-    def _execute_text(self, prompt, system_prompt):  # pragma: no cover - not used
-        raise AssertionError("unified creative service must use structured output")
+    def _execute_text(self, prompt, system_prompt):
+        self.calls += 1
+        self.text_calls += 1
+        self.writer_prompt = prompt
+        return self.response.script.narration, 111, 222, 9, "stop"
 
     def _execute_structured(self, prompt, response_model, system_prompt):
         self.calls += 1
+        self.metadata_calls += 1
         self.last_prompt = prompt
-        return self.response, 123, 456, 78, "stop"
+        if self.fail_metadata:
+            raise RuntimeError("metadata call failed")
+        return CreativeMetadataResponse(
+            title=self.response.script.title,
+            hook=self.response.script.hook,
+            claims_to_verify=self.response.script.claims_to_verify,
+            creative_direction=self.response.creative_direction,
+        ), 123, 456, 78, "stop"
 
 
 def _llm(word_count: int = 145, recommended: int = 60, hook: str = "The silver door opened at noon.") -> CountingLLM:
@@ -152,27 +172,31 @@ def test_narration_schema_descriptions_support_first_listen_comprehension():
     assert "consistent with the narration" in narrative_plan_description
 
 
-def test_one_structured_call_returns_valid_package_and_shared_metadata():
+def test_two_pass_generation_returns_verbatim_narration_and_shared_metadata():
     llm = _llm()
+    llm.response.script.narration += "\n"
     package = generate_creative_package(
         topic="The silver door",
         description="An original fictional mystery.",
         llm=llm,
     )
-    assert llm.calls == 1
+    assert llm.calls == 2
+    assert llm.text_calls == 1 and llm.metadata_calls == 1
     assert isinstance(package, CreativePackage)
     assert isinstance(package.script, ScriptOutput)
     assert isinstance(package.creative_direction, CreativeDirectionOutput)
     assert package.script.narration.startswith(package.script.hook)
-    assert package.meta["attempts"] == 1
+    assert package.script.narration == llm.response.script.narration
+    assert package.meta["attempts"] == 2
     assert package.meta["provider"] == "mock"
     assert package.meta["model"] == "test-model"
-    assert package.meta["input_tokens"] == 123
-    assert package.meta["output_tokens"] == 456
-    assert package.meta["reasoning_tokens"] == 78
-    assert package.meta["estimated_duration_seconds"] == estimate_spoken_duration_seconds(
-        package.script.narration
-    )
+    assert package.meta["input_tokens"] == 234
+    assert package.meta["output_tokens"] == 678
+    assert package.meta["reasoning_tokens"] == 87
+    assert package.meta["writer_reasoning_tokens"] == 9
+    assert package.meta["writer_input_tokens"] == 111
+    assert package.meta["metadata_input_tokens"] == 123
+    assert package.meta["estimated_duration_seconds"] == estimate_spoken_duration_seconds(package.script.narration)
     assert package.meta["resolved_duration_seconds"] == package.creative_direction.resolved_target_duration
     assert package.meta["validation_status"] == "passed"
 
@@ -193,7 +217,7 @@ def test_automatic_duration_rejects_narration_outside_supported_bounds(word_coun
     llm = _llm(word_count=word_count)
     with pytest.raises(CreativeGenerationError, match="outside the supported 30–180"):
         generate_creative_package(topic="A story", llm=llm)
-    assert llm.calls == 1
+    assert llm.text_calls == 1 and llm.metadata_calls == 0
 
 
 def test_manual_duration_is_authoritative_and_retains_existing_tolerance():
@@ -208,7 +232,7 @@ def test_manual_duration_is_authoritative_and_retains_existing_tolerance():
     assert package.meta["target_duration_seconds"] == 60
     assert package.meta["estimated_duration_seconds"] != 60
     assert package.meta["resolved_duration_seconds"] == 60
-    assert llm.calls == 1
+    assert llm.calls == 2
 
 
 def test_manual_duration_rejects_invalid_target_before_call():
@@ -220,22 +244,112 @@ def test_manual_duration_rejects_invalid_target_before_call():
 
 def test_hook_mismatch_fails_without_retry_or_second_generation():
     llm = _llm(hook="A completely different opening.")
-    llm.response.script.narration = "The silver door opened at noon. The town gathered."
+    llm.response.script.hook = "The narration does not begin this way."
     with pytest.raises(CreativeGenerationError, match="begin with the complete hook"):
         generate_creative_package(topic="A story", llm=llm)
-    assert llm.calls == 1
+    assert llm.text_calls == 1 and llm.metadata_calls == 1
 
 
-def test_structured_validation_failure_does_not_trigger_schema_retry():
+def test_metadata_failure_stops_without_package_and_exposes_retry_repeats_writer_cost():
+    llm = _llm()
+    llm.fail_metadata = True
+    with pytest.raises(RuntimeError, match="metadata call failed"):
+        generate_creative_package(topic="A story", llm=llm)
+    # The stage returns no package; a normal queue retry re-enters it and reruns Writer.
+    assert llm.text_calls == 1
+    assert llm.metadata_calls == 1
+
+
+def test_retry_after_metadata_failure_repeats_writer_request_and_cost():
+    llm = _llm()
+    llm.fail_metadata = True
+    with pytest.raises(RuntimeError):
+        generate_creative_package(topic="A story", llm=llm)
+    llm.fail_metadata = False
+    package = generate_creative_package(topic="A story", llm=llm)
+    assert package.script.narration == llm.response.script.narration
+    assert llm.text_calls == 2
+    assert llm.metadata_calls == 2
+
+
+def test_invalid_metadata_schema_fails_without_correction_call():
     class InvalidCountingLLM(CountingLLM):
         def _execute_structured(self, prompt, response_model, system_prompt):
             self.calls += 1
-            return {"script": {"title": "missing required fields"}}, 10, 5, None, "stop"
+            self.metadata_calls += 1
+            return {"title": "missing required fields"}, 10, 5, None, "stop"
 
     llm = InvalidCountingLLM(_llm().response)
     with pytest.raises(LLMValidationError, match="failed validation"):
         generate_creative_package(topic="A story", llm=llm)
-    assert llm.calls == 1
+    assert llm.text_calls == 1 and llm.metadata_calls == 1
+
+
+def test_metadata_schema_rejects_attempt_to_return_or_rewrite_narration():
+    class NarrationReturningLLM(CountingLLM):
+        def _execute_structured(self, prompt, response_model, system_prompt):
+            self.calls += 1
+            self.metadata_calls += 1
+            return {
+                "title": "Title", "hook": "The silver door opened at noon.",
+                "claims_to_verify": [], "creative_direction": _direction().model_dump(),
+                "narration": "rewritten text",
+            }, 10, 5, None, "stop"
+
+    llm = NarrationReturningLLM(_llm().response)
+    with pytest.raises(LLMValidationError, match="extra_forbidden"):
+        generate_creative_package(topic="A story", llm=llm)
+    assert llm.text_calls == 1 and llm.metadata_calls == 1
+
+
+def test_openai_adapter_sends_strict_metadata_schema_without_narration_field():
+    import httpx
+    from openai import OpenAI
+
+    response_content = json.dumps({
+        "title": "The Silver Door",
+        "hook": "The silver door opened at noon.",
+        "claims_to_verify": [],
+        "creative_direction": _direction().model_dump(mode="json"),
+    })
+    captured = {}
+
+    def handle(request):
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={
+            "id": "chatcmpl-test", "object": "chat.completion", "created": 1,
+            "model": "test-model",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                "role": "assistant", "content": response_content,
+            }}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 34, "total_tokens": 46},
+        }, request=request)
+
+    transport = httpx.MockTransport(handle)
+    client = OpenAI(
+        api_key="unit-test-only", base_url="https://api.openai.com/v1",
+        http_client=httpx.Client(transport=transport), max_retries=0,
+    )
+    llm = OpenAILLM("test-model", api_key="unit-test-only", max_output_tokens=2048)
+    llm._client = client
+    try:
+        result = llm.generate_structured_once(
+            prompt="metadata-only test prompt", response_model=CreativeMetadataResponse,
+            task="creative_direction",
+        )
+    finally:
+        client.close()
+
+    body = captured["body"]
+    response_format = body["response_format"]
+    schema = response_format["json_schema"]["schema"]
+    assert response_format["type"] == "json_schema"
+    assert response_format["json_schema"]["strict"] is True
+    assert "narration" not in schema["properties"]
+    assert "title" in schema["required"] and "hook" in schema["required"]
+    assert body["messages"][-1]["content"] == "metadata-only test prompt"
+    assert result.output.title == "The Silver Door"
+    assert result.input_tokens == 12 and result.output_tokens == 34
 
 
 def test_package_projects_unchanged_downstream_script_and_direction_shapes():
@@ -264,3 +378,42 @@ def test_package_projects_unchanged_downstream_script_and_direction_shapes():
     assert direction_data["protagonist_config"]["human_presence"] == "single"
     assert projected["script"]["meta"] == package.meta
     assert projected["creative_direction"]["meta"] == package.meta
+
+
+@pytest.mark.parametrize("topic,description", [
+    ("A fictional town where nobody can sleep", "Reveal an earned cause and resolution."),
+    ("Why metal feels colder than wood", "Explain the real mechanism and distinguish uncertainty."),
+])
+def test_writer_prompt_adapts_fiction_and_factual_topics(topic, description):
+    llm = _llm()
+    generate_creative_package(topic=topic, description=description, llm=llm)
+    assert "Fiction" in llm.writer_prompt
+    assert "Factual and educational" in llm.writer_prompt
+    assert topic in llm.writer_prompt
+    assert description in llm.writer_prompt
+
+
+def test_metadata_prompt_contains_finished_narration_and_forbids_rewriting():
+    llm = _llm()
+    package = generate_creative_package(topic="A story", llm=llm)
+    assert package.script.narration == llm.response.script.narration
+    assert package.script.narration in llm.last_prompt
+    assert "Do not return or rewrite the full narration" in llm.last_prompt
+    assert "hook must copy the narration's opening verbatim" in llm.last_prompt
+    assert "hook is the only narration excerpt to include" in llm.last_prompt
+    assert "Do not return, quote, edit, or rewrite the narration" not in llm.last_prompt
+    assert "narration" not in CreativeMetadataResponse.model_fields
+
+
+def test_legacy_eight_stage_script_and_direction_rows_remain_readable():
+    script = _script(145).model_dump()
+    direction = _direction().model_dump()
+    steps = [
+        SimpleNamespace(name="script", output={"script": script}),
+        SimpleNamespace(name="creative_direction", output={"creative_direction": direction}),
+    ]
+    legacy_script, legacy_direction = creative_components_from_steps(steps)
+    assert legacy_script == script
+    assert legacy_direction == direction
+    outputs = {"script": {"legacy": True}, "creative_direction": {"legacy": True}}
+    assert project_pipeline_outputs(outputs) == outputs
