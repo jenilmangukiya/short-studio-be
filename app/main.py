@@ -5,7 +5,7 @@ from fastapi import FastAPI
 
 from . import models  # noqa: F401  (register tables)
 from .config import settings
-from .routers import audio, auth, channels, styles, videos
+from .routers import audio, auth, channels, styles, videos, story_to_speech
 
 
 @asynccontextmanager
@@ -19,6 +19,7 @@ app.include_router(audio.router)
 app.include_router(auth.router)
 app.include_router(channels.router)
 app.include_router(styles.router)
+app.include_router(story_to_speech.router)
 app.include_router(videos.router)
 
 
