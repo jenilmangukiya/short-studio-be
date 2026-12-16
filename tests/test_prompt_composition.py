@@ -98,6 +98,126 @@ def test_adaptive_visual_style_preserves_studio_for_abstract_scene():
     assert "Clean 3D render" in adapted
 
 
+def test_connected_prompt_includes_primary_and_secondary_character_identity_once():
+    bible = {
+        "art_direction": {"style_family": "illustrated", "visual_genre": "graphic_novel"},
+        "entities": {
+            "characters": [
+                {
+                    "id": "rosa",
+                    "name": "Rosa",
+                    "role": "mother",
+                    "visual_anchor": "Adult woman in her thirties with dark hair in a low bun.",
+                    "apparel_anchor": "Deep brown coat over a cream top.",
+                    "forbidden_mutations": ["Keep her dark low bun", "Do not add glasses"],
+                },
+                {
+                    "id": "ben",
+                    "name": "Ben",
+                    "role": "young son",
+                    "visual_anchor": "Small young boy with short dark hair and childlike limbs.",
+                    "apparel_anchor": "Warm yellow coat and charcoal trousers.",
+                    "forbidden_mutations": ["Do not age him into a teenager or adult"],
+                },
+            ],
+        },
+    }
+    beat = {
+        "visual_description": "Rosa walks with Ben beside her.",
+        "character_state": {"pose_description": "Walking", "action_in_progress": "Leaving town"},
+        "entity_bindings": {
+            "character_id": "rosa",
+            "secondary_character_ids": ["ben", "ben", "missing-character"],
+        },
+    }
+
+    prompt = compose_final_prompt(beat, video_bible=bible, preset="stylized_2d_narrative")
+
+    assert prompt.count("Rosa (mother)") == 1
+    assert prompt.count("Ben (young son)") == 1
+    assert "dark hair in a low bun" in prompt
+    assert "Deep brown coat over a cream top" in prompt
+    assert "short dark hair and childlike limbs" in prompt
+    assert "Warm yellow coat and charcoal trousers" in prompt
+    assert "Rosa: Keep her dark low bun" in prompt
+    assert "Rosa: Do not add glasses" in prompt
+    assert "Ben: Do not age him into a teenager or adult" in prompt
+    assert "Character state: pose: Walking, action: Leaving town" in prompt
+    assert "missing-character" not in prompt
+
+
+def test_connected_prompt_tolerates_missing_secondary_character_records():
+    bible = {
+        "entities": {
+            "characters": [
+                {"id": "known", "name": "Known", "role": "", "visual_anchor": "Recognizable red cap."}
+            ]
+        }
+    }
+    beat = {
+        "visual_description": "Known stands beside an older friend.",
+        "entity_bindings": {
+            "character_id": "known",
+            "secondary_character_ids": ["absent", "known", "absent"],
+        },
+    }
+
+    prompt = compose_final_prompt(beat, video_bible=bible)
+
+    assert prompt.count("Subject: Known") == 1
+    assert "Recognizable red cap." in prompt
+    assert "Subject: absent" not in prompt
+
+
+def test_connected_prompt_omits_unavailable_primary_record_but_keeps_known_secondary():
+    bible = {
+        "entities": {
+            "characters": [
+                {
+                    "id": "secondary",
+                    "name": "Secondary",
+                    "role": "friend",
+                    "visual_anchor": "Blue scarf.",
+                    "apparel_anchor": "Green jacket.",
+                }
+            ]
+        }
+    }
+    beat = {
+        "entity_bindings": {"character_id": "removed", "secondary_character_ids": ["secondary"]}
+    }
+
+    prompt = compose_final_prompt(beat, video_bible=bible, preset="stylized_2d_narrative")
+
+    assert "Secondary" in prompt
+    assert "Blue scarf." in prompt
+    assert "Green jacket." in prompt
+    assert "removed" not in prompt
+
+
+def test_style_aware_prompt_preserves_partial_legacy_character_fields():
+    bible = {
+        "entities": {
+            "characters": [
+                {
+                    "id": "legacy",
+                    "name": "Legacy character",
+                    "visual_summary": "Older saved appearance with a blue scarf.",
+                }
+            ]
+        }
+    }
+
+    prompt = compose_final_prompt(
+        {"entity_bindings": {"character_id": "legacy"}},
+        video_bible=bible,
+        preset="stylized_2d_narrative",
+    )
+
+    assert "Older saved appearance with a blue scarf." in prompt
+    assert "Wearing ." not in prompt
+
+
 def test_environment_anchor_used_when_scene_environment_is_empty():
     """Verify that environment_anchor provides fallback background context."""
     scene = {

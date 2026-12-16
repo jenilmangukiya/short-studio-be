@@ -786,6 +786,57 @@ def _resolve_preset(
     )
 
 
+def _format_bound_character_identity_rules(
+    character_ids: list[str],
+    characters_by_id: dict[str, Any],
+    extract: Any,
+) -> list[str]:
+    """Return identity constraints for each distinct, known bound character."""
+    rules: list[str] = []
+    seen: set[str] = set()
+    for character_id in character_ids:
+        character = characters_by_id.get(character_id)
+        if character is None:
+            continue
+        name = str(extract(character, "name", "") or "").strip() or character_id
+        raw_mutations = extract(character, "forbidden_mutations", []) or []
+        if isinstance(raw_mutations, (str, bytes)):
+            raw_mutations = [raw_mutations]
+        for mutation in raw_mutations:
+            text = str(mutation or "").strip()
+            key = f"{character_id}:{text.casefold()}"
+            if text and key not in seen:
+                rules.append(f"{name}: {text}")
+                seen.add(key)
+    return rules
+
+
+def _adapt_character_prompt_description(character: Any, preset: VisualStylePreset, extract: Any) -> str:
+    """Adapt complete Bible records; retain useful legacy fields on partial records."""
+    visual = str(
+        extract(character, "visual_anchor", "")
+        or extract(character, "visual_summary", "")
+        or ""
+    ).strip()
+    apparel = str(
+        extract(character, "apparel_anchor", "")
+        or extract(character, "clothing_and_style", "")
+        or ""
+    ).strip()
+    if visual and apparel:
+        return adapt_character(character, preset).adapted_description
+
+    name = str(extract(character, "name", "") or "").strip() or "Character"
+    role = str(extract(character, "role", "") or "").strip()
+    label = f"{name} ({role})" if role and role.casefold() not in name.casefold() else name
+    parts = [f"Subject: {label}"]
+    if visual:
+        parts.append(visual)
+    if apparel:
+        parts.append(f"Wearing {apparel}")
+    return ", ".join(parts)
+
+
 def _compose_connected_final_prompt(
     scene: Any,
     video_bible: dict[str, Any] | Any,
@@ -866,8 +917,21 @@ def _compose_connected_final_prompt(
     if hasattr(protagonist_cfg, "model_dump"):
         protagonist_cfg = protagonist_cfg.model_dump()
     expected_presence = str(protagonist_cfg.get("human_presence", "")).lower()
-    if expected_presence == "none" or not chars_by_id:
+    characters_allowed = expected_presence != "none" and bool(chars_by_id)
+    if not characters_allowed:
         char_id = None
+
+    # Old beats may omit secondary bindings or point to entities absent from an
+    # older Video Bible. Preserve primary-first ordering and ignore stale IDs.
+    bound_character_ids: list[str] = []
+    if characters_allowed:
+        raw_secondary_ids = bindings.get("secondary_character_ids") or []
+        if isinstance(raw_secondary_ids, (str, bytes)):
+            raw_secondary_ids = [raw_secondary_ids]
+        for raw_id in ([char_id] if char_id else []) + list(raw_secondary_ids):
+            normalized_id = str(raw_id or "").strip()
+            if normalized_id in chars_by_id and normalized_id not in bound_character_ids:
+                bound_character_ids.append(normalized_id)
 
     # 3. Extract camera direction
     camera_data = _extract(scene, "camera")
@@ -923,13 +987,12 @@ def _compose_connected_final_prompt(
             art_parts.append(f"Lighting: {lighting_rule}")
         spec_segments.append(_clean_segment(". ".join(art_parts)))
 
-        # Segment 2: Bound Character (adapted via adapt_character)
-        if char_id and char_id in chars_by_id:
-            c_entry = chars_by_id[char_id]
-            adapted_c = adapt_character(c_entry, resolved_preset)
-            char_desc = adapted_c.adapted_description
+        # Segment 2: All bound characters, with a fallback for partial legacy records.
+        for bound_char_id in bound_character_ids:
+            c_entry = chars_by_id[bound_char_id]
+            char_desc = _adapt_character_prompt_description(c_entry, resolved_preset, _extract)
 
-            if char_state:
+            if bound_char_id == char_id and char_state:
                 pose = _extract(char_state, "pose_description")
                 expr = _extract(char_state, "expression_description")
                 action = _extract(char_state, "action_in_progress")
@@ -943,6 +1006,10 @@ def _compose_connected_final_prompt(
                 if state_bits:
                     char_desc += f". Character state: {', '.join(state_bits)}"
             spec_segments.append(_clean_segment(char_desc))
+
+        identity_rules = _format_bound_character_identity_rules(bound_character_ids, chars_by_id, _extract)
+        if identity_rules:
+            spec_segments.append(_clean_segment(f"Character identity constraints: {'; '.join(identity_rules)}"))
 
         # Segment 3: Bound Concept Presentation OR Bound Environment (adapted via adapt_concept / adapt_environment)
         presentation_mode = determine_concept_presentation_mode(scene, bool(concept_id and concept_id in concepts_by_id))
@@ -1073,17 +1140,6 @@ def _compose_connected_final_prompt(
                 neg_anchors.append(clean_wc)
                 existing_norms.add(norm_wc)
 
-        # Character forbidden mutations (strictly character-specific: applied ONLY when this character is bound)
-        if char_id and char_id in chars_by_id:
-            c_entry = chars_by_id[char_id]
-            c_mutations = _extract(c_entry, "forbidden_mutations") or []
-            for mut in c_mutations:
-                m_str = str(mut).strip()
-                norm_m = _normalize_negative_constraint(m_str)
-                if m_str and norm_m and not any(norm_m == en or norm_m in en or en in norm_m for en in existing_norms):
-                    neg_anchors.append(m_str)
-                    existing_norms.add(norm_m)
-
         # Standalone conceptual explanation beats: strictly forbid physical narrative settings from the project's registered environments
         if is_standalone_concept:
             for env_obj in (entities.get("environments") or []):
@@ -1180,18 +1236,20 @@ def _compose_connected_final_prompt(
             art_parts.append(texture)
     segments.append(_clean_segment(", ".join(art_parts)))
 
-    # Segment 2: Bound Character (ONLY if character_id is explicitly bound)
-    if char_id and char_id in chars_by_id:
-        c_entry = chars_by_id[char_id]
+    # Segment 2: All bound characters; beat state belongs to the primary only.
+    for bound_char_id in bound_character_ids:
+        c_entry = chars_by_id[bound_char_id]
         c_name = _extract(c_entry, "name", "Protagonist")
         c_summary = _extract(c_entry, "visual_anchor") or _extract(c_entry, "visual_summary", "")
         c_clothing = _extract(c_entry, "apparel_anchor") or _extract(c_entry, "clothing_and_style", "")
 
-        char_desc = f"Subject: {c_name}, {c_summary}"
+        char_desc = f"Subject: {c_name or 'Protagonist'}"
+        if c_summary:
+            char_desc += f", {c_summary}"
         if c_clothing:
             char_desc += f", wearing {c_clothing}"
 
-        if char_state:
+        if bound_char_id == char_id and char_state:
             pose = _extract(char_state, "pose_description")
             expr = _extract(char_state, "expression_description")
             action = _extract(char_state, "action_in_progress")
@@ -1205,6 +1263,10 @@ def _compose_connected_final_prompt(
             if state_bits:
                 char_desc += f". Character state: {', '.join(state_bits)}"
         segments.append(_clean_segment(char_desc))
+
+    identity_rules = _format_bound_character_identity_rules(bound_character_ids, chars_by_id, _extract)
+    if identity_rules:
+        segments.append(_clean_segment(f"Character identity constraints: {'; '.join(identity_rules)}"))
 
     # Segment 3: Bound Concept Presentation OR Bound Environment
     presentation_mode = determine_concept_presentation_mode(scene, bool(concept_id and concept_id in concepts_by_id))
@@ -1343,21 +1405,6 @@ def _compose_connected_final_prompt(
             norm = _normalize_negative_constraint(clean_neg)
             if norm and not any(norm == en or norm in en or en in norm for en in existing_norms):
                 negative_rules.append(clean_neg)
-                existing_norms.add(norm)
-
-    # Character forbidden mutations (only when a character is actively bound)
-    if char_id and char_id in chars_by_id:
-        c_entry = chars_by_id[char_id]
-        c_mutations = _extract(c_entry, "forbidden_mutations") or []
-        for mut in c_mutations:
-            m_str = str(mut).strip()
-            if not m_str:
-                continue
-            lower_m = m_str.lower()
-            clean_m = m_str if any(lower_m.startswith(p) for p in prohibitive_prefixes) else f"no {m_str}"
-            norm = _normalize_negative_constraint(clean_m)
-            if norm and not any(norm == en or norm in en or en in norm for en in existing_norms):
-                negative_rules.append(clean_m)
                 existing_norms.add(norm)
 
     # Standalone conceptual explanation beats: strictly forbid physical narrative settings from the project's registered environments
