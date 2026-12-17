@@ -37,6 +37,7 @@ from app.audio.discovery.types import (
     DiscoverySessionTracker,
 )
 from app.audio.planning import (
+    AudioCandidateDiagnostic,
     AudioIntention,
     AudioProminence,
     ResolvedAssetSummary,
@@ -548,6 +549,42 @@ def _raw_tokens(items: list[str] | str) -> set[str]:
         if "_" in t:
             expanded.update(p for p in t.split("_") if p)
     return expanded
+
+
+def _explicit_action_conflict(intention: AudioIntention, asset: AudioAsset) -> str | None:
+    """Reject known mutually exclusive physical actions for direct planner selections."""
+    requested = _extract_tokens(" ".join([
+        intention.description, *intention.identity_tags, *intention.events,
+    ]))
+    recorded = _extract_tokens(" ".join([
+        asset.name, asset.description, *asset.tags, *asset.events,
+    ]))
+    conflicts = (
+        ({"grasp", "take", "takes", "pickup", "hold", "handoff", "handle"}, {"open", "opening", "opened", "uncork", "cork", "twist", "twisting"},
+         "A bottle grasp or handoff cannot be represented as opening or twisting a cork."),
+        ({"write", "writing", "pen", "stroke"}, {"page", "turn", "flip", "book"},
+         "Writing strokes cannot be represented as turning or flipping a page."),
+        ({"footstep", "walk", "step"}, {"slide", "sliding", "drag"},
+         "Footsteps cannot be represented as a slide or drag."),
+    )
+    for requested_actions, recorded_actions, message in conflicts:
+        if requested & requested_actions and recorded & recorded_actions:
+            return message
+    return None
+
+
+def _creative_use_supports_intention(asset: AudioAsset, intention: AudioIntention) -> bool:
+    """Require curated creative-use metadata to support a non-literal substitution."""
+    if not asset.creative_uses:
+        return False
+    requested = _extract_tokens(" ".join([
+        intention.sound_role or "",
+        intention.narrative_purpose,
+        intention.description,
+    ]))
+    curated = _extract_tokens(" ".join(asset.creative_uses))
+    ignored = {"sound", "effect", "effects", "audio", "story", "use", "uses", "for", "the"}
+    return bool((requested - ignored) & curated)
 
 
 def classify_recording_structure(asset: AudioAsset) -> RecordingStructure:
@@ -1182,6 +1219,7 @@ class AudioResolver:
                 playback_plan=playback_plan,
                 quality_warnings=quality_warnings,
                 reused_previous_selection=True,
+                candidate_diagnostics=previous_item.candidate_diagnostics,
             ),
             None,
         )
@@ -1225,11 +1263,106 @@ class AudioResolver:
 
         return True, None
 
+    def _resolve_explicit_asset_candidate(
+        self,
+        intention: AudioIntention,
+        asset_id: str,
+        constraints: list[str],
+    ) -> tuple[ResolvedAudioItem | None, AudioCandidateDiagnostic, str | None]:
+        """Validate a planner-selected ID without imposing the lexical score threshold."""
+        asset = self.catalog.get(asset_id)
+        if asset is None:
+            reason = "Selected asset ID is not present in the current local catalog."
+            return None, AudioCandidateDiagnostic(asset_id=asset_id, name=asset_id, status="rejected_integrity", rejection_reason=reason), reason
+        if asset.asset_type != intention.asset_type:
+            reason = f"Asset type '{asset.asset_type}' does not match '{intention.asset_type}'."
+            return None, AudioCandidateDiagnostic(asset_id=asset.id, name=asset.name, status="rejected_context", rejection_reason=reason), reason
+        if not asset.is_eligible_for_production:
+            reason = "Asset is not eligible for automated production."
+            return None, AudioCandidateDiagnostic(asset_id=asset.id, name=asset.name, status="rejected_integrity", rejection_reason=reason), reason
+
+        validation = self.catalog.validator.validate_asset(asset, check_file_on_disk=True)
+        if not validation.is_valid:
+            reason = "; ".join(validation.errors)
+            return None, AudioCandidateDiagnostic(asset_id=asset.id, name=asset.name, status="rejected_integrity", rejection_reason=reason), reason
+
+        score_info = self._score_candidate(asset, intention)
+        action_conflict = _explicit_action_conflict(intention, asset)
+        if action_conflict and not (
+            intention.selection_mode == "creative_substitution"
+            and intention.sound_role not in (None, "foley")
+            and _creative_use_supports_intention(asset, intention)
+        ):
+            reason = action_conflict
+            return None, AudioCandidateDiagnostic(
+                asset_id=asset.id, name=asset.name, status="rejected_context",
+                matched_terms=score_info["matched_terms"] if score_info else [],
+                match_score=score_info["score"] if score_info else None,
+                factual_score=score_info["factual_score"] if score_info else None,
+                coverage=score_info["coverage"] if score_info else None,
+                rejection_reason=reason,
+            ), reason
+        factual_overlap: set[str] = set()
+        if intention.asset_type == "music":
+            factual_request = set(_extract_query_tokens(" ".join([*intention.identity_tags, *intention.moods, intention.description])))
+            factual_asset = _extract_tokens(" ".join([asset.name, asset.description, *asset.tags, *asset.moods]))
+            factual_overlap = factual_request & factual_asset
+        else:
+            factual_request = set(_extract_query_tokens(" ".join([*intention.identity_tags, *intention.events])))
+            factual_asset = _extract_tokens(" ".join([asset.name, *asset.tags, *asset.events]))
+            factual_overlap = factual_request & factual_asset
+
+        effective_intention = intention
+        if intention.selection_mode == "creative_substitution":
+            if not _creative_use_supports_intention(asset, intention):
+                reason = "Creative substitution is not supported by curated creative_uses metadata."
+                return None, AudioCandidateDiagnostic(asset_id=asset.id, name=asset.name, status="rejected_context", rejection_reason=reason), reason
+            effective_intention = intention.model_copy(update={"allow_creative_substitution": True})
+
+        suitable, reason = check_contextual_suitability(asset, effective_intention, constraints)
+        if not suitable:
+            reason = reason or "Contextually incompatible."
+            return None, AudioCandidateDiagnostic(asset_id=asset.id, name=asset.name, status="rejected_context", rejection_reason=reason), reason
+
+        playback_plan, quality_warnings, region_error = self._build_playback_plan(asset, intention)
+        if region_error:
+            return None, AudioCandidateDiagnostic(asset_id=asset.id, name=asset.name, status="rejected_playback", rejection_reason=region_error), region_error
+
+        diagnostic = AudioCandidateDiagnostic(
+            asset_id=asset.id,
+            name=asset.name,
+            status="selected",
+            match_score=score_info["score"] if score_info else None,
+            factual_score=score_info["factual_score"] if score_info else None,
+            coverage=score_info["coverage"] if score_info else None,
+            matched_terms=score_info["matched_terms"] if score_info else sorted(factual_overlap),
+        )
+        item = ResolvedAudioItem(
+            intention=intention,
+            status="resolved",
+            selected_asset_id=asset.id,
+            selected_asset_path=asset.technical.path,
+            selected_asset_checksum=asset.technical.checksum,
+            selected_asset_duration_seconds=asset.technical.duration_seconds,
+            selected_asset_summary=_build_asset_summary(asset),
+            selection_rationale=(
+                f"Planner selected eligible local asset '{asset.id}' by ID; direct selection passed factual, "
+                "context, integrity, and playback validation."
+            ),
+            match_score=diagnostic.match_score,
+            used_creative_substitution=intention.selection_mode == "creative_substitution",
+            playback_plan=playback_plan,
+            quality_warnings=quality_warnings,
+            candidate_diagnostics=[diagnostic],
+        )
+        return item, diagnostic, None
+
     def _resolve_local_pool(
         self,
         intention: AudioIntention,
         constraints: list[str],
-    ) -> tuple[ResolvedAudioItem | None, list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]], list[str]]:
+        excluded_asset_ids: set[str] | None = None,
+    ) -> tuple[ResolvedAudioItem | None, list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]], list[str], list[AudioCandidateDiagnostic]]:
         """Run one canonical pass over the eligible local catalog.
 
         Returns (resolved_item_or_none, context_rejected, region_rejected, integrity_rejected, warnings).
@@ -1239,6 +1372,8 @@ class AudioResolver:
 
         eligible_pool: list[AudioAsset] = []
         for asset in cat.assets:
+            if excluded_asset_ids and asset.id in excluded_asset_ids:
+                continue
             if asset.asset_type != intention.asset_type:
                 continue
             if not asset.is_eligible_for_production:
@@ -1250,10 +1385,37 @@ class AudioResolver:
         scored: list[dict] = []
         context_rejected: list[tuple[str, str]] = []
         region_rejected: list[tuple[str, str]] = []
+        candidate_diagnostics: list[AudioCandidateDiagnostic] = []
+        relevance_rejected: list[AudioCandidateDiagnostic] = []
+        query_text = " ".join([
+            intention.description,
+            *intention.identity_tags,
+            *intention.events,
+            *intention.environments,
+            *intention.moods,
+        ])
+        query_tokens = {token for token in _extract_query_tokens(query_text) if len(token) > 2}
 
         for asset in eligible_pool:
             score_info = self._score_candidate(asset, intention)
             if score_info is None:
+                asset_tokens = (
+                    _extract_tokens(asset.name)
+                    | _extract_tokens(asset.description)
+                    | _extract_tokens(" ".join(asset.tags + asset.events + asset.environments + asset.moods))
+                )
+                lexical_overlap = sorted(query_tokens & asset_tokens)
+                if lexical_overlap:
+                    relevance_rejected.append(AudioCandidateDiagnostic(
+                        asset_id=asset.id,
+                        name=asset.name,
+                        status="rejected_relevance",
+                        lexical_overlap_terms=lexical_overlap,
+                        rejection_reason=(
+                            "No resolver score: candidate failed an existing relevance, factual, or action-compatibility gate. "
+                            "Overlap terms are diagnostic only and are not resolver-matched terms."
+                        ),
+                    ))
                 continue
 
             effective_intention = intention
@@ -1267,11 +1429,23 @@ class AudioResolver:
             suitable, incompat_reason = check_contextual_suitability(asset, effective_intention, constraints)
             if not suitable:
                 context_rejected.append((asset.id, incompat_reason or "Contextually incompatible"))
+                candidate_diagnostics.append(AudioCandidateDiagnostic(
+                    asset_id=asset.id, name=asset.name, status="rejected_context",
+                    match_score=round(score_info["score"], 4), factual_score=score_info["factual_score"],
+                    coverage=score_info["coverage"], matched_terms=score_info["matched_terms"],
+                    rejection_reason=incompat_reason or "Contextually incompatible.",
+                ))
                 continue
 
             playback_plan, quality_warnings, region_error = self._build_playback_plan(asset, intention)
             if region_error is not None:
                 region_rejected.append((asset.id, region_error))
+                candidate_diagnostics.append(AudioCandidateDiagnostic(
+                    asset_id=asset.id, name=asset.name, status="rejected_playback",
+                    match_score=round(score_info["score"], 4), factual_score=score_info["factual_score"],
+                    coverage=score_info["coverage"], matched_terms=score_info["matched_terms"],
+                    rejection_reason=region_error,
+                ))
                 continue
 
             final_score = score_info["score"]
@@ -1337,6 +1511,12 @@ class AudioResolver:
                     err_msg = "; ".join(val.errors)
                     warnings.append(f"Candidate '{asset.id}' failed disk/checksum integrity check: {err_msg}")
                     integrity_rejected.append((asset.id, err_msg))
+                    candidate_diagnostics.append(AudioCandidateDiagnostic(
+                        asset_id=asset.id, name=asset.name, status="rejected_integrity",
+                        match_score=candidate["score"], factual_score=candidate["factual_score"],
+                        coverage=candidate["coverage"], matched_terms=candidate["matched_terms"],
+                        rejection_reason=err_msg,
+                    ))
                     continue
 
                 sub_note = " (with opt-in creative_uses match)" if candidate["used_creative"] else ""
@@ -1345,6 +1525,25 @@ class AudioResolver:
                     f"[score={candidate['score']:.2f}, factual={candidate['factual_score']:.2f}, coverage={candidate['coverage']:.2f}; "
                     f"matched={', '.join(candidate['matched_terms'][:8])}]{sub_note}."
                 )
+                candidate_diagnostics.append(AudioCandidateDiagnostic(
+                    asset_id=asset.id, name=asset.name, status="selected",
+                    match_score=candidate["score"], factual_score=candidate["factual_score"],
+                    coverage=candidate["coverage"], matched_terms=candidate["matched_terms"],
+                ))
+                ranked_diagnostics = [
+                    AudioCandidateDiagnostic(
+                        asset_id=c["asset"].id, name=c["asset"].name,
+                        status="selected" if c["asset"].id == asset.id else "ranked",
+                        match_score=c["score"], factual_score=c["factual_score"],
+                        coverage=c["coverage"], matched_terms=c["matched_terms"],
+                    ) for c in scored[:5]
+                ]
+                by_id = {d.asset_id: d for d in ranked_diagnostics}
+                for d in ranked_diagnostics:
+                    by_id[d.asset_id] = d
+                for d in candidate_diagnostics:
+                    by_id.setdefault(d.asset_id, d)
+                bounded_diagnostics = list(by_id.values())[:5]
                 return (
                     ResolvedAudioItem(
                         intention=intention,
@@ -1359,14 +1558,26 @@ class AudioResolver:
                         used_creative_substitution=candidate["used_creative"],
                         playback_plan=candidate["playback_plan"],
                         quality_warnings=candidate["quality_warnings"],
+                        candidate_diagnostics=bounded_diagnostics,
                     ),
                     context_rejected,
                     region_rejected,
                     integrity_rejected,
                     warnings,
+                    bounded_diagnostics,
                 )
 
-        return None, context_rejected, region_rejected, integrity_rejected, warnings
+        by_id = {d.asset_id: d for d in candidate_diagnostics}
+        for candidate in sorted(relevance_rejected, key=lambda d: (-len(d.lexical_overlap_terms), d.asset_id))[:5]:
+            by_id.setdefault(candidate.asset_id, candidate)
+        for candidate in scored[:5]:
+            by_id.setdefault(candidate["asset"].id, AudioCandidateDiagnostic(
+                asset_id=candidate["asset"].id, name=candidate["asset"].name, status="ranked",
+                match_score=candidate["score"], factual_score=candidate["factual_score"],
+                coverage=candidate["coverage"], matched_terms=candidate["matched_terms"],
+            ))
+        bounded_diagnostics = list(by_id.values())[:5]
+        return None, context_rejected, region_rejected, integrity_rejected, warnings, bounded_diagnostics
 
     def _invoke_discovery_provider(
         self,
@@ -1431,12 +1642,48 @@ class AudioResolver:
         discovery_session: DiscoverySessionTracker | None = None,
     ) -> tuple[ResolvedAudioItem, list[str]]:
         """Local-first resolution with optional bounded discovery followed by canonical local re-resolution."""
+        explicit_diagnostics: list[AudioCandidateDiagnostic] = []
+        explicit_ids: list[str] = []
+        for asset_id in [intention.preferred_asset_id, *intention.alternative_asset_ids]:
+            candidate_id = (asset_id or "").strip()
+            if candidate_id and candidate_id not in explicit_ids:
+                explicit_ids.append(candidate_id)
+
+        for asset_id in explicit_ids:
+            if cancellation_check is not None:
+                cancellation_check()
+            explicit_item, diagnostic, rejection = self._resolve_explicit_asset_candidate(
+                intention, asset_id, constraints
+            )
+            explicit_diagnostics.append(diagnostic)
+            if explicit_item is not None:
+                explicit_item.candidate_diagnostics = explicit_diagnostics[:5]
+                return explicit_item, []
+            if rejection:
+                logger.info(
+                    "Explicit audio asset selection rejected for intention %s (%s): %s",
+                    intention.intention_id,
+                    asset_id,
+                    rejection,
+                )
+
+        def _attach_explicit_diagnostics(item: ResolvedAudioItem) -> ResolvedAudioItem:
+            merged = {d.asset_id: d for d in explicit_diagnostics}
+            for d in item.candidate_diagnostics:
+                merged.setdefault(d.asset_id, d)
+            item.candidate_diagnostics = list(merged.values())[:5]
+            return item
+
         # Pass 1: Local-first canonical resolution
-        local_item, context_rejected, region_rejected, integrity_rejected, warnings = self._resolve_local_pool(
-            intention, constraints
+        rejected_explicit_ids = {
+            d.asset_id for d in explicit_diagnostics
+            if d.status in {"rejected_context", "rejected_integrity", "rejected_playback"}
+        }
+        local_item, context_rejected, region_rejected, integrity_rejected, warnings, candidate_diagnostics = self._resolve_local_pool(
+            intention, constraints, excluded_asset_ids=rejected_explicit_ids
         )
         if local_item is not None:
-            return local_item, warnings
+            return _attach_explicit_diagnostics(local_item), warnings
 
         if integrity_rejected and not context_rejected and not region_rejected:
             details = "; ".join(f"{aid}: {msg}" for aid, msg in integrity_rejected[:3])
@@ -1445,6 +1692,11 @@ class AudioResolver:
                     intention=intention,
                     status="unresolved_asset_unavailable",
                     unresolved_reason=f"All matching local candidate(s) failed disk/checksum integrity validation ({details}).",
+                    candidate_diagnostics=_attach_explicit_diagnostics(ResolvedAudioItem(
+                        intention=intention, status="unresolved_asset_unavailable",
+                        unresolved_reason=f"All matching local candidate(s) failed disk/checksum integrity validation ({details}).",
+                        candidate_diagnostics=candidate_diagnostics,
+                    )).candidate_diagnostics,
                 ),
                 warnings,
             )
@@ -1472,15 +1724,16 @@ class AudioResolver:
 
                 # Pass 3: Re-run canonical local resolution (NEVER bypass scoring/context/checksum/playback!)
                 if attempt.status in ("acquired", "duplicate_reused"):
-                    re_item, re_ctx, re_reg, re_int, re_warns = self._resolve_local_pool(intention, constraints)
+                    re_item, re_ctx, re_reg, re_int, re_warns, re_diagnostics = self._resolve_local_pool(intention, constraints)
                     warnings.extend(re_warns)
                     if re_item is not None:
                         re_item.discovery_attempted = discovery_attempted
                         re_item.discovery_note = discovery_note
-                        return re_item, warnings
+                        return _attach_explicit_diagnostics(re_item), warnings
                     context_rejected = re_ctx or context_rejected
                     region_rejected = re_reg or region_rejected
                     integrity_rejected = re_int or integrity_rejected
+                    candidate_diagnostics = re_diagnostics or candidate_diagnostics
                     discovery_note = (
                         f"{discovery_note or 'Acquired asset'} (re-resolution against canonical local rules rejected candidate)."
                     )
@@ -1499,6 +1752,7 @@ class AudioResolver:
                     unresolved_reason=f"Matching recording(s) lack verified usable regions for requested playback ({details}).",
                     discovery_attempted=discovery_attempted,
                     discovery_note=discovery_note,
+                    candidate_diagnostics=list({d.asset_id: d for d in [*explicit_diagnostics, *candidate_diagnostics]}.values())[:5],
                 ),
                 warnings,
             )
@@ -1512,6 +1766,7 @@ class AudioResolver:
                     unresolved_reason=f"All lexically matching local assets were contextually incompatible ({details}).",
                     discovery_attempted=discovery_attempted,
                     discovery_note=discovery_note,
+                    candidate_diagnostics=list({d.asset_id: d for d in [*explicit_diagnostics, *candidate_diagnostics]}.values())[:5],
                 ),
                 warnings,
             )
@@ -1526,6 +1781,7 @@ class AudioResolver:
                 ),
                 discovery_attempted=discovery_attempted,
                 discovery_note=discovery_note,
+                candidate_diagnostics=list({d.asset_id: d for d in [*explicit_diagnostics, *candidate_diagnostics]}.values())[:5],
             ),
             warnings,
         )

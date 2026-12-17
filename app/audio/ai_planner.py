@@ -34,11 +34,12 @@ from app.audio.discovery.registry import get_configured_discovery_provider
 from app.audio.planning import (
     AudioIntention,
     ResolvedAudioPlan,
+    UnmatchedSoundOpportunity,
     build_effective_audio_intentions,
     validate_audio_intentions,
 )
 from app.audio.remux import compute_audio_plan_identity_hash
-from app.audio.resolver import AudioDiscoveryProvider, AudioResolver
+from app.audio.resolver import AudioDiscoveryProvider, AudioResolver, classify_recording_structure
 from app.config import settings
 from app.exceptions import PipelineError
 from app.llm import BaseLLM, LLMError, get_llm
@@ -47,6 +48,7 @@ from app.models import PipelineJob, Video, VideoStep
 logger = logging.getLogger(__name__)
 
 AUDIO_PLAN_PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "audio_plan.md"
+AUDIO_PLAN_CATALOG_PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "audio_plan_catalog_aware.md"
 
 AudioMusicDecision = Literal["use_video_bible_music", "custom_music", "omit_music"]
 AudioSoundDesignDecision = Literal["planned_cues", "music_only", "intentional_silence"]
@@ -135,6 +137,10 @@ class AudioPlanningLLMOutput(BaseModel):
             "music to Video Bible cues)."
         ),
     )
+    unmatched_sound_opportunities: list[UnmatchedSoundOpportunity] = Field(
+        default_factory=list,
+        description="Important anchored sound needs for which no suitable listed asset is available.",
+    )
 
 
 @dataclass
@@ -154,6 +160,8 @@ class AudioPlanningExecutionResult:
     output_tokens: int
     reasoning_tokens: int | None
     latency_seconds: float
+    unmatched_sound_opportunities: list[UnmatchedSoundOpportunity] = field(default_factory=list)
+    catalog_aware: bool = False
     fallback_reason: str | None = None
     warnings: list[str] = field(default_factory=list)
     checkpoint_reused: bool = False
@@ -307,7 +315,7 @@ def check_step_execution_active(
 
 
 def load_audio_plan_prompt_template(path: Path = AUDIO_PLAN_PROMPT_PATH) -> tuple[str, str]:
-    """Load `app/prompts/audio_plan.md` and return (content, version_with_hash)."""
+    """Load an audio planning prompt and return (content, version_with_hash)."""
     if not path.exists():
         raise FileNotFoundError(f"Audio planning prompt template not found at {path}")
     content = path.read_text(encoding="utf-8")
@@ -332,6 +340,53 @@ def get_available_sfx_titles(audio_catalog: AudioLibraryCatalog | None = None) -
     return sorted(titles, key=str.casefold)
 
 
+def get_eligible_audio_asset_descriptors(audio_catalog: AudioLibraryCatalog | None = None) -> tuple[list[dict[str, Any]], str]:
+    """Build compact, local-only metadata for eligible assets; return records and snapshot hash."""
+    catalog = audio_catalog or AudioLibraryCatalog(settings.resolved_audio_library_dir)
+    assets = [a for a in catalog.load_catalog().assets if a.is_eligible_for_production]
+    descriptors: list[dict[str, Any]] = []
+    for asset in sorted(assets, key=lambda a: (a.asset_type, a.id)):
+        tech = asset.technical
+        structure = classify_recording_structure(asset)
+        verified_regions = []
+        for region in [tech.usable_region, *(tech.usable_regions or [])]:
+            if region is not None and region.verification_status == "verified":
+                verified_regions.append({
+                    "start_seconds": round(region.start_sec, 3),
+                    "end_seconds": round(region.end_sec, 3),
+                    "identity": region.event_identity,
+                })
+        capabilities = ["natural_full_file"]
+        if structure == "single_event" or verified_regions:
+            capabilities.append("one_shot")
+        if verified_regions:
+            capabilities.append("verified_excerpt")
+        if asset.asset_type in ("music", "ambience") or structure == "continuous":
+            capabilities.append("continuous")
+        if tech.loop_verified and tech.loop_points:
+            capabilities.append("verified_loop")
+        descriptors.append({
+            "asset_id": asset.id,
+            "asset_type": asset.asset_type,
+            "name": asset.name,
+            "description": asset.description,
+            "tags": asset.tags,
+            "events": asset.events,
+            "environments": asset.environments,
+            "moods": asset.moods,
+            "energy": asset.energy,
+            "creative_uses": asset.creative_uses,
+            "duration_seconds": round(tech.duration_seconds, 3),
+            "recording_structure": structure,
+            "playback_capabilities": capabilities,
+            "verified_regions": verified_regions,
+            "loop_verified": bool(tech.loop_verified),
+            "quality_notes": tech.quality_notes,
+        })
+    packed = json.dumps(descriptors, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return descriptors, hashlib.sha256(packed.encode("utf-8")).hexdigest()[:12]
+
+
 def build_audio_plan_prompt(
     *,
     topic: str,
@@ -342,12 +397,26 @@ def build_audio_plan_prompt(
     voiceover_data: dict[str, Any] | None,
     user_prompt: str | None = None,
     available_sfx_titles: list[str] | None = None,
+    catalog_aware: bool = False,
+    audio_catalog: AudioLibraryCatalog | None = None,
 ) -> tuple[str, str]:
     """Assemble the canonical storyboard audio prompt with optional eligible SFX title hints."""
-    template, prompt_version = load_audio_plan_prompt_template()
+    if catalog_aware:
+        template, prompt_version = load_audio_plan_prompt_template(AUDIO_PLAN_CATALOG_PROMPT_PATH)
+    else:
+        template, prompt_version = load_audio_plan_prompt_template()
     parts: list[str] = [template, "\n---\n## Current Video Context"]
 
-    if available_sfx_titles is not None:
+    if catalog_aware:
+        descriptors, snapshot_hash = get_eligible_audio_asset_descriptors(audio_catalog)
+        parts.append(
+            "\n### Eligible Local Audio Assets (read-only catalog snapshot)\n"
+            "Descriptions are catalog metadata, not proof of audition or acoustic truth. Select only IDs from this list; "
+            "the server rechecks licensing, factual fit, context, integrity, regions, and playback.\n"
+            "```json\n" + json.dumps(descriptors, ensure_ascii=False, separators=(",", ":")) + "\n```"
+        )
+        prompt_version = f"{prompt_version}:catalog-{snapshot_hash}"
+    elif available_sfx_titles is not None:
         titles = sorted(
             {title.strip() for title in available_sfx_titles if isinstance(title, str) and title.strip()},
             key=str.casefold,
@@ -478,10 +547,8 @@ def build_audio_plan_prompt(
     if user_prompt and user_prompt.strip():
         parts.append(f"\n### User Audio Direction Guidance\n{user_prompt.strip()}")
 
-    parts.append(
-        "\nReturn ONLY JSON matching `AudioPlanningLLMOutput` "
-        "(`music_decision`, `sound_design_decision`, `audio_intentions`)."
-    )
+    response_fields = "`music_decision`, `sound_design_decision`, `audio_intentions`, `unmatched_sound_opportunities`" if catalog_aware else "`music_decision`, `sound_design_decision`, `audio_intentions`"
+    parts.append(f"\nReturn ONLY JSON matching `AudioPlanningLLMOutput` ({response_fields}).")
     return "\n".join(parts), prompt_version
 
 
@@ -725,6 +792,7 @@ def _build_degraded_fallback_result(
     latency_seconds: float,
     generation_requests: int = 0,
     allow_auto_discovery: bool = False,
+    catalog_aware: bool = False,
     cancellation_check: Callable[[], None] | None = None,
     discovery_provider: AudioDiscoveryProvider | None = None,
 ) -> AudioPlanningExecutionResult:
@@ -776,6 +844,7 @@ def _build_degraded_fallback_result(
         output_tokens=output_tokens,
         reasoning_tokens=reasoning_tokens,
         latency_seconds=round(latency_seconds, 4),
+        catalog_aware=catalog_aware,
         fallback_reason=reason,
         warnings=warnings,
         generation_requests=generation_requests,
@@ -799,6 +868,7 @@ def plan_and_resolve_audio_for_storyboard(
     audio_catalog: AudioLibraryCatalog | None = None,
     allow_auto_discovery: bool = False,
     discovery_provider: AudioDiscoveryProvider | None = None,
+    catalog_aware: bool | None = None,
     validated_checkpoint: dict[str, Any] | None = None,
     on_validated_plan: Callable[[dict[str, Any]], None] | None = None,
 ) -> AudioPlanningExecutionResult:
@@ -816,6 +886,7 @@ def plan_and_resolve_audio_for_storyboard(
     if cancellation_check is not None:
         cancellation_check()
 
+    use_catalog_aware = settings.audio_catalog_aware_planning_enabled if catalog_aware is None else bool(catalog_aware)
     prompt_text, prompt_version = build_audio_plan_prompt(
         topic=topic,
         script_narration=script_narration,
@@ -824,7 +895,9 @@ def plan_and_resolve_audio_for_storyboard(
         creative_direction_data=creative_direction_data,
         voiceover_data=voiceover_data,
         user_prompt=user_prompt,
-        available_sfx_titles=get_available_sfx_titles(audio_catalog),
+        available_sfx_titles=None if use_catalog_aware else get_available_sfx_titles(audio_catalog),
+        catalog_aware=use_catalog_aware,
+        audio_catalog=audio_catalog,
     )
 
     active_llm = llm or get_llm("storyboard")
@@ -837,6 +910,7 @@ def plan_and_resolve_audio_for_storyboard(
     attempts = 0
 
     effective_intentions: list[AudioIntention] = []
+    unmatched_sound_opportunities: list[UnmatchedSoundOpportunity] = []
     global_constraints: list[str] = []
     final_music_decision: AudioMusicDecision = "use_video_bible_music"
     final_sound_design_decision: AudioSoundDesignDecision = "planned_cues"
@@ -889,6 +963,7 @@ def plan_and_resolve_audio_for_storyboard(
                 latency_seconds=total_latency,
                 generation_requests=generation_requests,
                 allow_auto_discovery=allow_auto_discovery,
+                catalog_aware=use_catalog_aware,
                 cancellation_check=cancellation_check,
                 discovery_provider=discovery_provider,
             )
@@ -913,6 +988,7 @@ def plan_and_resolve_audio_for_storyboard(
                 latency_seconds=total_latency,
                 generation_requests=generation_requests,
                 allow_auto_discovery=allow_auto_discovery,
+                catalog_aware=use_catalog_aware,
                 cancellation_check=cancellation_check,
                 discovery_provider=discovery_provider,
             )
@@ -927,6 +1003,7 @@ def plan_and_resolve_audio_for_storyboard(
         explicit_sd_set = False
         if isinstance(out_obj, AudioPlanningLLMOutput):
             raw_intentions = list(out_obj.audio_intentions or [])
+            unmatched_sound_opportunities = list(out_obj.unmatched_sound_opportunities or [])
             final_music_decision = out_obj.music_decision
             final_sound_design_decision = out_obj.sound_design_decision
             explicit_sd_set = "sound_design_decision" in out_obj.model_fields_set
@@ -934,10 +1011,12 @@ def plan_and_resolve_audio_for_storyboard(
             explicit_sd_set = "sound_design_decision" in out_obj
             parsed = AudioPlanningLLMOutput.model_validate(out_obj)
             raw_intentions = list(parsed.audio_intentions or [])
+            unmatched_sound_opportunities = list(parsed.unmatched_sound_opportunities or [])
             final_music_decision = parsed.music_decision
             final_sound_design_decision = parsed.sound_design_decision
         else:
             raw_intentions = []
+            unmatched_sound_opportunities = []
             final_music_decision = "use_video_bible_music"
             final_sound_design_decision = "music_only"
 
@@ -995,13 +1074,30 @@ def plan_and_resolve_audio_for_storyboard(
             scenes=scenes,
             script_narration=script_narration,
         )
-        validation_errors = decision_errors + anchor_errors
+        opportunity_intentions = [
+            AudioIntention(
+                intention_id=f"unmatched_{op.opportunity_id}",
+                asset_type=op.asset_type,
+                description=op.description,
+                narrative_purpose=op.narrative_purpose,
+                sound_role=op.sound_role,
+                anchor=op.anchor,
+            )
+            for op in unmatched_sound_opportunities
+        ]
+        opportunity_anchor_errors = validate_audio_intentions(
+            opportunity_intentions,
+            scenes=scenes,
+            script_narration=script_narration,
+        )
+        validation_errors = decision_errors + anchor_errors + opportunity_anchor_errors
         if not validation_errors:
             if on_validated_plan is not None and not checkpoint_reused:
                 on_validated_plan({
                     "music_decision": final_music_decision,
                     "sound_design_decision": final_sound_design_decision,
                     "audio_intentions": [it.model_dump(mode="json") for it in raw_intentions],
+                    "unmatched_sound_opportunities": [op.model_dump(mode="json") for op in unmatched_sound_opportunities],
                     "generation": {
                         "attempts": attempts,
                         "input_tokens": total_in_tokens,
@@ -1028,7 +1124,7 @@ def plan_and_resolve_audio_for_storyboard(
                 "[IMPORTANT VALIDATION FEEDBACK: Your previous audio plan failed validation:\n"
                 + "\n".join(f"- {err}" for err in validation_errors)
                 + "\nPlease regenerate ONLY `AudioPlanningLLMOutput` (`music_decision`, "
-                "`sound_design_decision`, `audio_intentions`) fixing every validation error above, "
+                "`sound_design_decision`, `audio_intentions`, `unmatched_sound_opportunities`) fixing every validation error above, "
                 "using ONLY valid existing scene indices, beat IDs, and verbatim narration phrases.]"
             )
 
@@ -1056,6 +1152,7 @@ def plan_and_resolve_audio_for_storyboard(
             latency_seconds=total_latency,
             generation_requests=generation_requests,
             allow_auto_discovery=allow_auto_discovery,
+            catalog_aware=use_catalog_aware,
             cancellation_check=cancellation_check,
             discovery_provider=discovery_provider,
         )
@@ -1103,6 +1200,8 @@ def plan_and_resolve_audio_for_storyboard(
         output_tokens=total_out_tokens,
         reasoning_tokens=total_think_tokens,
         latency_seconds=round(total_latency, 4),
+        unmatched_sound_opportunities=unmatched_sound_opportunities,
+        catalog_aware=use_catalog_aware,
         fallback_reason=None,
         warnings=cfg_warnings + list(resolved_plan.warnings),
         checkpoint_reused=checkpoint_reused,
@@ -1221,7 +1320,7 @@ def generate_audio_plan_only(
         discovery_provider=discovery_provider,
     )
 
-    # Mutate ONLY audio_intentions & resolved_audio_plan on a deep copy; ALL visual fields remain identical!
+    # Mutate only audio-planning fields on a deep copy; all visual fields remain identical.
     merged_output = copy.deepcopy(existing_output)
     merged_sb = (
         merged_output.get("storyboard")
@@ -1230,6 +1329,9 @@ def generate_audio_plan_only(
     )
     merged_sb["audio_intentions"] = [it.model_dump(mode="json") for it in plan_res.effective_intentions]
     merged_sb["resolved_audio_plan"] = plan_res.resolved_plan.model_dump(mode="json")
+    merged_sb["unmatched_sound_opportunities"] = [
+        opportunity.model_dump(mode="json") for opportunity in plan_res.unmatched_sound_opportunities
+    ]
     if isinstance(vb_data, dict):
         merged_sb["video_bible"] = copy.deepcopy(vb_data)
 
@@ -1245,6 +1347,7 @@ def generate_audio_plan_only(
             "storyboard_visual_context_hash": current_visual_ctx_hash,
             "audio_plan_identity_hash": audio_plan_identity_hash,
             "audio_plan_outcome": plan_res.outcome,
+            "audio_plan_catalog_aware": plan_res.catalog_aware,
             "audio_plan_music_decision": plan_res.music_decision,
             "audio_plan_sound_design_decision": plan_res.sound_design_decision,
             "audio_plan_fallback_reason": plan_res.fallback_reason,

@@ -506,6 +506,11 @@ def test_music_only_ambience_only_sfx_only_and_combined_plans(tmp_path):
 
     p_sfx = resolver.resolve_plan([sfx_intent])
     assert [i.selected_asset_id for i in p_sfx.resolved_items] == ["sfx_mechanical_click"]
+    sfx_item = p_sfx.items[0]
+    assert 1 <= len(sfx_item.candidate_diagnostics) <= 5
+    assert sfx_item.candidate_diagnostics[0].asset_id == sfx_item.selected_asset_id
+    assert sfx_item.candidate_diagnostics[0].status == "selected"
+    assert sfx_item.candidate_diagnostics[0].matched_terms
 
     p_all = resolver.resolve_plan([music_intent, amb_intent, sfx_intent])
     assert [i.selected_asset_id for i in p_all.resolved_items] == [
@@ -513,6 +518,94 @@ def test_music_only_ambience_only_sfx_only_and_combined_plans(tmp_path):
         "amb_ocean_waves",
         "sfx_mechanical_click",
     ]
+
+
+def test_explicit_asset_id_bypasses_lexical_overlap_threshold(tmp_path, monkeypatch):
+    cat, _ = _build_fixture_catalog(tmp_path)
+    resolver = AudioResolver(catalog=cat, auto_discovery_enabled=False)
+    monkeypatch.setattr(resolver, "_score_candidate", lambda asset, intention: None)
+    intent = AudioIntention(
+        intention_id="sfx_selected_click",
+        asset_type="sfx",
+        description="A crisp spring-loaded control tap placed as a tiny tactile emphasis.",
+        identity_tags=["spring-loaded", "control", "tap"],
+        events=["button_press"],
+        preferred_asset_id="sfx_mechanical_click",
+        anchor=AudioTimingAnchor(kind="beat_start", beat_id="beat_2_2"),
+        playback=AudioPlaybackIntent(behavior="one_shot"),
+    )
+    item = resolver.resolve_plan([intent]).items[0]
+    assert item.status == "resolved"
+    assert item.selected_asset_id == "sfx_mechanical_click"
+    assert item.candidate_diagnostics[0].status == "selected"
+    assert item.candidate_diagnostics[0].matched_terms == []
+    assert item.match_score is None
+
+
+def test_explicit_asset_action_conflict_is_rejected_and_uses_lexical_fallback(tmp_path):
+    cat, lib_dir = _build_fixture_catalog(tmp_path)
+    _register_synthetic_asset(
+        cat, lib_dir,
+        asset_id="sfx_glass_vial_open",
+        name="Opening a Glass Vial",
+        asset_type="sfx",
+        duration_sec=0.6,
+        freq=550.0,
+        description="Twisting open a small glass vial.",
+        tags=["glass", "vial", "opening"],
+        events=["vial_open"],
+    )
+    resolver = AudioResolver(catalog=cat, auto_discovery_enabled=False)
+    intent = AudioIntention(
+        intention_id="sfx_bottle_grasp",
+        asset_type="sfx",
+        description="A quiet hand grasp as someone takes a glass bottle.",
+        identity_tags=["glass", "bottle", "grasp"],
+        events=["grasp bottle"],
+        preferred_asset_id="sfx_glass_vial_open",
+        anchor=AudioTimingAnchor(kind="beat_start", beat_id="beat_2_2"),
+        playback=AudioPlaybackIntent(behavior="one_shot"),
+    )
+    item = resolver.resolve_plan([intent]).items[0]
+    assert item.selected_asset_id != "sfx_glass_vial_open"
+    assert any(
+        d.asset_id == "sfx_glass_vial_open"
+        and d.status == "rejected_context"
+        and "grasp" in (d.rejection_reason or "")
+        for d in item.candidate_diagnostics
+    ), item.candidate_diagnostics
+
+
+def test_catalog_aware_prompt_contains_eligible_local_asset_metadata_only(tmp_path):
+    from app.audio.ai_planner import (
+        AudioPlanningLLMOutput,
+        build_audio_plan_prompt,
+        get_eligible_audio_asset_descriptors,
+    )
+
+    cat, _ = _build_fixture_catalog(tmp_path)
+    descriptors, snapshot = get_eligible_audio_asset_descriptors(cat)
+    prompt, version = build_audio_plan_prompt(
+        topic="A small sound-design test",
+        script_narration="The switch clicks once.",
+        scenes=[{
+            "index": 1,
+            "narration": "The switch clicks once.",
+            "visual_beats": [{"id": "beat_1_1", "narration_text": "The switch clicks once.", "visual_description": "A hand touches a metal switch."}],
+        }],
+        video_bible_data=None,
+        creative_direction_data=None,
+        voiceover_data=None,
+        catalog_aware=True,
+        audio_catalog=cat,
+    )
+    ids = {asset["asset_id"] for asset in descriptors}
+    assert "sfx_mechanical_click" in ids
+    assert "music_unverified_epic" not in ids
+    assert "sfx_mechanical_click" in prompt
+    assert "duration_seconds" in prompt
+    assert snapshot in version
+    assert AudioPlanningLLMOutput(audio_intentions=[]).unmatched_sound_opportunities == []
 
 
 def test_music_substitution_cannot_replace_explicit_piano_but_dark_drone_still_matches(tmp_path):
@@ -1085,6 +1178,11 @@ def test_complex_multitake_recording_without_verified_region_returns_unresolved(
     assert item.status == "unresolved_no_verified_region"
     assert item.selected_asset_id is None
     assert "no verified usable region" in (item.unresolved_reason or "").lower()
+    assert len(item.candidate_diagnostics) <= 5
+    assert any(
+        d.status == "rejected_playback" and "no verified usable region" in (d.rejection_reason or "").lower()
+        for d in item.candidate_diagnostics
+    )
 
 
 def test_invalid_or_out_of_bounds_source_regions_rejected(tmp_path):

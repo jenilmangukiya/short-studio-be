@@ -169,7 +169,7 @@ def _sha256_canonical(payload: Any) -> str:
 def compute_audio_plan_identity_hash(storyboard_output: dict[str, Any] | None) -> str:
     """Compute a deterministic SHA-256 identity for storyboard audio intentions & resolved plan.
 
-    Ignores volatile bookkeeping fields (`resolved_at`, `reused_previous_selection`, `selection_rationale`).
+    Ignores volatile bookkeeping fields (`resolved_at`, `reused_previous_selection`, `selection_rationale`, `candidate_diagnostics`).
     """
     if not isinstance(storyboard_output, dict):
         return _sha256_canonical({"intentions": [], "resolved": None})
@@ -191,7 +191,7 @@ def compute_audio_plan_identity_hash(storyboard_output: dict[str, Any] | None) -
                 cleaned = {
                     k: v
                     for k, v in it.items()
-                    if k not in ("reused_previous_selection", "selection_rationale", "selected_asset_summary")
+                    if k not in ("reused_previous_selection", "selection_rationale", "selected_asset_summary", "candidate_diagnostics")
                 }
                 norm_items.append(cleaned)
         norm_plan = {

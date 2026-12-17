@@ -91,6 +91,7 @@ class Settings(BaseSettings):
 
     # Audio library & discovery settings
     audio_auto_discovery_enabled: bool = False
+    audio_catalog_aware_planning_enabled: bool = False
     audio_library_dir: str = str(_BACKEND_DIR / "storage/audio_library")
     audio_discovery_provider: str = "wikimedia_commons"
     audio_discovery_user_agent: str = ""

@@ -286,7 +286,7 @@ class AudioPlaybackIntent(BaseModel):
 
 
 class AudioIntention(BaseModel):
-    """Single canonical creative audio intention (never contains filenames, asset IDs, or final timestamps)."""
+    """Canonical creative intention; may reference catalog IDs but never filenames or final timestamps."""
 
     model_config = ConfigDict(extra="ignore")
 
@@ -314,6 +314,32 @@ class AudioIntention(BaseModel):
         default_factory=list,
         description="Contextual suitability constraints for this cue (merged with Video Bible constraints).",
     )
+    # Optional catalog-aware planning fields. Legacy planner outputs remain valid.
+    preferred_asset_id: str | None = None
+    alternative_asset_ids: list[str] = Field(default_factory=list)
+    sound_role: Literal[
+        "foley", "ambience", "emotional_underscore", "emphasis", "transition",
+        "reveal", "suspense", "release", "other",
+    ] | None = None
+    selection_mode: Literal["literal", "creative_substitution"] = "literal"
+    selection_rationale: str = ""
+
+
+class UnmatchedSoundOpportunity(BaseModel):
+    """Important audible opportunity with no suitable eligible local asset."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    opportunity_id: str
+    asset_type: Literal["sfx", "ambience", "music"]
+    sound_role: Literal[
+        "foley", "ambience", "emotional_underscore", "emphasis", "transition",
+        "reveal", "suspense", "release", "other",
+    ] = "other"
+    description: str
+    narrative_purpose: str = ""
+    anchor: AudioTimingAnchor
+    reason_unmatched: str
 
 
 # ---------------------------------------------------------------------------
@@ -393,6 +419,22 @@ class ResolvedAssetSummary(BaseModel):
     preview_url: str
 
 
+class AudioCandidateDiagnostic(BaseModel):
+    """Bounded read-only resolver trace for one scored candidate."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    asset_id: str
+    name: str
+    status: Literal["selected", "rejected_relevance", "rejected_context", "rejected_playback", "rejected_integrity", "ranked"]
+    match_score: float | None = None
+    factual_score: float | None = None
+    coverage: float | None = None
+    matched_terms: list[str] = Field(default_factory=list)
+    lexical_overlap_terms: list[str] = Field(default_factory=list)
+    rejection_reason: str | None = None
+
+
 class ResolvedAudioItem(BaseModel):
     """Resolution outcome for one AudioIntention."""
 
@@ -414,6 +456,7 @@ class ResolvedAudioItem(BaseModel):
     discovery_attempted: bool = False
     discovery_note: str | None = None
     reused_previous_selection: bool = False
+    candidate_diagnostics: list[AudioCandidateDiagnostic] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_relative_asset_path(self) -> "ResolvedAudioItem":

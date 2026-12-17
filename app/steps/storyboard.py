@@ -25,6 +25,7 @@ from app.audio.planning import (
     validate_audio_intentions,
 )
 from app.audio.resolver import AudioResolver
+from app.config import settings
 from app.llm import LLMError, get_llm
 from app.models import Video, VideoStep
 from app.steps.storyboard_checkpoints import checkpoint_identity, read_checkpoint, save_checkpoint
@@ -2599,6 +2600,7 @@ def generate_storyboard_step(
     from app.audio.ai_planner import (
         AudioPlanningLLMOutput,
         build_audio_plan_prompt,
+        get_available_sfx_titles,
         check_step_execution_active,
         compute_audio_direction_hash,
         compute_storyboard_visual_context_hash,
@@ -2622,6 +2624,12 @@ def generate_storyboard_step(
         creative_direction_data=cd_data,
         voiceover_data=voiceover_data,
         user_prompt=step.user_prompt if is_revision else None,
+        available_sfx_titles=(
+            None if settings.audio_catalog_aware_planning_enabled
+            else get_available_sfx_titles(audio_catalog)
+        ),
+        catalog_aware=settings.audio_catalog_aware_planning_enabled,
+        audio_catalog=audio_catalog,
     )
     audio_identity = checkpoint_identity("audio_plan", {
         "prompt": audio_prompt,
@@ -2668,6 +2676,7 @@ def generate_storyboard_step(
         llm=llm,
         audio_catalog=audio_catalog,
         allow_auto_discovery=has_worker_lease,
+        catalog_aware=settings.audio_catalog_aware_planning_enabled,
         validated_checkpoint=cached_audio_plan,
         on_validated_plan=lambda payload: _save_audio_checkpoint(
             video, step, audio_identity, payload
@@ -2687,6 +2696,10 @@ def generate_storyboard_step(
         "beats": flat_beats,
         "audio_intentions": [it.model_dump(mode="json") for it in effective_audio_intentions],
         "resolved_audio_plan": resolved_audio_plan_dict,
+        "unmatched_sound_opportunities": [
+            opportunity.model_dump(mode="json")
+            for opportunity in audio_plan_res.unmatched_sound_opportunities
+        ],
         "video_bible": vb_data,
         "total_seconds": total_seconds,
         "total_visual_beats": total_visual_beats,
@@ -2734,6 +2747,7 @@ def generate_storyboard_step(
             "visual_storyboard_generation_attempts_current_attempt": 0 if visual_checkpoint_reused else attempts,
             # Per-stage Dedicated AI Audio Planning telemetry
             "audio_plan_source": "ai_planner",
+            "audio_plan_catalog_aware": audio_plan_res.catalog_aware,
             "audio_plan_outcome": audio_plan_res.outcome,
             "audio_plan_music_decision": audio_plan_res.music_decision,
             "audio_plan_sound_design_decision": audio_plan_res.sound_design_decision,

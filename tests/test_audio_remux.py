@@ -444,6 +444,24 @@ def _seed_full_video_in_db(
 # ---------------------------------------------------------------------------
 
 
+def test_candidate_diagnostics_do_not_change_audio_plan_identity():
+    storyboard = {
+        "audio_intentions": [{"intention_id": "sfx_test"}],
+        "resolved_audio_plan": {
+            "items": [{
+                "intention": {"intention_id": "sfx_test"},
+                "status": "unresolved_no_match",
+                "candidate_diagnostics": [],
+            }],
+        },
+    }
+    traced = copy.deepcopy(storyboard)
+    traced["resolved_audio_plan"]["items"][0]["candidate_diagnostics"] = [
+        {"asset_id": "sfx_candidate", "status": "rejected_relevance", "lexical_overlap_terms": ["click"]}
+    ]
+    assert compute_audio_plan_identity_hash(storyboard) == compute_audio_plan_identity_hash(traced)
+
+
 def test_video_bible_audio_direction_only_classification_and_invalidation(db_session, tmp_path, monkeypatch):
     catalog = _make_isolated_catalog(tmp_path)
     _, video, steps = _seed_full_video_in_db(db_session, tmp_path / "storage", catalog, monkeypatch)
