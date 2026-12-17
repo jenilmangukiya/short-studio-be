@@ -333,6 +333,102 @@ def test_storyboard_response_parsing_with_new_structure():
     assert sc.visual_beats[1].image_strategy == "reuse_scene_image"
 
 
+def test_llm_schema_omits_backend_derived_beat_fields_and_rebuilds_internal_fields():
+    schema = StoryboardLLMOutput.model_json_schema()
+    llm_beat_schema = schema["$defs"]["StoryboardLLMVisualBeat"]
+    llm_fields = set(llm_beat_schema["properties"])
+
+    assert {"scene_id", "order"}.issubset(llm_fields)
+    assert not {
+        "start_time",
+        "end_time",
+        "duration_seconds",
+        "start_word_index",
+        "end_word_index",
+        "timing_type",
+        "image_prompt",
+        "final_prompt",
+    }.intersection(llm_fields)
+
+    # Keep the persisted model compatible with aligned and older storyboard data.
+    assert {
+        "start_time",
+        "end_time",
+        "duration_seconds",
+        "start_word_index",
+        "end_word_index",
+        "timing_type",
+        "image_prompt",
+        "final_prompt",
+    }.issubset(VisualBeat.model_fields)
+
+    parsed = StoryboardLLMOutput.model_validate(
+        {
+            "scenes": [
+                {
+                    "narration": "The bell rings.",
+                    "visual_intent": "action_event",
+                    "visual_beats": [
+                        {
+                            "id": "beat_1_1",
+                            "scene_id": "1",
+                            "order": 1,
+                            "narration_text": "The bell rings.",
+                            "visual_description": "A bell vibrates in the tower.",
+                            "visual_intent": "action_event",
+                            "motion": {"movement": "push_in", "intensity": "subtle"},
+                            # Old/derived fields are tolerated on input but aren't in the LLM schema.
+                            "start_time": 1.2,
+                            "end_time": 2.4,
+                            "duration_seconds": 1.2,
+                            "start_word_index": 0,
+                            "end_word_index": 2,
+                            "timing_type": "aligned",
+                            "image_prompt": "A bell vibrates in the tower.",
+                            "final_prompt": "model-composed prompt should be ignored",
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    normalized = normalize_scene_visual_beats(
+        parsed.scenes[0].visual_beats,
+        scene_index=1,
+        fallback_scene=parsed.scenes[0],
+        require_motion=True,
+    )[0]
+
+    assert normalized.scene_id == "1"
+    assert normalized.order == 1
+    assert normalized.start_time is None
+    assert normalized.end_time is None
+    assert normalized.duration_seconds is None
+    assert normalized.start_word_index is None
+    assert normalized.end_word_index is None
+    assert normalized.timing_type == "unassigned"
+    assert normalized.image_prompt == normalized.visual_description
+    assert normalized.final_prompt is None
+
+    legacy_only_prompt = StoryboardLLMOutput.model_validate(
+        {
+            "scenes": [
+                {
+                    "narration": "A legacy beat.",
+                    "visual_intent": "detail_focus",
+                    "visual_beats": [
+                        {
+                            "visual_intent": "detail_focus",
+                            "image_prompt": "Legacy description only.",
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    assert legacy_only_prompt.scenes[0].visual_beats[0].visual_description == "Legacy description only."
+
+
 def test_ensuring_beat_ordering_remains_stable():
     """9. Ensuring beat ordering remains stable and sequentially ordered."""
     raw_unordered = [

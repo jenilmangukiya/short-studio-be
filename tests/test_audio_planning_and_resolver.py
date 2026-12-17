@@ -550,6 +550,252 @@ def test_music_substitution_cannot_replace_explicit_piano_but_dark_drone_still_m
     assert drone_result.selected_asset_id == "music_dark_mystery"
 
 
+def test_scribble_dirt_slide_does_not_match_gravel_footstep_by_material_overlap(tmp_path):
+    """Use the saved Scribble slide intention against an isolated, temporary catalog."""
+    cat, lib_dir = _build_fixture_catalog(tmp_path)
+    _register_synthetic_asset(
+        cat, lib_dir,
+        asset_id="sfx_footstep_gravel_scribble_fixture",
+        name="Single Footstep on Gravel",
+        asset_type="sfx",
+        duration_sec=0.7,
+        freq=210.0,
+        description="Clean isolated footstep crunching on loose gravel.",
+        tags=["footstep", "footsteps", "gravel", "crunch", "path", "step", "walking"],
+        environments=["trail", "outdoor", "road", "courtyard"],
+        events=["footstep", "walking"],
+        creative_uses=["dirt_road_step", "railroad_ballast_step"],
+    )
+
+    # Relevant identity, events, and context copied from the saved beat_7_2 intention.
+    dirt_slide = AudioIntention(
+        intention_id="sfx_scribble_dirt_slide",
+        asset_type="sfx",
+        description="A short scrape and cascade of loose dirt as someone slides down a slope.",
+        identity_tags=["dirt", "gravel", "sliding"],
+        events=["sliding"],
+        environments=["earthen slope"],
+        anchor=AudioTimingAnchor(kind="beat_start", beat_id="beat_7_2", scene_index=7),
+        playback=AudioPlaybackIntent(behavior="one_shot"),
+        allow_creative_substitution=True,
+    )
+    resolver = AudioResolver(catalog=cat, auto_discovery_enabled=False)
+
+    # Shared dirt/gravel vocabulary and the footstep's curated dirt-road use are not
+    # enough to convert a walking transient into a sliding cascade.
+    footstep_only = resolver.resolve_plan([dirt_slide]).items[0]
+    assert footstep_only.status == "unresolved_no_match"
+    assert footstep_only.selected_asset_id is None
+
+    _register_synthetic_asset(
+        cat, lib_dir,
+        asset_id="sfx_soil_slide_scribble_fixture",
+        name="Loose Soil Sliding Down a Slope",
+        asset_type="sfx",
+        duration_sec=2.5,
+        freq=125.0,
+        description="Short scrape and cascade of soil, dirt, and gravel sliding down an earthen slope.",
+        tags=["soil", "dirt", "gravel", "slide", "sliding", "cascade", "scrape"],
+        environments=["earthen slope", "outdoor"],
+        events=["soil_slide", "sliding"],
+    )
+    with_slide_asset = resolver.resolve_plan([dirt_slide]).items[0]
+    assert with_slide_asset.status == "resolved"
+    assert with_slide_asset.selected_asset_id == "sfx_soil_slide_scribble_fixture"
+
+
+def test_scribble_missing_action_intentions_choose_action_specific_assets(tmp_path):
+    """Saved Scribble SFX intentions resolve by action, not just shared material words."""
+    cat, lib_dir = _build_fixture_catalog(tmp_path)
+    candidates = [
+        (
+            "sfx_scribble_pencil_fixture", "Pencil Rapid Scribble",
+            "Short pencil strokes scratching and drawing on paper.",
+            ["pencil", "paper", "scratching", "drawing"], ["drawing", "pencil_scribble"], [],
+        ),
+        (
+            "sfx_scribble_eraser_fixture", "Rubber Eraser Rubbing on Paper",
+            "Dry rubber eraser strokes rubbing pencil marks from paper.",
+            ["eraser", "rubber", "paper", "rubbing"], ["erasing"], [],
+        ),
+        (
+            "sfx_scribble_collapse_fixture", "Pavement Fracture and Falling Debris",
+            "Sharp pavement cracking followed by a brief crumble of road and earth debris.",
+            ["pavement", "earth", "cracking", "rubble", "road", "debris"],
+            ["road_collapse", "falling_debris"], ["street"],
+        ),
+        (
+            "sfx_scribble_slide_fixture", "Loose Dirt and Gravel Sliding Down a Slope",
+            "Short scrape and cascade of loose dirt and gravel sliding down an earthen slope.",
+            ["dirt", "gravel", "loose", "sliding", "scrape", "cascade"],
+            ["soil_slide", "sliding"], ["earthen_slope"],
+        ),
+        (
+            "sfx_scribble_rope_fixture", "Braided Rope Tightening Under Strain",
+            "Fiber rope slides against rough bark and tightens with a soft strain.",
+            ["fiber_rope", "bark", "friction", "tightening", "strain"],
+            ["tying_rope", "pulling_rope_taut"], ["outdoors"],
+        ),
+        (
+            "sfx_scribble_bus_move_fixture", "Bus Chassis Creak and Body Rattle",
+            "A strained metal creak and low bus-body rattle as the vehicle slips over loose dirt.",
+            ["vehicle_metal", "creak", "body_rattle", "dirt", "bus"],
+            ["bus_slipping", "dirt_sliding"], ["sinkhole"],
+        ),
+        (
+            "sfx_scribble_bus_door_fixture", "Bus Drops and Door Swings Open",
+            "A bus-body thud into earth followed by a short metal door swing and rattle.",
+            ["vehicle_metal", "earth", "thud", "door_rattle", "bus"],
+            ["bus_drops", "door_swings_open"], ["sinkhole"],
+        ),
+    ]
+    for index, (asset_id, name, description, tags, events, environments) in enumerate(candidates):
+        _register_synthetic_asset(
+            cat, lib_dir,
+            asset_id=asset_id,
+            name=name,
+            asset_type="sfx",
+            duration_sec=1.2,
+            freq=230.0 + 35.0 * index,
+            description=description,
+            tags=tags,
+            events=events,
+            environments=environments,
+        )
+
+    # The intentionally unsuitable alternative shares the exact dirt/gravel terms
+    # and the existing curated road-step use, but it remains a walking transient.
+    _register_synthetic_asset(
+        cat, lib_dir,
+        asset_id="sfx_scribble_gravel_footstep_distractor",
+        name="Single Footstep on Gravel",
+        asset_type="sfx",
+        duration_sec=0.7,
+        freq=205.0,
+        description="Clean isolated footstep crunching on loose dirt and gravel.",
+        tags=["footstep", "footsteps", "dirt", "gravel", "crunch", "step", "walking"],
+        environments=["outdoor", "road"],
+        events=["footstep", "walking"],
+        creative_uses=["dirt_road_step", "railroad_ballast_step"],
+    )
+    _register_synthetic_asset(
+        cat, lib_dir,
+        asset_id="sfx_scribble_generic_metal_creak_distractor",
+        name="Generic Metal Door Creak",
+        asset_type="sfx",
+        duration_sec=1.2,
+        freq=155.0,
+        description="A metal door creaks and rattles on its hinge.",
+        tags=["metal", "door", "creak", "rattle"],
+        events=["door_creak"],
+    )
+
+    saved_core = [
+        (
+            "sfx_pencil_drawing", "Short, uneven pencil strokes scratching across paper.",
+            ["pencil", "paper", "scratching"], ["drawing"], [], True,
+        ),
+        (
+            "sfx_eraser_friction", "A few close, dry rubber eraser strokes against paper.",
+            ["eraser", "paper", "rubbing"], ["erasing"], [], False,
+        ),
+        (
+            "sfx_road_collapse", "A sharp pavement fracture followed by a heavy, brief crumble of road and earth.",
+            ["pavement", "earth", "cracking", "rubble"], ["road collapse", "falling debris"], ["street"], True,
+        ),
+        (
+            "sfx_scribble_dirt_slide", "A short scrape and cascade of loose dirt as someone slides down a slope.",
+            ["dirt", "gravel", "sliding"], ["sliding"], ["earthen slope"], True,
+        ),
+        (
+            "sfx_rope_tree", "Braided fiber rope sliding against rough bark and tightening with a soft strain.",
+            ["fiber rope", "bark", "friction"], ["tying rope", "pulling rope taut"], ["outdoors"], True,
+        ),
+        (
+            "sfx_bus_slips", "A strained metal creak and low body rattle over a brief slide of loose dirt.",
+            ["vehicle metal", "creak", "dirt"], ["bus slipping", "dirt sliding"], ["sinkhole"], True,
+        ),
+        (
+            "sfx_bus_drop_door", "A heavy bus-body thud into earth followed by a short metal door swing and rattle.",
+            ["vehicle metal", "earth", "thud", "door rattle"], ["bus drops", "door swings open"], ["sinkhole"], True,
+        ),
+    ]
+    intentions = [
+        AudioIntention(
+            intention_id=intention_id,
+            asset_type="sfx",
+            description=description,
+            identity_tags=identity_tags,
+            events=events,
+            environments=environments,
+            anchor=AudioTimingAnchor(kind="beat_start", beat_id="beat_7_2", scene_index=7),
+            playback=AudioPlaybackIntent(behavior="one_shot"),
+            allow_creative_substitution=allow_creative,
+        )
+        for intention_id, description, identity_tags, events, environments, allow_creative in saved_core
+    ]
+    plan = AudioResolver(catalog=cat, auto_discovery_enabled=False).resolve_plan(intentions)
+    selected = {item.intention.intention_id: item.selected_asset_id for item in plan.items}
+    assert selected == {
+        "sfx_pencil_drawing": "sfx_scribble_pencil_fixture",
+        "sfx_eraser_friction": "sfx_scribble_eraser_fixture",
+        "sfx_road_collapse": "sfx_scribble_collapse_fixture",
+        "sfx_scribble_dirt_slide": "sfx_scribble_slide_fixture",
+        "sfx_rope_tree": "sfx_scribble_rope_fixture",
+        "sfx_bus_slips": "sfx_scribble_bus_move_fixture",
+        "sfx_bus_drop_door": "sfx_scribble_bus_door_fixture",
+    }
+
+
+def test_curated_scribble_substitutions_and_exact_footsteps_remain_resolvable(tmp_path):
+    """The action guard preserves normal steps and an explicit hull-groan creative use."""
+    cat, lib_dir = _build_fixture_catalog(tmp_path)
+    _register_synthetic_asset(
+        cat, lib_dir,
+        asset_id="sfx_footstep_gravel_creative_fixture",
+        name="Single Footstep on Gravel",
+        asset_type="sfx",
+        duration_sec=0.7,
+        freq=210.0,
+        description="Clean isolated footstep crunching on loose gravel.",
+        tags=["footstep", "footsteps", "gravel", "crunch", "step", "walking"],
+        environments=["outdoor", "road"],
+        events=["footstep", "walking"],
+        creative_uses=["dirt_road_step"],
+    )
+    resolver = AudioResolver(catalog=cat, auto_discovery_enabled=False)
+
+    dirt_road_step = AudioIntention(
+        intention_id="sfx_dirt_road_step",
+        asset_type="sfx",
+        description="Footstep crunching on a dirt road.",
+        identity_tags=["footstep", "dirt", "road"],
+        events=["footstep"],
+        environments=["outdoor", "road"],
+        anchor=AudioTimingAnchor(kind="beat_start", beat_id="beat_1_1"),
+        playback=AudioPlaybackIntent(behavior="one_shot"),
+        allow_creative_substitution=True,
+    )
+    step_result = resolver.resolve_plan([dirt_road_step]).items[0]
+    assert step_result.status == "resolved"
+    assert step_result.selected_asset_id == "sfx_footstep_gravel_creative_fixture"
+
+    ship_hull_groan = AudioIntention(
+        intention_id="sfx_ship_hull_groan",
+        asset_type="sfx",
+        description="A heavy wooden ship hull groaning under strain.",
+        identity_tags=["ship", "hull", "groan"],
+        events=["ship_hull_groan"],
+        environments=["ship"],
+        anchor=AudioTimingAnchor(kind="beat_start", beat_id="beat_1_2"),
+        playback=AudioPlaybackIntent(behavior="one_shot"),
+        allow_creative_substitution=True,
+    )
+    groan_result = resolver.resolve_plan([ship_hull_groan]).items[0]
+    assert groan_result.status == "resolved"
+    assert groan_result.selected_asset_id == "sfx_wood_creak_heavy"
+
+
 def test_video_bible_music_cues_merge_without_duplication():
     vb_dir = AudioDirection(
         use_background_music=True,

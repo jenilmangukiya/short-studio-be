@@ -47,6 +47,7 @@ from sqlalchemy.pool import StaticPool
 from app.audio.ai_planner import (
     AudioPlanningLLMOutput,
     build_audio_plan_prompt,
+    get_available_sfx_titles,
     load_audio_plan_prompt_template,
     plan_and_resolve_audio_for_storyboard,
 )
@@ -747,7 +748,7 @@ def test_build_audio_plan_prompt_includes_full_context_and_excludes_visual_leaka
         voiceover_data={"voiceover": {"total_duration_seconds": 5.25, "items": [{"index": 1, "duration_seconds": 5.25}]}},
     )
 
-    assert pre_ver.startswith("audio-plan-v5:")
+    assert pre_ver.startswith("audio-plan-v6:")
     assert post_ver == pre_ver
 
     for label, prompt in [("pre_vo", pre_vo_prompt), ("post_vo", post_vo_prompt)]:
@@ -769,7 +770,7 @@ def test_adaptive_sound_design_policy_is_aligned_in_video_bible_and_audio_planne
     audio_prompt, audio_version = load_audio_plan_prompt_template()
     bible_prompt, bible_version = load_video_bible_prompt_template()
 
-    assert audio_version.startswith("audio-plan-v5:")
+    assert audio_version.startswith("audio-plan-v6:")
     assert bible_version.startswith("vb-rules-")
     for expected in (
         "Plan the Listening Experience First",
@@ -804,6 +805,112 @@ def test_adaptive_sound_design_policy_is_aligned_in_video_bible_and_audio_planne
 
     # Remove the former instruction that privileged multiple section-specific cues.
     assert "always choose `'custom_music'` whenever" not in audio_prompt.lower()
+
+
+def test_sfx_title_hints_are_optional_deduplicated_and_versioned() -> None:
+    base = {
+        "topic": "A careful test",
+        "script_narration": "A small sound marks the discovery.",
+        "scenes": [],
+        "video_bible_data": None,
+        "creative_direction_data": None,
+        "voiceover_data": None,
+    }
+    prompt, version = build_audio_plan_prompt(
+        **base,
+        available_sfx_titles=["Soft Whoosh", "Button Click", "Soft Whoosh", "  "],
+    )
+    assert "### Available Sound-Effect Titles (Names Only)" in prompt
+    assert "- Button Click\n- Soft Whoosh" in prompt
+    assert prompt.count("Soft Whoosh") == 1
+    assert "local_asset_id" not in prompt
+    assert "never add a cue just because a title is available" in prompt.lower()
+    assert version.startswith("audio-plan-v6:")
+    assert ":sfx-titles-" in version
+
+    changed_prompt, changed_version = build_audio_plan_prompt(
+        **base,
+        available_sfx_titles=["Soft Whoosh"],
+    )
+    assert changed_prompt != prompt
+    assert changed_version != version
+
+
+def test_available_sfx_title_inventory_uses_only_eligible_sfx(tmp_path: Path) -> None:
+    catalog = AudioLibraryCatalog(tmp_path / "eligible_sfx_titles")
+    samples = _make_tone_stereo(0.5, (660.0,), amp=0.12)
+    _register_synth(
+        catalog,
+        asset_id="sfx_eligible_whoosh",
+        asset_type="sfx",
+        rel_path="sfx/whoosh.wav",
+        samples=samples,
+    )
+    _register_synth(
+        catalog,
+        asset_id="mus_not_an_sfx_title",
+        asset_type="music",
+        rel_path="music/music.wav",
+        samples=_make_tone_stereo(0.5, (770.0,), amp=0.12),
+    )
+    _register_synth(
+        catalog,
+        asset_id="sfx_unverified_click",
+        asset_type="sfx",
+        rel_path="sfx/click.wav",
+        samples=_make_tone_stereo(0.5, (880.0,), amp=0.12),
+    )
+    catalog.update_asset_metadata(
+        "sfx_unverified_click",
+        license_updates={"verification_status": "unverified"},
+    )
+
+    titles = get_available_sfx_titles(catalog)
+    assert titles == ["Sfx Eligible Whoosh"]
+
+
+def test_storyboard_audio_planner_sends_catalog_titles_to_its_llm(tmp_path: Path) -> None:
+    catalog = AudioLibraryCatalog(tmp_path / "storyboard_sfx_title_prompt")
+    samples = _make_tone_stereo(0.5, (500.0,), amp=0.12)
+    _register_synth(
+        catalog,
+        asset_id="sfx_soft_whoosh",
+        asset_type="sfx",
+        rel_path="sfx/whoosh.wav",
+        samples=samples,
+    )
+    llm = MagicMock()
+    llm.provider_name = "mock"
+    llm.model = "mock-model"
+    llm.generate_structured.return_value = LLMResult(
+        output=AudioPlanningLLMOutput(
+            music_decision="omit_music",
+            sound_design_decision="intentional_silence",
+            audio_intentions=[],
+        ),
+        provider="mock",
+        model="mock-model",
+        input_tokens=1,
+        output_tokens=1,
+        latency_seconds=0.01,
+    )
+
+    result = plan_and_resolve_audio_for_storyboard(
+        llm=llm,
+        topic="A quiet discovery",
+        script_narration="She opened the box and found a letter.",
+        scenes=[],
+        video_bible_data={"audio_direction": {"use_background_music": False}},
+        creative_direction_data=None,
+        voiceover_data=None,
+        audio_catalog=catalog,
+    )
+
+    sent_prompt = llm.generate_structured.call_args.kwargs["prompt"]
+    assert "Sfx Soft Whoosh" in sent_prompt
+    assert "Available Sound-Effect Titles (Names Only)" in sent_prompt
+    assert result.prompt_version.startswith("audio-plan-v6:")
+    assert ":sfx-titles-" in result.prompt_version
 
 
 # ---------------------------------------------------------------------------

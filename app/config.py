@@ -15,10 +15,10 @@ class Settings(BaseSettings):
     llm_provider: str = "mock"
     llm_timeout_seconds: float = 120.0
     llm_operation_timeout_seconds: float = 300.0
-    llm_timeout_seconds_storyboard: float = 300.0
-    llm_operation_timeout_seconds_storyboard: float = 360.0
+    llm_timeout_seconds_storyboard: float = 480.0
+    llm_operation_timeout_seconds_storyboard: float = 600.0
     pipeline_stage_attempt_timeout_seconds: float = 900.0
-    storyboard_stage_attempt_timeout_seconds: float = 600.0
+    storyboard_stage_attempt_timeout_seconds: float = 720.0
     queue_retryable_max_attempts: int = 2
     queue_retry_max_delay_seconds: float = 300.0
     llm_max_output_tokens: int = 16384

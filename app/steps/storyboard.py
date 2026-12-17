@@ -407,6 +407,67 @@ class SceneInput(BaseModel):
     )
 
 
+class StoryboardLLMVisualBeat(BaseModel):
+    """Fields the visual storyboard model must decide for one beat.
+
+    Timing, the legacy ``image_prompt`` alias, and the composed ``final_prompt`` stay
+    on the persisted VisualBeat model, but are computed or populated by the backend.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = Field(default="", description="Unique beat identifier, e.g. 'beat_1_1'")
+    scene_id: str = Field(default="", description="Parent scene identifier")
+    order: int = Field(default=1, ge=1, description="1-based position within the scene")
+    narration_text: str = Field(default="", description="Exact narration phrase assigned to this beat")
+    visual_description: str = Field(
+        description="Clear description of what should be visually visible during this moment"
+    )
+    visual_intent: VisualIntentType = Field(description="Structured visual intent for this beat")
+    visual_purpose: str = Field(default="", description="Why this visual moment exists in the story")
+    shot_type: ShotType = Field(default="medium", description="Camera framing for this visual beat")
+    camera_angle: str = Field(default="eye-level", description="Camera angle or perspective")
+    focal_point: str = Field(default="", description="Primary subject or detail viewers should notice")
+    visual_technique: VisualTechniqueType = Field(
+        default="cinematic_illustration", description="Canonical visual presentation technique"
+    )
+    image_strategy: ImageStrategy = Field(
+        default="new_image", description="Image strategy planning hint"
+    )
+    source_image_id: str | None = Field(default=None, description="Referenced image when reusing an image")
+    entity_bindings: EntityBindings | None = Field(default=None, description="Bound Video Bible entity IDs")
+    motion: BeatMotionPlan | None = Field(default=None, description="Camera motion plan for this beat")
+    character_state: CharacterState | None = Field(default=None, description="Character pose and action")
+    environment_state_override: str | None = Field(default=None, description="Environment state override")
+    transition_from_previous: str = Field(default="same_scene_reframe", description="Transition into this beat")
+    continuity_intent: str = Field(default="", description="Directorial intent for visual continuity")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_legacy_image_prompt(cls, data: Any) -> Any:
+        """Read older cached responses that only have image_prompt without advertising it to the LLM."""
+        if isinstance(data, BaseModel):
+            data = data.model_dump()
+        if isinstance(data, dict) and not data.get("visual_description") and data.get("image_prompt"):
+            data = {**data, "visual_description": data["image_prompt"]}
+        return data
+
+
+class StoryboardLLMScene(SceneInput):
+    """LLM scene shape using the lean model-facing beat schema."""
+
+    visual_beats: list[StoryboardLLMVisualBeat] = Field(
+        default_factory=list,
+        description="Ordered list of visual beats (shots) within this scene",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_existing_scene_model(cls, data: Any) -> Any:
+        """Keep internal callers and cached SceneInput instances readable by the LLM DTO."""
+        return data.model_dump() if isinstance(data, BaseModel) else data
+
+
 def normalize_scene_visual_beats(
     raw_beats: list[VisualBeat | dict[str, Any]] | None,
     scene_index: int,
@@ -453,6 +514,8 @@ def normalize_scene_visual_beats(
     normalized: list[VisualBeat] = []
     for item in raw_beats:
         if isinstance(item, VisualBeat):
+            b_dict = item.model_dump()
+        elif isinstance(item, BaseModel):
             b_dict = item.model_dump()
         elif isinstance(item, dict):
             b_dict = dict(item)
@@ -576,7 +639,7 @@ class StoryboardLLMOutput(BaseModel):
             "Leave empty if scenes take place across varied environments."
         ),
     )
-    scenes: list[SceneInput] = Field(
+    scenes: list[StoryboardLLMScene] = Field(
         description="List of consecutive narrative scenes covering the entire narration verbatim"
     )
 
@@ -2208,7 +2271,7 @@ def generate_storyboard_step(
     total_think_tokens: int | None = None
     total_latency = 0.0
     attempts = 1
-    raw_scenes: list[SceneInput]
+    raw_scenes: list[SceneInput | StoryboardLLMScene]
     subject_anchor: str = ""
     environment_anchor: str = ""
 

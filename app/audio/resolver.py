@@ -527,6 +527,13 @@ _SINGLE_EVENT_TOKENS: frozenset[str] = frozenset({
     "swell",
 })
 
+_FOOTSTEP_ACTION_TOKENS: frozenset[str] = frozenset({
+    "footstep", "footsteps", "step", "steps", "walking", "walk", "stride", "strides",
+})
+_GROUND_SLIDE_ACTION_TOKENS: frozenset[str] = frozenset({
+    "slide", "slides", "sliding", "slid", "landslide", "soil_slide", "dirt_slide",
+})
+
 
 def _raw_tokens(items: list[str] | str) -> set[str]:
     """Extract lowercase raw word/snake tokens without stripping underscores completely."""
@@ -1744,6 +1751,26 @@ class AudioResolver:
         q_events = set(split_positive_and_negated_terms(list(intention.events or []), strip_media_filler=True)[0])
         q_moods = set(split_positive_and_negated_terms(list(intention.moods or []), strip_media_filler=True)[0])
         q_desc = set(_extract_query_tokens(intention.description or ""))
+
+        # Material overlap alone must not turn a footstep into a ground-slide action
+        # (for example, gravel/dirt words on both sides). Keep explicit, curated
+        # creative_uses as the opt-in escape hatch for a deliberately approved match.
+        if intention.asset_type == "sfx":
+            q_action = q_identity | q_events
+            asset_action = a_name | a_tags | a_events
+            asks_for_slide = bool(q_action & _GROUND_SLIDE_ACTION_TOKENS)
+            asks_for_step = bool(q_action & _FOOTSTEP_ACTION_TOKENS)
+            asset_is_slide = bool(asset_action & _GROUND_SLIDE_ACTION_TOKENS)
+            asset_is_step = bool(asset_action & _FOOTSTEP_ACTION_TOKENS)
+            explicit_action_use = bool(a_creative & _GROUND_SLIDE_ACTION_TOKENS)
+            if asks_for_slide and asset_is_step and not (
+                intention.allow_creative_substitution and explicit_action_use
+            ):
+                return None
+            if asks_for_step and asset_is_slide and not (
+                intention.allow_creative_substitution and bool(a_creative & _FOOTSTEP_ACTION_TOKENS)
+            ):
+                return None
 
         # Separate primary physical sound identity/events from supporting environment modifiers
         # so verbose geographic/scene environment context boosts ranking without inflating the

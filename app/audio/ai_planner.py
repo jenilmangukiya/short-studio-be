@@ -319,6 +319,19 @@ def load_audio_plan_prompt_template(path: Path = AUDIO_PLAN_PROMPT_PATH) -> tupl
     return content, f"{label}:{digest}"
 
 
+def get_available_sfx_titles(audio_catalog: AudioLibraryCatalog | None = None) -> list[str]:
+    """Return the stable title-only list of SFX that catalog metadata marks production-eligible."""
+    catalog = audio_catalog or AudioLibraryCatalog()
+    titles = {
+        asset.name.strip()
+        for asset in catalog.load_catalog().assets
+        if asset.asset_type == "sfx"
+        and asset.name
+        and asset.is_eligible_for_production
+    }
+    return sorted(titles, key=str.casefold)
+
+
 def build_audio_plan_prompt(
     *,
     topic: str,
@@ -328,10 +341,26 @@ def build_audio_plan_prompt(
     creative_direction_data: dict[str, Any] | None,
     voiceover_data: dict[str, Any] | None,
     user_prompt: str | None = None,
+    available_sfx_titles: list[str] | None = None,
 ) -> tuple[str, str]:
-    """Assemble a concise, catalog-free prompt for canonical storyboard audio planning."""
+    """Assemble the canonical storyboard audio prompt with optional eligible SFX title hints."""
     template, prompt_version = load_audio_plan_prompt_template()
     parts: list[str] = [template, "\n---\n## Current Video Context"]
+
+    if available_sfx_titles is not None:
+        titles = sorted(
+            {title.strip() for title in available_sfx_titles if isinstance(title, str) and title.strip()},
+            key=str.casefold,
+        )
+        title_payload = json.dumps(titles, ensure_ascii=False, separators=(",", ":"))
+        title_digest = hashlib.sha256(title_payload.encode("utf-8")).hexdigest()[:8]
+        prompt_version = f"{prompt_version}:sfx-titles-{title_digest}"
+        title_lines = "\n".join(f"- {title}" for title in titles) if titles else "- None"
+        parts.append(
+            "\n### Available Sound-Effect Titles (Names Only)\n"
+            "Optional eligible local SFX suggestions:\n"
+            f"{title_lines}"
+        )
     parts.append(f"- **Topic**: {topic or 'Untitled Video'}")
 
     if isinstance(creative_direction_data, dict) and creative_direction_data:
@@ -795,6 +824,7 @@ def plan_and_resolve_audio_for_storyboard(
         creative_direction_data=creative_direction_data,
         voiceover_data=voiceover_data,
         user_prompt=user_prompt,
+        available_sfx_titles=get_available_sfx_titles(audio_catalog),
     )
 
     active_llm = llm or get_llm("storyboard")
