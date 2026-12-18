@@ -1278,6 +1278,7 @@ def test_toctou_race_old_render_fails_promotion_when_style_updated_concurrently(
 
 def test_toctou_race_old_subtitles_fails_promotion_when_style_updated_concurrently(db_session: Session, test_channel: Channel, tmp_path: Path, monkeypatch):
     """Scenario 2: Old subtitle job passes burning; style update occurs; old subtitle cannot promote file."""
+    monkeypatch.setattr(settings, "subtitle_renderer", "ffmpeg_ass")
     import threading
     import shutil
     from app.steps.subtitles import generate_subtitles_step, PipelineError
@@ -1452,6 +1453,7 @@ def test_old_image_job_attempts_to_replace_scene_image_after_newer_job_published
 
 def test_current_job_can_still_publish_normally(db_session: Session, test_channel: Channel, tmp_path: Path, monkeypatch):
     """Scenario 4: Current active job publishes render and subtitles normally without race interference."""
+    monkeypatch.setattr(settings, "subtitle_renderer", "ffmpeg_ass")
     from app.steps.render import generate_render_step
     from app.steps.subtitles import generate_subtitles_step
     from app.subtitles.mock import MockSubtitleProvider
