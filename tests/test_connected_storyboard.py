@@ -202,7 +202,7 @@ def test_compose_prompt_physical_scene_with_character_and_environment():
     assert "Dual-Circuit Motor Control Flow" not in prompt
 
     # 6. Camera direction present
-    assert "medium close up shot" in prompt
+    assert "Camera: medium close up shot, low angle" in prompt
     assert "low angle" in prompt
 
     # 7. Composition rules and length ceiling

@@ -28,6 +28,31 @@ COMPOSITION_RULES: str = (
 # Maximum sensible length for a code-assembled final prompt
 MAX_FINAL_PROMPT_LENGTH: int = 1500
 
+
+def _compact_prompt_over_length_limit(prompt: str) -> str:
+    """Remove redundant camera wording only when a composed prompt exceeds its cap.
+
+    Prompts already within the limit retain their exact wording. Long prompts keep all
+    scene and identity instructions; only repeated camera terminology and its label
+    are compacted. Remaining overlength prompts are rejected by storyboard validation.
+    """
+    if len(prompt) <= MAX_FINAL_PROMPT_LENGTH:
+        return prompt
+
+    def compact_camera(match: re.Match[str]) -> str:
+        return re.sub(
+            r"\b(angle|perspective|view)\s+\1\b",
+            r"\1",
+            match.group(0),
+            flags=re.IGNORECASE,
+        )
+
+    compacted = re.sub(r"Camera direction:[^.]*", compact_camera, prompt, count=1)
+    if len(compacted) <= MAX_FINAL_PROMPT_LENGTH:
+        return compacted
+
+    return compacted.replace("Camera direction:", "Camera:", 1)
+
 # Regex patterns for detecting scarcity, famine, and crop failure
 SCARCITY_CROP_PATTERNS: tuple[str, ...] = (
     r"\b(?:harvests?|crops?)\s+(?:failed|failing|ruined|damaged|destroyed|rotted|spoiled|withered|curled)\b",
@@ -1495,7 +1520,7 @@ def compose_final_prompt(
             video_topic=video_topic,
         )
         if connected_result:
-            return connected_result
+            return _compact_prompt_over_length_limit(connected_result)
     if isinstance(scene, dict):
         img_prompt = scene.get("image_prompt", "")
         uses_anchor = bool(scene.get("uses_anchor", False))
@@ -1616,7 +1641,7 @@ def compose_final_prompt(
         segments.append(cleaned_rules)
 
     joined = " ".join(segments)
-    return re.sub(r"\s+", " ", joined).strip()
+    return _compact_prompt_over_length_limit(re.sub(r"\s+", " ", joined).strip())
 
 
 def recompute_final_prompts(
