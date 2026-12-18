@@ -550,7 +550,7 @@ def test_serving_route_ownership_and_delivery(tmp_path, monkeypatch):
         resp = client.get(f"/videos/{video_a.id}/images/1")
         assert resp.status_code == 200
         assert resp.headers["content-type"] == "image/png"
-        assert resp.headers["etag"] == '"abcdef1234567890"'
+        assert resp.headers["etag"] == f'"{hashlib.sha256(png_bytes).hexdigest()}-abcdef1234567890"'
         assert "no-cache" in resp.headers["cache-control"]
         assert resp.content == png_bytes
 

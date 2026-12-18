@@ -1195,3 +1195,118 @@ def generate_images_step(
     final_payload = _make_payload(complete=True)
     _persist(complete=True)
     return final_payload
+
+
+def edit_single_image_step(
+    video: Video,
+    prev: dict[str, Any],
+    step: VideoStep,
+    request: dict[str, Any],
+    image_provider: BaseImageProvider | None = None,
+) -> dict[str, Any]:
+    """Create an unpublished, reference-conditioned replacement for one beat."""
+    from app.operations import ensure_active
+
+    ensure_active()
+    current = step.output if isinstance(step.output, dict) else {}
+    block = current.get("images") if isinstance(current.get("images"), dict) else {}
+    items = block.get("items") if isinstance(block.get("items"), list) else []
+    beat_id = request.get("target_beat_id")
+    item = next((it for it in items if it.get("beat_id") == beat_id or it.get("id") == beat_id), None)
+    if not item or item.get("status") != "ok" or not item.get("file"):
+        raise PipelineError("The selected generated image is no longer available")
+    storage_root = Path(settings.storage_dir).resolve()
+    source_path = (storage_root / str(item["file"])).resolve()
+    if not source_path.is_relative_to(storage_root) or not source_path.is_relative_to(storage_root / str(video.id)) or not _cached_png_is_usable(source_path, storage_root):
+        raise PipelineError("The source image path or PNG data is invalid")
+    source_bytes = source_path.read_bytes()
+    if hashlib.sha256(source_bytes).hexdigest() != request.get("source_content_sha256", hashlib.sha256(source_bytes).hexdigest()):
+        raise PipelineError("The source image content changed before this edit started")
+    live_revision = item.get("image_revision_id") or hashlib.sha256(source_bytes).hexdigest()
+    if item.get("file") != request.get("source_file") or live_revision != request.get("expected_image_revision"):
+        raise PipelineError("The selected image changed before this edit started")
+    if canonical_snapshot_hash(getattr(video, "visual_style_snapshot", None)) != request.get("visual_style_snapshot_hash"):
+        raise PipelineError("Visual style changed before this edit started")
+    original_prompt = str(item.get("prompt") or "").strip()
+    if not original_prompt:
+        raise PipelineError("The saved original resolved image prompt is missing")
+    history = list(item.get("edit_history") or [])
+    prior = [str(entry.get("feedback", "")).strip() for entry in history if isinstance(entry, dict)]
+    prior = [value for value in prior if value][-5:]
+    feedback = str(request.get("feedback") or "").strip()
+    prompt = (
+        "Edit the supplied current scene image. Preserve its composition, visual style, characters, setting, "
+        "lighting, color palette, objects, and all other details unless the feedback explicitly requests a change. "
+        "Apply only the requested change.\n\n"
+        f"Original resolved image prompt (context to preserve):\n{original_prompt}\n\n"
+        + ("Previous successful edit instructions (retain their effects):\n" + "\n".join(f"- {x}" for x in prior) + "\n\n" if prior else "")
+        + f"New user feedback:\n{feedback}"
+    )
+
+    preset = resolve_visual_style_preset(
+        snapshot=getattr(video, "visual_style_snapshot", None),
+        style_id=getattr(video, "visual_style_id", None),
+        style_version=getattr(video, "visual_style_version", None),
+    )
+    if not preset:
+        raise PipelineError("The saved visual style is not compatible with image editing")
+
+    # Gather optional style/entity refs with the same selector and capability gate as normal generation.
+    storyboard_outer = prev.get("storyboard") or {}
+    storyboard = storyboard_outer.get("storyboard") if isinstance(storyboard_outer, dict) and isinstance(storyboard_outer.get("storyboard"), dict) else storyboard_outer
+    scenes = storyboard.get("scenes", []) if isinstance(storyboard, dict) else []
+    scene = next((sc for sc in scenes if int(sc.get("index", -1)) == int(item.get("index", -2))), {})
+    beat = next((b for b in scene.get("visual_beats", []) if b.get("id") == beat_id), {})
+    optional_refs: list[bytes] = []
+    if preset.capabilities.supports_reference_images:
+        available: list[ReferenceMetadata] = []
+        vb = prev.get("video_bible") or (storyboard.get("video_bible") if isinstance(storyboard, dict) else None)
+        if isinstance(vb, dict):
+            for raw in vb.get("reference_assets") or []:
+                try:
+                    available.append(ReferenceMetadata.normalize(raw))
+                except Exception:
+                    continue
+        for role, asset in (("style", preset.assets.style_benchmark), ("style", preset.assets.anatomy_reference), ("style", preset.assets.environment_reference)):
+            if asset:
+                available.append(ReferenceMetadata(entity_id=f"preset_{len(available)}", role=role, asset_path=asset, visual_style_id=preset.id, style_version=preset.version))
+        reference_budget = preset.capabilities.max_reference_budget or 0
+        if reference_budget > 1:
+            selected = select_scene_references(scene={**beat, "id": beat_id}, preset=preset, available_references=available, budget=reference_budget - 1, check_file_exists=True, storage_root=storage_root)
+            for ref in selected.selected_references:
+                ref_path = Path(ref.asset_path)
+                if not ref_path.is_absolute():
+                    ref_path = storage_root / ref_path
+                try:
+                    resolved = ref_path.resolve()
+                    if resolved.is_relative_to(storage_root) and resolved.is_file():
+                        optional_refs.append(resolved.read_bytes())
+                except OSError:
+                    continue
+
+    # Source image is mandatory even when the preset disallows optional reference assets.
+    provider = image_provider or get_image_provider(max_retries=0 if request.get("disable_retries") else None)
+    result = provider.generate(prompt=prompt, size=settings.openai_image_size or item.get("size") or "1024x1536", quality=settings.openai_image_quality or item.get("quality") or "low", reference_images=[source_bytes, *optional_refs])
+    ensure_active()
+    if not isinstance(result.image_bytes, bytes) or not result.image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise PipelineError("Image provider returned invalid PNG data")
+
+    generation_id = uuid.uuid4().hex
+    rel_path = Path(str(video.id)) / "images" / "generations" / f"{generation_id}.png"
+    absolute = (storage_root / rel_path).resolve()
+    if not absolute.is_relative_to(storage_root):
+        raise PipelineError("Generated image path escaped storage")
+    absolute.parent.mkdir(parents=True, exist_ok=True)
+    absolute.write_bytes(result.image_bytes)
+    if not _cached_png_is_usable(absolute, storage_root):
+        absolute.unlink(missing_ok=True)
+        raise PipelineError("Generated image failed PNG validation")
+
+    previous_revision = item.get("image_revision_id") or hashlib.sha256(source_bytes).hexdigest()
+    previous = {key: value for key, value in item.items() if key != "revisions"}
+    revisions = list(item.get("revisions") or [])
+    revisions.append({**previous, "image_revision_id": previous_revision, "saved_at": datetime.now(timezone.utc).isoformat()})
+    new_revision = str(uuid.uuid4())
+    edit_history = history + [{"request_id": request.get("request_id"), "feedback": feedback, "prompt": prompt, "image_revision_id": new_revision}]
+    updated = {**item, "file": rel_path.as_posix(), "image_revision_id": new_revision, "edit_request_hash": hashlib.sha256(prompt.encode()).hexdigest(), "revisions": revisions, "edit_history": edit_history, "status": "ok", "reused": False, "model": result.model, "size": result.size, "quality": result.quality, "latency_seconds": result.latency_seconds, "est_cost_usd": result.est_cost_usd, "input_tokens": result.input_tokens, "output_tokens": result.output_tokens, "total_tokens": result.total_tokens, "reused_dependents": request.get("reused_dependents", [])}
+    return {"_image_edit_result": {"item": updated, "reused_dependents": [it.get("beat_id") or it.get("id") for it in items if it is not item and (it.get("source_image_id") in (item.get("id"), item.get("beat_id")))]}}

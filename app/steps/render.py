@@ -8,6 +8,7 @@ muxing the complete continuous narration audio WAV using FFmpeg.
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import math
 from pathlib import Path
@@ -1102,6 +1103,11 @@ def generate_render_step(
     else:
         img_items = []
 
+    image_revision_fingerprint = hashlib.sha256(json.dumps(
+        sorted((str(it.get("beat_id") or it.get("id") or it.get("index")), str(it.get("image_revision_id") or it.get("file") or "")) for it in img_items if isinstance(it, dict)),
+        separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+
     valid_images: dict[int, dict[str, Any]] = {}
     for it in img_items:
         if isinstance(it, dict) and it.get("index") and it.get("status") == "ok" and it.get("file"):
@@ -1406,6 +1412,7 @@ def generate_render_step(
                 expected_execution_id=execution_id,
                 expected_job_id=getattr(step, "_job_id", None) if step is not None else None,
                 expected_lease_token=getattr(step, "_lease_token", None) if step is not None else None,
+                expected_image_revision_fingerprint=image_revision_fingerprint,
             )
             final_mp4_path = Path(promoted_u)
             video.output_path = str(final_mp4_path)
@@ -1478,6 +1485,7 @@ def generate_render_step(
                     "visual_style_id": render_start_style_id,
                     "visual_style_snapshot_hash": render_start_snapshot_hash,
                     "audio_plan_identity_hash": audio_plan_identity_hash,
+                    "image_revision_fingerprint": image_revision_fingerprint,
                     "motion_scale": motion_scale,
                     "beats_rendered": len(prev_animations),
                     "render_mode": prev_r_inner.get("render_mode", "visual_beats"),
@@ -1866,6 +1874,7 @@ def generate_render_step(
             step_name="render",
             expected_job_id=getattr(step, "_job_id", None) if step is not None else None,
             expected_lease_token=getattr(step, "_lease_token", None) if step is not None else None,
+            expected_image_revision_fingerprint=image_revision_fingerprint,
         )
         final_mp4_path = Path(promoted_path)
         video.output_path = str(final_mp4_path)
@@ -1949,6 +1958,7 @@ def generate_render_step(
                 "visual_style_id": render_start_style_id,
                 "visual_style_snapshot_hash": render_start_snapshot_hash,
                 "audio_plan_identity_hash": audio_plan_identity_hash,
+                "image_revision_fingerprint": image_revision_fingerprint,
                 "motion_scale": motion_scale,
                 "beats_rendered": total_beats_rendered,
                 "render_mode": render_mode,

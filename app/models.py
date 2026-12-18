@@ -147,5 +147,6 @@ class PipelineJob(TimestampMixin, Base):
     error: Mapped[str | None] = mapped_column(Text)
     # Current attempt operation/progress plus bounded attempt outcome metadata.
     operation_state: Mapped[dict | None] = mapped_column(JSONType, nullable=True)
+    request_payload: Mapped[dict | None] = mapped_column(JSONType, nullable=True)
 
 

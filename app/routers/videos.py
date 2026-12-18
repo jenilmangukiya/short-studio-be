@@ -1,6 +1,8 @@
 import copy
+import hashlib
 import os
 import re
+import uuid
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -19,6 +21,8 @@ from ..schemas import (
     AudioPlanRegenerateBody,
     AudioRegenerateBody,
     JobOut,
+    ImageEditBody,
+    ImageRestoreBody,
     RerunBody,
     StepApproveBody,
     StepContentUpdate,
@@ -122,6 +126,8 @@ def _serialize_job_status(job: PipelineJob, now: datetime | None = None) -> JobO
         "previous_failure_code": state.get("previous_failure_code"),
         "attempt_error": current_attempt_error,
         "previous_attempt_error": previous_attempt_error,
+        "operation_kind": (job.request_payload or {}).get("kind") if isinstance(job.request_payload, dict) else None,
+        "target_beat_id": (job.request_payload or {}).get("target_beat_id") if isinstance(job.request_payload, dict) else None,
     })
 
 
@@ -736,11 +742,119 @@ def get_beat_image(beat_id: str, video: Video = Depends(get_owned_video)):
         raise HTTPException(404, f"Image file for beat '{clean_beat_id}' does not exist on disk")
 
     prompt_hash = target.get("prompt_hash", "")
+    revision_tag = target.get("image_revision_id") or hashlib.sha256(abs_path.read_bytes()).hexdigest()
     headers = {
-        "ETag": f'"{prompt_hash}"',
+        "ETag": f'"{revision_tag}-{prompt_hash[:16]}"',
         "Cache-Control": "private, no-cache",
     }
     return FileResponse(path=str(abs_path), media_type="image/png", headers=headers)
+
+
+@router.post("/videos/{video_id}/images/beats/{beat_id}/edit", status_code=202)
+def edit_beat_image(beat_id: str, body: ImageEditBody, video: Video = Depends(get_owned_video), db: Session = Depends(get_db)):
+    """Queue one isolated edit while keeping the currently published image in place."""
+    from ..steps.images import _cached_png_is_usable
+    from ..db import acquire_video_publication_lock
+    video = acquire_video_publication_lock(db, video.id)
+    if video is None:
+        raise HTTPException(404, "Video not found")
+    clean_id = beat_id.strip()
+    if not clean_id:
+        raise HTTPException(400, "Beat ID cannot be empty")
+    images = next((s for s in video.steps if s.name == "images"), None)
+    if not images or images.status not in ("done", "awaiting_approval") or not isinstance(images.output, dict):
+        raise HTTPException(409, "Images must be successfully generated before editing a beat")
+    block = images.output.get("images") if isinstance(images.output.get("images"), dict) else {}
+    items = block.get("items") if isinstance(block.get("items"), list) else []
+    target = next((it for it in items if it.get("beat_id") == clean_id or it.get("id") == clean_id), None)
+    if not target or target.get("status") != "ok" or not target.get("file"):
+        raise HTTPException(404, "Generated image beat not found")
+    if body.expected_image_revision and body.expected_image_revision != (target.get("image_revision_id") or "legacy"):
+        raise HTTPException(409, "Image changed; refresh before editing")
+    from ..styles import resolve_visual_style_preset
+    preset = resolve_visual_style_preset(video.visual_style_snapshot, video.visual_style_id, video.visual_style_version)
+    if not preset:
+        raise HTTPException(409, "Saved visual style is incompatible with image editing")
+    root = Path(settings.storage_dir).resolve()
+    source = (root / str(target["file"])).resolve()
+    if not source.is_relative_to(root) or not source.is_relative_to(root / str(video.id)) or not _cached_png_is_usable(source, root):
+        raise HTTPException(409, "Saved source image is missing, unsafe, or invalid")
+    active = db.scalar(select(PipelineJob).where(PipelineJob.video_id == video.id, PipelineJob.status.in_(["queued", "running"])))
+    if active:
+        raise HTTPException(409, "Wait for the active video operation to finish before editing an image")
+    revision = target.get("image_revision_id") or hashlib.sha256(source.read_bytes()).hexdigest()
+    request = {
+        "kind": "image_edit", "request_id": str(uuid.uuid4()), "target_beat_id": clean_id,
+        "feedback": body.feedback, "source_file": target["file"], "expected_image_revision": revision,
+        "disable_retries": body.disable_retries,
+        "source_content_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        "visual_style_id": video.visual_style_id, "visual_style_version": video.visual_style_version,
+        "visual_style_snapshot_hash": canonical_snapshot_hash(video.visual_style_snapshot),
+        "previous_images_status": images.status,
+        "previous_video_status": video.status,
+        "reused_dependents": [it.get("beat_id") or it.get("id") for it in items if it is not target and it.get("source_image_id") in (target.get("id"), target.get("beat_id"))],
+    }
+    try:
+        job = enqueue_step_job(
+            db, video.id, "images", run_all=False, allow_self_awaiting_approval=True,
+            max_attempts=1 if body.disable_retries else 3,
+            request_payload=request,
+        )
+    except (JobConflictError, pipeline.PipelineError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return _serialize_job_status(job)
+
+
+@router.post("/videos/{video_id}/images/beats/{beat_id}/restore", status_code=200)
+def restore_beat_image(beat_id: str, body: ImageRestoreBody, video: Video = Depends(get_owned_video), db: Session = Depends(get_db)):
+    """Restore a prior file revision without changing any other scene image."""
+    from sqlalchemy.orm.attributes import flag_modified
+    from ..db import acquire_video_publication_lock
+    from ..steps.images import _cached_png_is_usable
+    locked = acquire_video_publication_lock(db, video.id)
+    images = next((s for s in locked.steps if s.name == "images"), None) if locked else None
+    if not images or images.status not in ("done", "awaiting_approval") or not isinstance(images.output, dict):
+        raise HTTPException(409, "Images are not available to restore")
+    block = images.output.get("images") if isinstance(images.output.get("images"), dict) else {}
+    items = list(block.get("items") or [])
+    target = next((it for it in items if it.get("beat_id") == beat_id or it.get("id") == beat_id), None)
+    if not target:
+        raise HTTPException(404, "Generated image beat not found")
+    if body.expected_image_revision and body.expected_image_revision != (target.get("image_revision_id") or "legacy"):
+        raise HTTPException(409, "Image changed; refresh before restoring")
+    active = db.scalar(select(PipelineJob).where(PipelineJob.video_id == video.id, PipelineJob.status.in_(["queued", "running"])))
+    if active:
+        raise HTTPException(409, "Wait for the active video operation to finish before restoring an image")
+    revision = next((r for r in target.get("revisions", []) if r.get("image_revision_id") == body.revision_id), None)
+    if not revision or not revision.get("file"):
+        raise HTTPException(404, "Image revision not found")
+    root = Path(settings.storage_dir).resolve()
+    restore_path = (root / revision["file"]).resolve()
+    if not restore_path.is_relative_to(root) or not restore_path.is_relative_to(root / str(video.id)) or not _cached_png_is_usable(restore_path, root):
+        raise HTTPException(409, "Saved revision is missing, unsafe, or invalid")
+    current_path = (root / str(target.get("file") or "")).resolve()
+    if not current_path.is_relative_to(root) or not current_path.is_relative_to(root / str(video.id)) or not _cached_png_is_usable(current_path, root):
+        raise HTTPException(409, "Current image is missing, unsafe, or invalid")
+    current_revision = target.get("image_revision_id") or hashlib.sha256(current_path.read_bytes()).hexdigest()
+    revisions = list(target.get("revisions") or [])
+    revisions.append({**{k: v for k, v in target.items() if k != "revisions"}, "image_revision_id": current_revision, "saved_at": datetime.now(timezone.utc).isoformat()})
+    dependents = [it.get("beat_id") or it.get("id") for it in items if it is not target and it.get("source_image_id") in (target.get("id"), target.get("beat_id"))]
+    updated = {**target, **revision, "revisions": revisions, "edit_history": list(target.get("edit_history") or []), "reused_dependents": dependents, "image_revision_id": str(uuid.uuid4()), "restored_from_revision_id": body.revision_id}
+    items[items.index(target)] = updated
+    output = dict(images.output)
+    output["images"] = {**block, "items": items}
+    images.output = output
+    flag_modified(images, "output")
+    pipeline.record_revision(db=db, step=images, output=output, change_summary=f"Restored image beat {beat_id}", user_prompt=None)
+    for stage in locked.steps:
+        if stage.name in ("render", "subtitles", "subtitle"):
+            stage.status = "stale"
+    locked.output_path = None
+    require_approval = (getattr(locked.channel, "settings", {}) or {}).get("require_approval", True)
+    images.status = "awaiting_approval" if require_approval else "done"
+    locked.status = "in_progress"
+    db.commit()
+    return {"status": "restored", "beat_id": beat_id, "image_revision_id": updated["image_revision_id"]}
 
 
 @router.get("/videos/{video_id}/images/{index}")
@@ -775,8 +889,9 @@ def get_scene_image(index: int, video: Video = Depends(get_owned_video)):
         raise HTTPException(404, f"Image file for scene {index} does not exist on disk")
 
     prompt_hash = target.get("prompt_hash", "")
+    revision_tag = target.get("image_revision_id") or hashlib.sha256(abs_path.read_bytes()).hexdigest()
     headers = {
-        "ETag": f'"{prompt_hash}"',
+        "ETag": f'"{revision_tag}-{prompt_hash[:16]}"',
         "Cache-Control": "private, no-cache",
     }
     return FileResponse(path=str(abs_path), media_type="image/png", headers=headers)

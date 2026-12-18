@@ -1,4 +1,6 @@
 from typing import Any
+import hashlib
+import json
 from sqlalchemy import create_engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
@@ -44,6 +46,17 @@ def acquire_video_publication_lock(session, video_id):
     )
 
 
+def _image_revision_fingerprint(video) -> str:
+    images_step = next((step for step in (getattr(video, "steps", None) or []) if step.name == "images"), None)
+    output = images_step.output if images_step and isinstance(images_step.output, dict) else {}
+    items = ((output.get("images") or {}).get("items") or []) if isinstance(output.get("images"), dict) else []
+    identity = sorted(
+        (str(item.get("beat_id") or item.get("id") or item.get("index")), str(item.get("image_revision_id") or item.get("file") or ""))
+        for item in items if isinstance(item, dict)
+    )
+    return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 def atomic_promote_file(
     temp_path,
     final_path,
@@ -56,6 +69,7 @@ def atomic_promote_file(
     _post_commit_hook: Any = None,
     expected_job_id: Any = None,
     expected_lease_token: Any = None,
+    expected_image_revision_fingerprint: str | None = None,
 ) -> str:
     """Promote a generated file to an immutable generation path and update canonical destination.
     Guarantees that database commit failure leaves previous valid media intact and unlinks the uncommitted generation.
@@ -120,6 +134,10 @@ def atomic_promote_file(
                     raise PipelineError(
                         f"{step_name.capitalize()} job was superseded by visual style change; output discarded"
                     )
+                if step_name == "render" and expected_image_revision_fingerprint is not None and _image_revision_fingerprint(locked_vid) != expected_image_revision_fingerprint:
+                    gen_file.unlink(missing_ok=True)
+                    session.rollback()
+                    raise PipelineError("Render job was superseded by an image revision change; output discarded")
 
                 if expected_job_id is not None and expected_lease_token is not None:
                     from datetime import datetime, timezone
@@ -279,6 +297,7 @@ def atomic_promote_audio_remux(
     expected_execution_id: str | None = None,
     expected_job_id: Any = None,
     expected_lease_token: Any = None,
+    expected_image_revision_fingerprint: str | None = None,
 ) -> tuple[str, str | None]:
     """Atomically promote remuxed uncaptioned (and optional captioned) MP4 outputs under one DB lock.
 
@@ -372,6 +391,10 @@ def atomic_promote_audio_remux(
                     raise PipelineError(
                         "Audio regeneration job was superseded by a concurrent audio, motion, or visual change; output discarded"
                     )
+                if expected_image_revision_fingerprint is not None and _image_revision_fingerprint(locked_vid) != expected_image_revision_fingerprint:
+                    _cleanup_gens()
+                    session.rollback()
+                    raise PipelineError("Render job was superseded by an image revision change; output discarded")
 
                 # Atomically update authoritative generation pointers for render AND subtitles
                 locked_vid.output_path = str(gen_u)

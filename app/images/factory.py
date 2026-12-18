@@ -13,6 +13,7 @@ def get_image_provider(
     model: str | None = None,
     timeout_seconds: float | None = None,
     est_cost_usd: float | None = None,
+    max_retries: int | None = None,
 ) -> BaseImageProvider:
     """Return an instance of the configured or specified image provider.
 
@@ -40,6 +41,7 @@ def get_image_provider(
             api_key=settings.openai_image_api_key,
             timeout_seconds=timeout,
             est_cost_usd=cost,
+            max_retries=max_retries if max_retries is not None else 1,
         )
 
     raise ImageConfigError(

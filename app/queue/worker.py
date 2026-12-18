@@ -232,6 +232,7 @@ class QueueWorker:
 
                 step._job_id = job_id
                 step._lease_token = lease_token
+                step._request_payload = job.request_payload
 
                 prev_outputs = project_pipeline_outputs({
                     s.name: s.output for s in video.steps if s.status in ("done", "awaiting_approval") and s.output

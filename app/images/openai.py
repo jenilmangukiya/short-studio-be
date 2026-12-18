@@ -28,6 +28,7 @@ class OpenAIImageProvider(BaseImageProvider):
         timeout_seconds: float = 120.0,
         est_cost_usd: float | None = None,
         allow_reference_fallback: bool = False,
+        max_retries: int = 1,
     ):
         super().__init__(
             model=model or "",
@@ -36,6 +37,7 @@ class OpenAIImageProvider(BaseImageProvider):
         )
         self.api_key = api_key
         self.allow_reference_fallback = allow_reference_fallback
+        self.max_retries = max(0, int(max_retries))
         self._client = None
 
     @property
@@ -111,7 +113,7 @@ class OpenAIImageProvider(BaseImageProvider):
         """Execute one optional application retry; the OpenAI SDK retry loop is disabled."""
         import openai
 
-        max_retries = 1
+        max_retries = self.max_retries
 
         for attempt in range(max_retries + 1):
             ensure_active()

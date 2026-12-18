@@ -124,6 +124,10 @@ def h_storyboard(video, prev, step):
 
 
 def h_images(video, prev, step):
+    edit_request = getattr(step, "_request_payload", None)
+    if isinstance(edit_request, dict) and edit_request.get("kind") == "image_edit":
+        from .steps.images import edit_single_image_step
+        return edit_single_image_step(video, prev, step, edit_request)
     return generate_images_step(video, prev, step)
 
 

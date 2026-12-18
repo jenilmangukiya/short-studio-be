@@ -279,6 +279,26 @@ class JobOut(ORM):
     previous_failure_code: str | None = None
     attempt_error: str | None = None
     previous_attempt_error: str | None = None
+    operation_kind: str | None = None
+    target_beat_id: str | None = None
+
+
+class ImageEditBody(BaseModel):
+    feedback: str = Field(min_length=1, max_length=2000)
+    expected_image_revision: str | None = Field(default=None, max_length=128)
+    disable_retries: bool = False
+
+    @field_validator("feedback")
+    @classmethod
+    def feedback_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Feedback cannot be blank")
+        return value.strip()
+
+
+class ImageRestoreBody(BaseModel):
+    revision_id: str = Field(min_length=1, max_length=128)
+    expected_image_revision: str | None = Field(default=None, max_length=128)
 
 
 

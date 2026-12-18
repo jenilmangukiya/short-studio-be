@@ -3,12 +3,15 @@ Guarantees atomic enqueuing, exactly-once claiming, heartbeat lease tracking,
 and dead-letter crash recovery.
 """
 import uuid
+import hashlib
+import json
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.models import PipelineJob, Video, VideoStep
+from app.config import settings
 from app.pipeline import HANDLERS, PipelineError, record_revision
 from app.steps.creative import creative_components_from_steps
 from app.styles import canonical_snapshot_hash
@@ -41,6 +44,20 @@ def _set_attempt_state(job: PipelineJob, attempt_state: str, **fields: object) -
     job.operation_state = state
 
 
+def _restore_image_edit_stage(video: Video | None, step: VideoStep | None, request: dict) -> None:
+    """Return a failed edit to its prior status unless style changed while it ran."""
+    if video is None or step is None:
+        return
+    expected_style_hash = request.get("visual_style_snapshot_hash")
+    if expected_style_hash is not None and canonical_snapshot_hash(getattr(video, "visual_style_snapshot", None)) != expected_style_hash:
+        step.status = "stale"
+        video.status = "in_progress"
+        return
+    previous = request.get("previous_images_status", "done")
+    step.status = previous if previous in ("done", "awaiting_approval") else "done"
+    video.status = request.get("previous_video_status", "in_progress")
+
+
 def enqueue_step_job(
     db: Session,
     video_id: uuid.UUID,
@@ -48,6 +65,7 @@ def enqueue_step_job(
     run_all: bool = False,
     max_attempts: int = 3,
     allow_self_awaiting_approval: bool = False,
+    request_payload: dict | None = None,
 ) -> PipelineJob:
     """Atomically claim a step and enqueue a background execution job.
     Ensures that step status updates and job persistence commit in the exact same transaction."""
@@ -60,6 +78,15 @@ def enqueue_step_job(
     target_step = next((s for s in video.steps if s.name == step_name), None)
     if not target_step:
         raise PipelineError(f"Step '{step_name}' not found on video")
+
+    if step_name in ("render", "subtitles", "subtitle"):
+        active_image_jobs = db.scalars(select(PipelineJob).where(
+            PipelineJob.video_id == video_id,
+            PipelineJob.step_name == "images",
+            PipelineJob.status.in_(["queued", "running"]),
+        )).all()
+        if any(isinstance(job.request_payload, dict) and job.request_payload.get("kind") == "image_edit" for job in active_image_jobs):
+            raise PipelineError("Cannot render while an image edit is queued or running")
 
     # Gatekeeping check: cannot enqueue next step if any preceding step is awaiting approval
     for s in video.steps:
@@ -82,6 +109,15 @@ def enqueue_step_job(
                     "Cannot enqueue render or subtitles while storyboard audio intentions are stale "
                     "after a Video Bible audio_direction update. Regenerate audio intentions first."
                 )
+
+    # Targeted image edits serialize with every other operation on the video.
+    if isinstance(request_payload, dict) and request_payload.get("kind") == "image_edit":
+        active_video_job = db.scalar(select(PipelineJob).where(
+            PipelineJob.video_id == video_id,
+            PipelineJob.status.in_(["queued", "running"]),
+        ))
+        if active_video_job:
+            raise JobConflictError("Another video operation is active; wait before editing an image")
 
     # Check for active running or queued job for this step or video
     existing_job = db.scalar(
@@ -108,6 +144,7 @@ def enqueue_step_job(
         attempts=0,
         max_attempts=max_attempts,
         scheduled_at=_now(),
+        request_payload=request_payload,
     )
     db.add(job)
     db.commit()
@@ -304,6 +341,7 @@ def complete_job(
         if isinstance(output, dict) and isinstance(output.get("meta"), dict)
         else {}
     )
+    is_image_edit = bool(job.step_name == "images" and isinstance(job.request_payload, dict) and job.request_payload.get("kind") == "image_edit")
     is_audio_plan_only = bool(job.step_name == "storyboard" and output_meta.get("audio_plan_only") is True)
 
     # Phase 3F.1 Concurrency Protection for AI audio-only planning regeneration
@@ -359,6 +397,17 @@ def complete_job(
 
         # Phase 3E Concurrency Protection: reject outdated render/audio job if storyboard audio plan changed concurrently
         if not is_stale and job.step_name == "render":
+            expected_image_fingerprint = output_meta.get("image_revision_fingerprint")
+            if expected_image_fingerprint is not None:
+                images_step = next((s for s in video.steps if s.name == "images"), None)
+                image_items = (((images_step.output or {}).get("images") or {}).get("items") or []) if images_step and isinstance(images_step.output, dict) else []
+                current_image_fingerprint = hashlib.sha256(json.dumps(
+                    sorted((str(it.get("beat_id") or it.get("id") or it.get("index")), str(it.get("image_revision_id") or it.get("file") or "")) for it in image_items if isinstance(it, dict)),
+                    separators=(",", ":"),
+                ).encode("utf-8")).hexdigest()
+                if current_image_fingerprint != expected_image_fingerprint:
+                    is_stale = True
+        if not is_stale and job.step_name == "render":
             out_audio_hash = output_meta.get("audio_plan_identity_hash")
             if out_audio_hash is not None:
                 from app.audio.remux import compute_audio_plan_identity_hash
@@ -377,6 +426,74 @@ def complete_job(
             job.lease_expires_at = None
             db.commit()
             return False
+
+    if is_image_edit:
+        from sqlalchemy.orm.attributes import flag_modified
+        current = step.output if isinstance(step.output, dict) else {}
+        items_block = current.get("images") if isinstance(current.get("images"), dict) else {}
+        items = list(items_block.get("items") or [])
+        edit_data = output.get("_image_edit_result") if isinstance(output, dict) else None
+        if not isinstance(edit_data, dict):
+            return False
+        target = next((it for it in items if it.get("beat_id") == job.request_payload.get("target_beat_id") or it.get("id") == job.request_payload.get("target_beat_id")), None)
+        target_revision = target.get("image_revision_id") if target else None
+        if target and not target_revision and target.get("file"):
+            from pathlib import Path
+            try:
+                storage_root = Path(settings.storage_dir).resolve()
+                source_path = (storage_root / target["file"]).resolve()
+                if not source_path.is_relative_to(storage_root / str(video.id)):
+                    raise ValueError("unsafe image path")
+                target_revision = hashlib.sha256(source_path.read_bytes()).hexdigest()
+            except OSError:
+                target_revision = None
+        if not target or target_revision != job.request_payload.get("expected_image_revision") or target.get("file") != job.request_payload.get("source_file"):
+            job.status = "cancelled"
+            _set_attempt_state(job, "superseded", failure_code="image_revision_changed")
+            job.finished_at = now
+            job.lease_token = None
+            job.lease_expires_at = None
+            _restore_image_edit_stage(video, step, job.request_payload)
+            step.error = "Image edit superseded because the target revision changed"
+            db.commit()
+            return False
+        if canonical_snapshot_hash(getattr(video, "visual_style_snapshot", None)) != job.request_payload.get("visual_style_snapshot_hash"):
+            job.status = "cancelled"
+            _set_attempt_state(job, "superseded", failure_code="visual_style_changed")
+            job.finished_at = now
+            job.lease_token = None
+            job.lease_expires_at = None
+            step.status = "stale"
+            step.error = "Image edit superseded because the visual style changed"
+            video.status = "in_progress"
+            db.commit()
+            return False
+        updated = dict(edit_data["item"])
+        items[items.index(target)] = updated
+        new_output = dict(current)
+        new_output["images"] = {**items_block, "items": items}
+        new_output["meta"] = {**(current.get("meta") or {}), "image_edit_job_id": str(job.id)}
+        record_revision(db=db, step=step, output=current, change_summary=f"Before editing image for {job.request_payload.get('target_beat_id')}", user_prompt=None)
+        step.output = new_output
+        flag_modified(step, "output")
+        # Image edits change only visual deliverables. Keep storyboard, audio plan, voiceover and alignment.
+        for downstream in video.steps:
+            if downstream.name in ("render", "subtitles", "subtitle"):
+                downstream.status = "stale"
+        video.output_path = None
+        step.error = None
+        step.finished_at = now
+        channel_settings = getattr(video.channel, "settings", {}) or {}
+        require_approval = channel_settings.get("require_approval", True)
+        step.status = "awaiting_approval" if require_approval else "done"
+        video.status = "in_progress"
+        job.status = "completed"
+        _set_attempt_state(job, "completed", completed_at=now.isoformat())
+        job.finished_at = now
+        job.lease_token = None
+        job.lease_expires_at = None
+        db.commit()
+        return True
 
     # Apply step output and save version revision
     from sqlalchemy.orm.attributes import flag_modified
@@ -533,6 +650,7 @@ def fail_job(
     step = next((s for s in (video.steps if video else []) if s.name == job.step_name), None)
 
     if failure_kind in ("cancelled", "lease_lost"):
+        is_image_edit = isinstance(job.request_payload, dict) and job.request_payload.get("kind") == "image_edit"
         job.status = "cancelled"
         _set_attempt_state(
             job,
@@ -546,10 +664,13 @@ def fail_job(
         job.lease_expires_at = None
         job.error = str(error_message).strip()[:1000]
         if step and step.status == "running":
-            step.status = "stale"
+            if is_image_edit:
+                _restore_image_edit_stage(video, step, job.request_payload)
+            else:
+                step.status = "stale"
             step.error = f"[{failure_kind}]: {job.error}"
             step.finished_at = now
-        if video and video.status == "in_progress":
+        if video and video.status == "in_progress" and not is_image_edit:
             video.status = "in_progress"
         db.commit()
         return True
@@ -629,7 +750,12 @@ def fail_job(
         job.lease_token = None
         job.lease_expires_at = None
         job.error = clean_error
-        if step:
+        if step and isinstance(job.request_payload, dict) and job.request_payload.get("kind") == "image_edit":
+            _restore_image_edit_stage(video, step, job.request_payload)
+            outcome = "retry limit reached" if retryable else f"permanent {failure_kind} failure"
+            step.error = f"[Image edit failed: {outcome}]: {clean_error}"
+            step.finished_at = now
+        elif step:
             if is_pending_audio_plan and isinstance(step.output, dict):
                 # Preserve previous audio plan for reference without falsely marking it current!
                 from sqlalchemy.orm.attributes import flag_modified
@@ -652,7 +778,10 @@ def fail_job(
             step.error = f"[Dead letter after {job.attempts} attempts: {outcome}]: {clean_error}"
             step.finished_at = now
         if video:
-            video.status = "failed"
+            if isinstance(job.request_payload, dict) and job.request_payload.get("kind") == "image_edit":
+                video.status = job.request_payload.get("previous_video_status", "in_progress")
+            else:
+                video.status = "failed"
 
     db.commit()
     return True
@@ -764,10 +893,13 @@ def reap_dead_jobs(
             job.lease_expires_at = None
             job.error = diagnostic
             if step:
-                step.status = "failed"
+                if isinstance(job.request_payload, dict) and job.request_payload.get("kind") == "image_edit":
+                    _restore_image_edit_stage(video, step, job.request_payload)
+                else:
+                    step.status = "failed"
                 step.error = f"[Dead Letter]: {diagnostic}"
                 step.finished_at = now
-            if video:
+            if video and not (isinstance(job.request_payload, dict) and job.request_payload.get("kind") == "image_edit"):
                 video.status = "failed"
 
         reaped_count += 1
