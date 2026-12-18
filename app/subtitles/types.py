@@ -326,16 +326,17 @@ class SubtitleResult:
             for w_idx, w in enumerate(chunk_words):
                 w_start = float(w.start)
                 if w_idx + 1 < len(chunk_words):
-                    next_w_start = float(chunk_words[w_idx + 1].start)
-                    w_end = max(float(w.end), next_w_start)
+                    # End this full-caption state when the next word starts. Aligner end
+                    # times can overlap, and allowing that overlap stacks highlighted copies.
+                    w_end = float(chunk_words[w_idx + 1].start)
                 else:
-                    w_end = max(float(w.end), chunk_end)
+                    w_end = chunk_end
+                    if next_group_start is not None:
+                        w_end = min(w_end, next_group_start)
 
-                if next_group_start is not None and w_idx == len(chunk_words) - 1:
-                    w_end = min(w_end, next_group_start)
-
+                # Do not extend invalid or sub-centisecond intervals into the next word.
                 if w_end <= w_start:
-                    w_end = w_start + 0.08
+                    continue
 
                 parts = []
                 for idx, cw in enumerate(chunk_words):
@@ -372,7 +373,7 @@ class SubtitleResult:
                 t1 = _format_timestamp_ass(w_start)
                 t2 = _format_timestamp_ass(w_end)
                 if t1 == t2:
-                    t2 = _format_timestamp_ass(w_start + 0.08)
+                    continue
                 lines.append(f"Dialogue: 0,{t1},{t2},Default,,0,0,0,,{line_text}")
 
         return chr(10).join(lines) + chr(10)

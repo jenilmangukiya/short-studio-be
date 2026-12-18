@@ -88,6 +88,8 @@ class Settings(BaseSettings):
     # Subtitles generation settings
     subtitles_provider: str = "acoustic"  # acoustic | vosk | mock
     vosk_model_path: str = str(_BACKEND_DIR / "storage/models/vosk")
+    subtitle_renderer: str = "ffmpeg_ass"  # ffmpeg_ass | skia_canvas
+    subtitle_node_binary: str = "node"
 
     # Audio library & discovery settings
     audio_auto_discovery_enabled: bool = False

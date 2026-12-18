@@ -33,7 +33,7 @@ class SubtitleStyle:
         margin_r: Right margin in pixels.
         margin_v: Vertical margin from bottom edge in pixels.
         active_color_ass: Highlight color for currently spoken word in ASS BGR format (&HAABBGGRR&).
-        active_scale_percent: Active word scale percentage (e.g. 106 for 106%, None or 100 for no scaling).
+        active_scale_percent: Active word scale percentage; 100 keeps every word at the same size.
         uppercase: Whether caption text should be transformed to UPPERCASE.
     """
 
@@ -112,7 +112,7 @@ class SubtitleStyle:
 # A. Clean Cinematic (Default)
 # Translucent modern box matching the frontend preview (Image 2):
 # 60px bold typography inside a 65% opacity dark translucent box (BorderStyle: 3),
-# with amber-300 active word highlight (#FCD34D -> &H004DD3FC& in ASS BGR) and 108% scale pop.
+# with amber-300 active-word color highlight; word size stays fixed.
 CLEAN_CINEMATIC = SubtitleStyle(
     id="clean_cinematic",
     name="Clean Cinematic",
@@ -132,13 +132,13 @@ CLEAN_CINEMATIC = SubtitleStyle(
     margin_r=40,
     margin_v=360,
     active_color_ass="&H004DD3FC&",
-    active_scale_percent=108,
+    active_scale_percent=100,
     uppercase=False,
 )
 
 # B. Remotion Neon
 # Modeled after the Remotion POC: 58px bold typography, electric cyan active word
-# (#28F5FC -> &H00FCF528& in ASS BGR order), 106% scale pop, inside translucent dark box (BorderStyle: 3).
+# (#28F5FC -> &H00FCF528& in ASS BGR order), with fixed word size in a translucent box.
 REMOTION_NEON = SubtitleStyle(
     id="remotion_neon",
     name="Remotion Neon",
@@ -158,13 +158,13 @@ REMOTION_NEON = SubtitleStyle(
     margin_r=40,
     margin_v=340,
     active_color_ass="&H00FCF528&",  # #28F5FC in ASS BGR (&HAABBGGRR&)
-    active_scale_percent=106,
+    active_scale_percent=100,
     uppercase=False,
 )
 
 # C. Dynamic Highlight
 # High-impact creator typography: 64px bold, uppercase caption text, vibrant yellow
-# active word (#FFE600 -> &H0000E6FF& in ASS BGR order), 110% scale punch, inside translucent dark box (BorderStyle: 3).
+# active word (#FFE600 -> &H0000E6FF& in ASS BGR order), with fixed word size in a translucent box.
 DYNAMIC_HIGHLIGHT = SubtitleStyle(
     id="dynamic_highlight",
     name="Dynamic Highlight",
@@ -184,7 +184,7 @@ DYNAMIC_HIGHLIGHT = SubtitleStyle(
     margin_r=40,
     margin_v=360,
     active_color_ass="&H0000E6FF&",  # #FFE600 in ASS BGR (&HAABBGGRR&)
-    active_scale_percent=110,
+    active_scale_percent=100,
     uppercase=True,
 )
 

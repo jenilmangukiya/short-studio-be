@@ -12,8 +12,9 @@ The original uncaptioned MP4 is preserved intact.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
-import shutil
+import signal
 import subprocess
 import time
 from typing import Any
@@ -23,7 +24,7 @@ from sqlalchemy.orm import object_session
 
 from app.audio.remux import build_subtitle_visual_provenance
 from app.config import settings
-from app.operations import operation_scope, run_subprocess
+from app.operations import operation_scope, remaining_timeout, run_subprocess
 from app.models import Video, VideoStep
 from app.styles import canonical_snapshot_hash
 from app.subtitles import (
@@ -41,6 +42,93 @@ from app.db import atomic_promote_file
 
 class PipelineError(Exception):
     """Raised when preconditions or subtitle generation fails."""
+
+
+def _run_process_tree(
+    command: list[str], *, operation: str, timeout_seconds: float
+) -> subprocess.CompletedProcess[str]:
+    """Run a renderer and its descendants in one process group, cleaning up on timeout."""
+    with operation_scope(operation, timeout_seconds=timeout_seconds):
+        effective_timeout = remaining_timeout(timeout_seconds)
+        proc = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=(os.name == "posix"),
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=effective_timeout)
+        except subprocess.TimeoutExpired as exc:
+            if os.name == "posix":
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            else:
+                proc.terminate()
+            try:
+                stdout, stderr = proc.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                if os.name == "posix":
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    proc.kill()
+                stdout, stderr = proc.communicate()
+            raise subprocess.TimeoutExpired(command, effective_timeout, output=stdout, stderr=stderr) from exc
+        if proc.returncode:
+            raise subprocess.CalledProcessError(
+                proc.returncode, command, output=stdout, stderr=stderr
+            )
+        return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+
+
+def _render_skia_captions(
+    *, input_video: Path, captions_json: Path, output_video: Path,
+    metrics_path: Path, timeout_seconds: float,
+) -> dict[str, Any]:
+    """Render a transparent caption-region overlay with Skia, then composite in FFmpeg."""
+    from fractions import Fraction
+
+    probe_cmd = [
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,avg_frame_rate,r_frame_rate,duration",
+        "-show_entries", "format=duration", "-of", "json", str(input_video),
+    ]
+    probe = run_subprocess(
+        probe_cmd, operation="subtitles.ffprobe_source", timeout_seconds=min(timeout_seconds, 30.0),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+    )
+    info = json.loads(probe.stdout)
+    streams = info.get("streams") or []
+    if not streams:
+        raise PipelineError("Skia caption renderer requires a video stream")
+    stream = streams[0]
+    try:
+        fps = float(Fraction(str(stream.get("avg_frame_rate") or stream.get("r_frame_rate"))))
+    except (ValueError, ZeroDivisionError):
+        fps = float(settings.render_fps)
+    duration_raw = stream.get("duration") or (info.get("format") or {}).get("duration")
+    duration = float(duration_raw) if duration_raw not in (None, "N/A") else 0.0
+    if duration <= 0 or fps <= 0:
+        raise PipelineError("Could not determine source video duration and frame rate for Skia captions")
+
+    renderer_script = Path(__file__).resolve().parents[1] / "subtitles" / "skia" / "render.mjs"
+    command = [
+        settings.subtitle_node_binary,
+        str(renderer_script),
+        str(input_video), str(captions_json), str(output_video), str(metrics_path),
+        str(int(stream["width"])), str(int(stream["height"])), f"{fps:.8f}", f"{duration:.9f}",
+    ]
+    _run_process_tree(
+        command,
+        operation="subtitles.skia_caption_burn",
+        timeout_seconds=timeout_seconds,
+    )
+    return json.loads(metrics_path.read_text(encoding="utf-8"))
 
 
 def _resolve_continuous_audio(
@@ -316,6 +404,13 @@ def generate_subtitles_step(
     # 9. Burn subtitles into separate captioned video via FFmpeg if rendered video exists
     warnings: list[str] = []
     burn_succeeded = False
+    configured_renderer = str(getattr(settings, "subtitle_renderer", "ffmpeg_ass") or "ffmpeg_ass").strip().lower()
+    if configured_renderer not in {"ffmpeg_ass", "skia_canvas"}:
+        warnings.append(
+            f"Unknown subtitle renderer '{configured_renderer}'; using legacy ffmpeg_ass renderer"
+        )
+        configured_renderer = "ffmpeg_ass"
+    renderer_metrics: dict[str, Any] | None = None
     render_data = prev.get("render") if isinstance(prev, dict) else {}
     input_video_path = getattr(video, "output_path", None)
     if not input_video_path or not Path(input_video_path).is_file():
@@ -337,6 +432,8 @@ def generate_subtitles_step(
 
     if input_video_path and Path(input_video_path).is_file():
         temp_captioned_path = video_dir / f"tmp_burn_{uuid.uuid4().hex[:8]}.mp4"
+        temp_caption_json_path = video_dir / f"tmp_captions_{uuid.uuid4().hex[:8]}.json"
+        temp_metrics_path = video_dir / f"tmp_caption_metrics_{uuid.uuid4().hex[:8]}.json"
         total_audio_sec = getattr(result, "total_duration_seconds", 60.0) if result else 60.0
         base_timeout = getattr(settings, "render_timeout_seconds", 300.0)
         timeout_sec = max(base_timeout, total_audio_sec * 2.0 + 60.0)
@@ -354,15 +451,27 @@ def generate_subtitles_step(
         ]
 
         try:
-            run_subprocess(
-                burn_cmd,
-                operation="subtitles.ffmpeg_caption_burn",
-                timeout_seconds=timeout_sec,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=True,
-            )
+            if configured_renderer == "skia_canvas":
+                temp_caption_json_path.write_text(
+                    json.dumps(subtitles_dict, ensure_ascii=False), encoding="utf-8"
+                )
+                renderer_metrics = _render_skia_captions(
+                    input_video=Path(input_video_path),
+                    captions_json=temp_caption_json_path,
+                    output_video=temp_captioned_path,
+                    metrics_path=temp_metrics_path,
+                    timeout_seconds=timeout_sec,
+                )
+            else:
+                run_subprocess(
+                    burn_cmd,
+                    operation="subtitles.ffmpeg_caption_burn",
+                    timeout_seconds=timeout_sec,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=True,
+                )
 
             sess = None
             try:
@@ -400,6 +509,12 @@ def generate_subtitles_step(
                     temp_captioned_path.unlink()
                 except OSError:
                     pass
+            for temp_path in (temp_caption_json_path, temp_metrics_path):
+                if temp_path.exists():
+                    try:
+                        temp_path.unlink()
+                    except OSError:
+                        pass
 
     # 10. Check for user revision prompts (informational warning)
     if step and step.user_prompt:
@@ -454,6 +569,7 @@ def generate_subtitles_step(
             "captioned_file": captioned_rel_path if is_captioned_ready else None,
             "captioned_video_path": str(captioned_abs_path) if is_captioned_ready else None,
             "style": active_style_id,
+            "caption_renderer": configured_renderer,
             "visual_provenance": sub_visual_provenance,
         },
         "subtitles_path": str(json_abs_path),
@@ -473,6 +589,8 @@ def generate_subtitles_step(
             "words_count": result.total_words,
             "duration_seconds": result.total_duration_seconds,
             "captioned_burned": is_captioned_ready,
+            "caption_renderer": configured_renderer,
+            "caption_render_metrics": renderer_metrics,
             "latency_seconds": total_latency,
             "visual_style_id": getattr(video, "visual_style_id", None),
             "visual_style_snapshot_hash": canonical_snapshot_hash(getattr(video, "visual_style_snapshot", None)),

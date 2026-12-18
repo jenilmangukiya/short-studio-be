@@ -30,7 +30,7 @@ Each video has one continuous narration audio file. The voiceover step joins sce
 
 Render creates silent per-scene video segments with beat-directed camera motion, concatenates them, and muxes the continuous narration. Audio and video processing use FFmpeg. Audio mixing is multi-bus and supports music, ambience, SFX, narration ducking, and overlapping cues. The Phase 3G.2E corrections include exact tail handling in sidechain ducking and scalable chunking for long, rich mixes.
 
-Subtitles align against the complete continuous narration using offline Vosk recognition and script alignment. Word timing is partitioned back into scene segments. Subtitle artifacts include JSON, VTT, SRT, and ASS, with a captioned render. The configured subtitle provider defaults to acoustic.
+Subtitles align against the complete continuous narration using offline Vosk recognition and script alignment. Word timing is partitioned back into scene segments. Subtitle artifacts include JSON, VTT, SRT, and ASS, with a captioned render. The configured subtitle provider defaults to acoustic. Caption rendering defaults to `ffmpeg_ass`; the opt-in `skia_canvas` backend (`SUBTITLE_RENDERER=skia_canvas`) uses Node 22 and pinned `@napi-rs/canvas`, draws an optimized caption-region overlay, and leaves forced alignment, FFmpeg audio copying, and fenced atomic publication intact. The frontend DOM preview and Skia currently mirror the same chunking and visual tokens rather than importing a single shared package. Backend Docker/deployment files are not present, so Node and font setup in production remains unverified. See `docs/SKIA_CAPTION_RENDERER.md`.
 
 ## Audio library and planning
 

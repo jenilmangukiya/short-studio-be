@@ -104,6 +104,10 @@ class TestSubtitleStyleRegistry:
         ids = [s.id for s in styles]
         assert ids == ["clean_cinematic", "remotion_neon", "dynamic_highlight"]
 
+    def test_active_word_scale_is_fixed_across_styles(self):
+        """Word highlighting must not resize or shift the caption line."""
+        assert all(style.active_scale_percent == 100 for style in list_subtitle_styles())
+
 
 class TestAssStyleHeaderGeneration:
     """Verify ASS [V4+ Styles] header generation for each style."""
@@ -148,8 +152,28 @@ class TestToAssRendering:
             "Style: Default,Arial,60,&H00FFFFFF,&H000000FF,&H5A000000,&H5A000000,"
             "-1,0,0,0,100,100,0,0,3,14,0,2,40,40,360,1"
         ) in ass_default
-        # Verify amber-300 highlight tag and scale punch
-        assert r"{\c&H004DD3FC&\fscx108\fscy108}Why{\c&H00FFFFFF&\fscx100\fscy100}" in ass_default
+        # Active word changes color only; caption scale remains fixed
+        assert r"{\c&H004DD3FC&}Why{\c&H00FFFFFF&}" in ass_default
+        assert r"\fscx" not in ass_default
+
+    def test_overlapping_word_timestamps_do_not_overlap_caption_states(self):
+        """An earlier highlighted caption must end when the next word starts."""
+        res = _make_sample_result()
+        res.segments[0].words = [
+            WordTimestamp(text="First", start=1.0, end=2.5),
+            WordTimestamp(text="second", start=2.0, end=3.5),
+            WordTimestamp(text="third", start=3.0, end=4.0),
+        ]
+        res.segments[0].text = "First second third"
+        ass_text = res.to_ass("clean_cinematic")
+        dialogue_lines = [line for line in ass_text.splitlines() if line.startswith("Dialogue:")]
+        assert len(dialogue_lines) == 3
+        intervals = [(line.split(",")[1], line.split(",")[2]) for line in dialogue_lines]
+        assert intervals[0] == ("0:00:01.00", "0:00:02.00")
+        assert intervals[1] == ("0:00:02.00", "0:00:03.00")
+        assert intervals[2][0] == "0:00:03.00"
+        assert r"{\c&H004DD3FC&}First{\c&H00FFFFFF&}" in dialogue_lines[0]
+        assert r"{\c&H004DD3FC&}second{\c&H00FFFFFF&}" in dialogue_lines[1]
 
     def test_to_ass_with_unknown_style_falls_back_safely(self):
         """Calling to_ass('non_existent') falls back safely to clean_cinematic."""
@@ -158,8 +182,8 @@ class TestToAssRendering:
         ass_default = res.to_ass("clean_cinematic")
         assert ass_unknown == ass_default
 
-    def test_to_ass_remotion_neon_colors_and_scaling(self):
-        """Remotion neon emits electric cyan (&H00FCF528& in BGR) and 106% scale punch."""
+    def test_to_ass_remotion_neon_changes_active_word_color_without_scaling(self):
+        """Remotion neon uses a color-only active-word highlight."""
         res = _make_sample_result()
         ass_text = res.to_ass("remotion_neon")
 
@@ -170,29 +194,27 @@ class TestToAssRendering:
         # 2. Electric Cyan (#28F5FC in BGR order is &H00FCF528&)
         assert r"\c&H00FCF528&" in ass_text
 
-        # 3. 106% scale tag on active word
-        assert r"\fscx106\fscy106" in ass_text
-
-        # 4. Correct reset to white and 100% scale
-        assert r"{\c&H00FCF528&\fscx106\fscy106}Why{\c&H00FFFFFF&\fscx100\fscy100}" in ass_text
+        # 3. Active color resets to white; no word-scale tags are emitted
+        assert r"{\c&H00FCF528&}Why{\c&H00FFFFFF&}" in ass_text
+        assert r"\fscx" not in ass_text
 
         # 5. Text case is preserved (not uppercase)
         assert "Why do airplanes" in ass_text
         assert "WHY DO AIRPLANES" not in ass_text
 
-    def test_to_ass_dynamic_highlight_uppercase_and_yellow(self):
-        """Dynamic highlight transforms text to UPPERCASE, uses bright yellow (&H0000E6FF& in BGR), and 110% scale."""
+    def test_to_ass_dynamic_highlight_uppercase_and_yellow_without_scaling(self):
+        """Dynamic highlight uses uppercase text and a color-only yellow active word."""
         res = _make_sample_result()
         ass_text = res.to_ass("dynamic_highlight")
 
         # 1. Bright yellow (#FFE600 in BGR order is &H0000E6FF&)
         assert r"\c&H0000E6FF&" in ass_text
 
-        # 2. 110% scale tag on active word
-        assert r"\fscx110\fscy110" in ass_text
+        # 2. Active color resets to white; no word-scale tags are emitted
+        assert r"{\c&H0000E6FF&}WHY{\c&H00FFFFFF&}" in ass_text
+        assert r"\fscx" not in ass_text
 
         # 3. Text is fully uppercased
-        assert r"{\c&H0000E6FF&\fscx110\fscy110}WHY{\c&H00FFFFFF&\fscx100\fscy100}" in ass_text
         assert "DO AIRPLANES FLY" in ass_text
         # Lowercase original words should not appear in dialogue lines
         dialogue_lines = [l for l in ass_text.splitlines() if l.startswith("Dialogue:")]
@@ -201,7 +223,7 @@ class TestToAssRendering:
             assert "airplanes" not in dl
 
     def test_to_ass_style_resets_prevent_leaking(self):
-        """Every active word tag must reset color to white and scale to 100% so formatting does not leak."""
+        """Every active word tag resets color; word scale stays constant across styles."""
         res = _make_sample_result()
         for style_id in ("clean_cinematic", "remotion_neon", "dynamic_highlight"):
             ass_text = res.to_ass(style_id)
@@ -211,9 +233,7 @@ class TestToAssRendering:
             for dl in dialogue_lines:
                 # Must contain the closing color reset
                 assert r"{\c&H00FFFFFF&" in dl
-                if style_id in ("remotion_neon", "dynamic_highlight"):
-                    # Must contain the scale reset
-                    assert r"\fscx100\fscy100}" in dl
+                assert r"\fscx" not in dl
 
     def test_to_ass_preserves_timing_and_grouping_across_styles(self):
         """Selecting different styles must produce identical timestamps and dialogue line count."""
