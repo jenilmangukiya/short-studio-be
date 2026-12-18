@@ -5,6 +5,7 @@
   and downgraded cleanly via downgrade base, preserving partial unique indexes and constraints.
 """
 import uuid
+import logging
 import pytest
 from alembic import command
 from alembic.config import Config
@@ -26,6 +27,20 @@ def check_postgres():
         pytest.skip(f"PostgreSQL container not reachable: {exc}")
 
 
+@pytest.fixture
+def preserve_logger_disabled_state():
+    """Alembic fileConfig disables existing loggers; restore that process-global state."""
+    existing_loggers = [logging.root]
+    existing_loggers.extend(
+        item for item in logging.root.manager.loggerDict.values()
+        if isinstance(item, logging.Logger)
+    )
+    disabled_before = {logger: logger.disabled for logger in existing_loggers}
+    yield
+    for logger, disabled in disabled_before.items():
+        logger.disabled = disabled
+
+
 def test_alembic_config_and_metadata():
     """Verify that alembic.ini is present and target_metadata includes all application tables."""
     cfg = Config("alembic.ini")
@@ -43,7 +58,7 @@ def test_alembic_config_and_metadata():
     assert expected.issubset(table_names), f"Missing tables in Base.metadata: {expected - table_names}"
 
 
-def test_alembic_check_current_database(check_postgres):
+def test_alembic_check_current_database(check_postgres, preserve_logger_disabled_state):
     """Verify that the active database matches the Alembic migration history with no pending operations."""
     cfg = Config("alembic.ini")
     # command.check raises CommandError if unapplied migrations or schema drift exist
@@ -55,7 +70,7 @@ def test_alembic_check_current_database(check_postgres):
         raise
 
 
-def test_alembic_fresh_database_lifecycle(check_postgres):
+def test_alembic_fresh_database_lifecycle(check_postgres, preserve_logger_disabled_state):
     """Verify a fresh empty database can be migrated to head and downgraded to base without errors."""
     test_db_name = f"test_mig_{uuid.uuid4().hex[:8]}"
 
