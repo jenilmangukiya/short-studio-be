@@ -8,6 +8,8 @@ Adapt the approach to the subject. Fiction may be funny, mysterious, emotional, 
 
 Use natural spoken English, familiar words, concrete details, and connected thoughts. Vary sentence rhythm. Do not pad the narration or make it sound like an outline.
 
+Assume a single narrator speaks the whole story, without separate character voices. Keep the chosen narrative perspective. Prefer indirect dialogue and integrate characters' words into the narrator's account instead of repeatedly quoting exchanges and adding “he said” or “she asked.” Keep short direct dialogue when the exact words make a moment land. Preserve immersive actions and reactions rather than summarizing events.
+
 For factual subjects, distinguish established facts from uncertainty. Do not invent evidence, quotations, motives, or private thoughts. If the topic mixes fact and fiction, make the fictional framing clear. Spell numbers and units as they should be spoken aloud.
 
 Return only the finished narration as plain text. Do not include a title, explanation, notes, headings, Markdown, speaker labels, or production instructions.

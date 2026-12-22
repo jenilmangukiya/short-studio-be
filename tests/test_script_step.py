@@ -65,6 +65,29 @@ def test_validator_passes_on_compliant_script():
     assert warnings == []
 
 
+def test_legacy_script_prompt_guides_single_voice_indirect_dialogue_without_banning_quotes():
+    prompt, version = load_prompt_template()
+
+    assert "without separate character voices or voice acting" in prompt
+    assert "The guard asked if I knew who broke the window" in prompt
+    assert "Preserve a brief direct line" in prompt
+    assert "Keep scenes immersive" in prompt
+    assert version.startswith("script-v9:")
+
+
+def test_validator_keeps_short_impactful_direct_dialogue_eligible():
+    hook = "I heard one sentence from the basement."
+    narration = (
+        hook + " Then the old radio crackled and a voice said, “Your neighbor is alive.” "
+        "I froze beside the stairs. The neighbor had vanished three winters ago, and everyone in town "
+        "believed the river had taken him. The radio clicked off before I could ask another question. "
+        "At dawn, wet footprints led from the basement door to the empty house next door."
+    )
+    script = _make_sample_script(hook=hook, narration=narration)
+
+    assert validate_script_soft_checks(script, target_word_range=(60, 80)) == []
+
+
 def test_validator_detects_narration_too_short():
     short_narr = "Have a look at airplane windows. This is a very short text."
     script = _make_sample_script(narration=short_narr)
@@ -239,7 +262,7 @@ def test_load_prompt_template_reads_version_and_hash():
     text, version_str = load_prompt_template()
     assert len(text) > 100
     assert "script-v" in version_str
-    assert version_str.startswith("script-v8:")
+    assert version_str.startswith("script-v9:")
     assert "{{STORYTELLING_REFERENCES}}" not in text
     assert "The Stairs That Catch Thieves" in text
     assert ":" in version_str

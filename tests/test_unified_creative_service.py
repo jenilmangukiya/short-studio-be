@@ -126,7 +126,7 @@ def test_v4_prompt_includes_new_references_once_and_preserves_boundaries_and_use
         duration_mode="auto",
         voice_speed=1.1,
     )
-    assert version.startswith("creative-v4:")
+    assert version.startswith("creative-v5:")
     assert prompt.count(references) == 1
     for reference_title in (
         "The Town Where Things Warn You Before Breaking",
@@ -170,6 +170,17 @@ def test_narration_schema_descriptions_support_first_listen_comprehension():
     narrative_plan_description = CreativeDirectionOutput.model_fields["narrative_plan"].description
     assert "backstage description" in narrative_plan_description
     assert "consistent with the narration" in narrative_plan_description
+
+
+def test_unified_writer_prompt_prefers_indirect_dialogue_but_preserves_impactful_lines():
+    prompt, version = load_creative_prompt_template()
+
+    assert "assume one narrator delivers the entire piece" in prompt
+    assert "Prefer indirect speech" in prompt
+    assert "Keep a short line of direct dialogue" in prompt
+    assert "Do not flatten a scene into an event summary" in prompt
+    assert "first-person, third-person, or other perspective" in prompt
+    assert version.startswith("creative-v5:")
 
 
 def test_two_pass_generation_returns_verbatim_narration_and_shared_metadata():

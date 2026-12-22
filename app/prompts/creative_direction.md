@@ -1,4 +1,4 @@
-version: creative-direction-v11
+version: creative-direction-v12
 
 # Creative Direction Guidelines for Short-Form Video
 
@@ -25,6 +25,8 @@ Use an archetype only as a concise description of the creative decision you make
 - `cosmic_scale`: Explain a subject through meaningful changes of scale across microscopic or astronomical domains.
 
 Choose an angle that identifies what makes this topic compelling and how the viewer should encounter it. A broad topic label alone is not a creative decision. Keep the central thesis as internal planning context, not a required line or conclusion.
+
+Choose a narrative perspective that can be delivered naturally by one narrator. Character dialogue in the plan is story information, not a requirement to write a spoken exchange; the script can convey it indirectly while preserving perspective, meaning, and emotional impact.
 
 ## 2. Narrative Plan
 Create a useful, concise `narrative_plan`, not a summary of the topic. Choose the meaningful facts, discoveries, actions, or consequences that can capture and sustain interest. Plan how they build or satisfy curiosity, what deserves time, what background can stay brief, and where the payoff lands. Connect events when the facts support it; a clear explanation may be the best treatment.
