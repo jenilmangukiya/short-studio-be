@@ -22,6 +22,7 @@ from app.steps.script import (
     check_objective_technical_failures,
     estimate_spoken_duration_seconds,
     normalize_for_comparison,
+    recommended_duration_warning,
     resolve_requested_duration,
     validate_script_soft_checks,
 )
@@ -142,11 +143,11 @@ def validate_and_refresh_package(
         word_range = calculate_target_word_count_range(duration_range, speaking_speed=speed)
         package.creative_direction.resolved_target_duration = resolved
     elif mode == "auto":
-        if not MIN_ALLOWED_DURATION_SECONDS <= estimate <= MAX_ALLOWED_DURATION_SECONDS:
+        if estimate < MIN_ALLOWED_DURATION_SECONDS:
             raise CreativeGenerationError(
-                f"Estimated narration duration {estimate:.1f}s is outside the supported 30–180 second range."
+                f"Estimated narration duration {estimate:.1f}s is below the supported 30-second minimum."
             )
-        resolved = int(round(estimate))
+        resolved = min(MAX_ALLOWED_DURATION_SECONDS, int(round(estimate)))
         duration_range = None
         word_range = calculate_target_word_count_range(
             (MIN_ALLOWED_DURATION_SECONDS, MAX_ALLOWED_DURATION_SECONDS), speaking_speed=speed
@@ -160,16 +161,27 @@ def validate_and_refresh_package(
     else:
         raise CreativeGenerationError("duration_mode must be 'auto' or 'manual'.")
 
+    review_word_range = word_range
+    review_duration_range = duration_range
+    if estimate > MAX_ALLOWED_DURATION_SECONDS:
+        review_word_range = calculate_target_word_count_range(
+            (MIN_ALLOWED_DURATION_SECONDS, estimate), speaking_speed=speed
+        )
+        if duration_range is not None:
+            review_duration_range = (duration_range[0], max(duration_range[1], estimate))
     failures = check_objective_technical_failures(
-        package.script, target_word_range=word_range,
-        target_duration_range=duration_range, voice_speed=speed,
+        package.script, target_word_range=review_word_range,
+        target_duration_range=review_duration_range, voice_speed=speed,
     )
     if failures:
         raise CreativeGenerationError("Creative package failed technical validation: " + "; ".join(failures))
 
     warnings = validate_script_soft_checks(
-        package.script, target_duration=duration_range, target_word_range=word_range, voice_speed=speed
+        package.script, target_duration=review_duration_range, target_word_range=review_word_range, voice_speed=speed
     )
+    duration_warning = recommended_duration_warning(estimate)
+    if duration_warning:
+        warnings.append(duration_warning)
     warnings.extend(validate_creative_direction(package.creative_direction, topic=getattr(video, "topic", "")))
     if not package.creative_direction.storytelling_angle.strip():
         warnings.append("Creative Direction has no storytelling angle for the completed narration.")
@@ -312,7 +324,7 @@ def build_creative_prompt(
             raise CreativeGenerationError("Automatic duration cannot include a manual target.")
         duration_guidance = (
             "Automatic duration: choose the natural length needed for a complete, engaging experience. "
-            "The completed narration's estimated spoken duration must be from 30 through 180 seconds. "
+            "Aim for at least 30 seconds; 180 seconds is the recommended maximum. If the complete story runs longer, preserve it and let the application report a warning. "
             f"Voice speed for the application's spoken-duration estimate: {voice_speed:g}. "
             "Do not pad or compress mechanically; the application resolves duration after generation."
         )
@@ -366,7 +378,7 @@ def build_writer_prompt(*, topic: str, description: str | None = None,
         if target_duration is not None:
             raise CreativeGenerationError("Automatic duration cannot include a manual target.")
         duration = ("Natural length for a complete narration. Existing duration validation requires an estimated "
-                    f"spoken duration from 30 through 180 seconds. Voice speed: {voice_speed:g}.")
+                    f"spoken duration of at least 30 seconds; 180 seconds is the recommended maximum. A longer complete story is allowed and will receive a warning. Voice speed: {voice_speed:g}.")
     elif duration_mode == "manual":
         if target_duration is None or not MIN_ALLOWED_DURATION_SECONDS <= int(target_duration) <= MAX_ALLOWED_DURATION_SECONDS:
             raise CreativeGenerationError("Manual duration must be between 30 and 180 seconds.")
@@ -440,14 +452,14 @@ def generate_creative_package(
 
     estimated_seconds = estimate_spoken_duration_seconds(narration, voice_speed=speed)
     if duration_mode == "auto":
-        if not MIN_ALLOWED_DURATION_SECONDS <= estimated_seconds <= MAX_ALLOWED_DURATION_SECONDS:
+        if estimated_seconds < MIN_ALLOWED_DURATION_SECONDS:
             raise CreativeGenerationError(
-                f"Estimated narration duration {estimated_seconds:.1f}s is outside the supported 30–180 second range."
+                f"Estimated narration duration {estimated_seconds:.1f}s is below the supported 30-second minimum."
             )
-        resolved_duration = int(round(estimated_seconds))
+        resolved_duration = min(MAX_ALLOWED_DURATION_SECONDS, int(round(estimated_seconds)))
         target_duration_range = None
         target_word_range = calculate_target_word_count_range(
-            (MIN_ALLOWED_DURATION_SECONDS, MAX_ALLOWED_DURATION_SECONDS), speaking_speed=speed
+            (MIN_ALLOWED_DURATION_SECONDS, max(MAX_ALLOWED_DURATION_SECONDS, estimated_seconds)), speaking_speed=speed
         )
     else:
         assert target_duration is not None
@@ -492,13 +504,26 @@ def generate_creative_package(
             f"Resolved from the completed narration using the application spoken-duration estimator "
             f"at voice speed {speed:g} ({estimated_seconds:.1f} seconds)."
         )
+    review_word_range = target_word_range
+    review_duration_range = target_duration_range
+    if estimated_seconds > MAX_ALLOWED_DURATION_SECONDS:
+        review_word_range = calculate_target_word_count_range(
+            (MIN_ALLOWED_DURATION_SECONDS, estimated_seconds), speaking_speed=speed
+        )
+        if target_duration_range is not None:
+            review_duration_range = (
+                target_duration_range[0], max(target_duration_range[1], estimated_seconds)
+            )
     warnings = validate_script_soft_checks(
-        script, target_duration=target_duration_range,
-        target_word_range=target_word_range, voice_speed=speed,
+        script, target_duration=review_duration_range,
+        target_word_range=review_word_range, voice_speed=speed,
     )
+    duration_warning = recommended_duration_warning(estimated_seconds)
+    if duration_warning:
+        warnings.append(duration_warning)
     hard_failures = check_objective_technical_failures(
-        script, target_word_range=target_word_range,
-        target_duration_range=target_duration_range, voice_speed=speed,
+        script, target_word_range=review_word_range,
+        target_duration_range=review_duration_range, voice_speed=speed,
     )
     if hard_failures:
         raise CreativeGenerationError("Writer narration failed technical validation: " + "; ".join(hard_failures))

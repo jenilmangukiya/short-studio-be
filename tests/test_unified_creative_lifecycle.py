@@ -17,6 +17,7 @@ from app.pipeline import (
     PipelineError,
     STEPS,
     approve_step,
+    claim_next_step,
     init_steps,
     record_revision,
     rerun_step,
@@ -262,6 +263,29 @@ def test_package_edit_requires_both_parts_recomputes_auto_duration_and_stales_ou
     assert edited.revisions_count == 2
 
 
+def test_over_180_second_auto_package_can_be_approved_and_pipeline_can_advance(db_session):
+    video = _create_video(db_session)
+    video.steps[0].output = _package()
+    video.steps[0].status = "done"
+    db_session.commit()
+    package = _package(word_count=500)
+    creative = update_step_content(
+        db_session, video, "creative", package, change_summary="Keep complete longer story"
+    )
+
+    assert creative.status == "awaiting_approval"
+    assert creative.output["script"]["narration"] == package["script"]["narration"]
+    assert creative.output["meta"]["estimated_duration_seconds"] > 180
+    assert any("recommended 180-second limit" in warning for warning in creative.output["warnings"])
+
+    approve_step(db_session, video, "creative")
+    next_step = next(step for step in video.steps if step.status != "done")
+    assert next_step.name == "video_bible"
+
+    claimed = claim_next_step(db_session, video.id)
+    assert claimed.name == "video_bible"
+
+
 def test_edit_rejects_out_of_range_auto_narration_and_hook_mismatch(db_session):
     video = _create_video(db_session)
     creative = video.steps[0]
@@ -277,7 +301,7 @@ def test_edit_rejects_out_of_range_auto_narration_and_hook_mismatch(db_session):
             {"script": _script(), "creative_direction": {}},
         )
 
-    with pytest.raises(PipelineError, match="outside the supported 30–180"):
+    with pytest.raises(PipelineError, match="below the supported 30-second minimum"):
         update_step_content(
             db_session,
             video,

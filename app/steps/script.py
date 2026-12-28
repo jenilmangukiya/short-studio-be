@@ -23,6 +23,7 @@ from app.llm import LLMError, get_llm
 from app.models import Video, VideoStep
 from app.steps.creative_direction import filter_conflicting_channel_settings
 from app.steps.duration import (
+    MAX_ALLOWED_DURATION_SECONDS,
     calculate_word_budget_for_duration,
     resolve_video_target_duration,
     clamp_duration_seconds,
@@ -347,6 +348,20 @@ def estimate_spoken_duration_seconds(
     word_dur = len(tokens) / effective_wps
     syll_dur = (total_syllables / (3.9 * speed)) + pause_seconds
     return round((word_dur * 0.6 + syll_dur * 0.4), 1)
+
+
+def recommended_duration_warning(estimated_seconds: float) -> str | None:
+    """Return an editorial warning when narration exceeds the 180-second recommendation."""
+    from app.steps.duration import MAX_ALLOWED_DURATION_SECONDS
+
+    if estimated_seconds <= MAX_ALLOWED_DURATION_SECONDS:
+        return None
+    estimate = int(round(estimated_seconds))
+    over_by = max(0, estimate - MAX_ALLOWED_DURATION_SECONDS)
+    return (
+        f"Estimated narration duration is {estimate} seconds, which exceeds the recommended "
+        f"180-second limit by {over_by} seconds. You can continue with this script or edit it to reduce its duration."
+    )
 
 
 def evaluate_script_quality(
@@ -784,6 +799,9 @@ def generate_script_step(
         target_duration_range, speaking_speed=voice_speed
     )
 
+    validation_target_duration_range = target_duration_range
+    validation_word_range = target_word_range
+
     # 6. Build prompt
     prompt = build_script_prompt(
         rules_text=rules_text,
@@ -824,19 +842,35 @@ def generate_script_step(
         total_think_tokens = (total_think_tokens or 0) + result.thinking_tokens
     total_latency += result.latency_seconds
 
+    estimated_initial_seconds = estimate_spoken_duration_seconds(
+        script_output.narration, voice_speed=voice_speed
+    )
+    if estimated_initial_seconds > MAX_ALLOWED_DURATION_SECONDS:
+        validation_target_duration_range = (
+            target_duration_range[0], max(target_duration_range[1], estimated_initial_seconds)
+        )
+        validation_word_range = calculate_target_word_count_range(
+            validation_target_duration_range, speaking_speed=voice_speed
+        )
+
     # 8. Soft-checks and storytelling quality validation
     warnings = validate_script_soft_checks(
         script_output,
-        target_duration=target_duration_range,
-        target_word_range=target_word_range,
+        target_duration=validation_target_duration_range,
+        target_word_range=validation_word_range,
         voice_speed=voice_speed,
     )
+    duration_warning = recommended_duration_warning(
+        estimate_spoken_duration_seconds(script_output.narration, voice_speed=voice_speed)
+    )
+    if duration_warning:
+        warnings.append(duration_warning)
 
     # 9. Targeted rewrite strictly on objective technical failures
     retry_reasons = check_objective_technical_failures(
         script_output,
-        target_word_range=target_word_range,
-        target_duration_range=target_duration_range,
+        target_word_range=validation_word_range,
+        target_duration_range=validation_target_duration_range,
         voice_speed=voice_speed,
     )
     attempts_history: list[dict[str, Any]] = []
@@ -882,8 +916,8 @@ def generate_script_step(
             # Verify Attempt 2 strictly; do not allow invalid final draft to become authoritative
             attempt2_failures = check_objective_technical_failures(
                 retry_output,
-                target_word_range=target_word_range,
-                target_duration_range=target_duration_range,
+                target_word_range=validation_word_range,
+                target_duration_range=validation_target_duration_range,
                 voice_speed=voice_speed,
             )
             if attempt2_failures:
@@ -906,10 +940,15 @@ def generate_script_step(
             # Re-evaluate warnings for Attempt 2
             warnings = validate_script_soft_checks(
                 script_output,
-                target_duration=target_duration_range,
-                target_word_range=target_word_range,
+                target_duration=validation_target_duration_range,
+                target_word_range=validation_word_range,
                 voice_speed=voice_speed,
             )
+            duration_warning = recommended_duration_warning(
+                estimate_spoken_duration_seconds(script_output.narration, voice_speed=voice_speed)
+            )
+            if duration_warning:
+                warnings.append(duration_warning)
         except Exception as exc:
             if isinstance(exc, LLMError):
                 raise

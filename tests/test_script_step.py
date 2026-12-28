@@ -88,6 +88,45 @@ def test_validator_keeps_short_impactful_direct_dialogue_eligible():
     assert validate_script_soft_checks(script, target_word_range=(60, 80)) == []
 
 
+def test_legacy_generation_preserves_over_180_second_script_and_adds_warning(monkeypatch):
+    from unittest.mock import MagicMock
+    from app.llm.types import LLMResult
+
+    hook = "At noon, the silver door opened."
+    long_script = _make_sample_script(
+        hook=hook, narration=hook + " " + " ".join(["detail"] * 450)
+    )
+    llm = MagicMock()
+    llm.provider_name = "openai"
+    llm.model = "gpt-mock"
+    llm.generate_structured.return_value = LLMResult(
+        output=long_script, provider="openai", model="gpt-mock",
+        input_tokens=10, output_tokens=10, latency_seconds=0.1,
+    )
+    monkeypatch.setattr("app.steps.script.get_llm", lambda task: llm)
+
+    class DummyVideo:
+        id = uuid.uuid4()
+        topic = "A silver door"
+        description = None
+        channel = None
+        channel_id = None
+        duration_mode = "manual"
+        target_duration = 180
+
+    class DummyStep:
+        name = "script"
+        user_prompt = None
+        output = None
+
+    result = generate_script_step(DummyVideo(), {}, DummyStep())
+
+    assert result["script"]["narration"] == long_script.narration
+    assert result["meta"]["estimated_duration_seconds"] > 180
+    assert any("recommended 180-second limit" in warning for warning in result["warnings"])
+    assert llm.generate_structured.call_count == 1
+
+
 def test_validator_detects_narration_too_short():
     short_narr = "Have a look at airplane windows. This is a very short text."
     script = _make_sample_script(narration=short_narr)

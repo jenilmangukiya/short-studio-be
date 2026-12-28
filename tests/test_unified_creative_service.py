@@ -150,7 +150,7 @@ def test_v4_prompt_includes_new_references_once_and_preserves_boundaries_and_use
     assert "Fiction may invent characters and events" in prompt
     assert "keep its factual explanations accurate" in prompt
     assert "Make the mystery funny" in prompt
-    assert "30 through 180 seconds" in prompt
+    assert "180 seconds is the recommended maximum" in prompt
     assert "Voice speed for the application's spoken-duration estimate: 1.1" in prompt
     assert "Keep explanations curious and accessible." in prompt
     assert '"selected_visual_medium": "2D illustrated visuals"' in prompt
@@ -223,12 +223,23 @@ def test_automatic_duration_is_resolved_after_narration_and_updates_existing_fie
     assert "completed narration" in package.creative_direction.duration_rationale
 
 
-@pytest.mark.parametrize("word_count", [20, 500])
-def test_automatic_duration_rejects_narration_outside_supported_bounds(word_count):
-    llm = _llm(word_count=word_count)
-    with pytest.raises(CreativeGenerationError, match="outside the supported 30–180"):
+def test_automatic_duration_still_rejects_narration_below_minimum():
+    llm = _llm(word_count=20)
+    with pytest.raises(CreativeGenerationError, match="below the supported 30-second minimum"):
         generate_creative_package(topic="A story", llm=llm)
     assert llm.text_calls == 1 and llm.metadata_calls == 0
+
+
+def test_automatic_duration_over_180_preserves_script_and_warns_without_regeneration():
+    llm = _llm(word_count=500)
+    package = generate_creative_package(topic="A story", llm=llm)
+
+    assert package.meta["estimated_duration_seconds"] > 180
+    assert package.script.narration == llm.response.script.narration
+    assert package.creative_direction.resolved_target_duration == 180
+    assert any("recommended 180-second limit" in warning and "continue with this script" in warning
+               for warning in package.warnings)
+    assert llm.text_calls == 1 and llm.metadata_calls == 1
 
 
 def test_manual_duration_is_authoritative_and_retains_existing_tolerance():
