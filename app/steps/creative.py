@@ -29,7 +29,8 @@ from app.steps.script import (
 
 PROMPT_FILE_PATH = Path(__file__).resolve().parent.parent / "prompts" / "unified_creative.md"
 STORYTELLING_REFERENCES_PATH = PROMPT_FILE_PATH.with_name("creative_v4_references.md")
-WRITER_PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "creative_writer_v1.md"
+WRITER_PROMPT_PATH = PROMPT_FILE_PATH.with_name("creative_writer_v2.md")
+WRITER_REFERENCES_PATH = WRITER_PROMPT_PATH.with_name("creative_writer_v2_references.md")
 METADATA_PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "creative_metadata_v1.md"
 
 
@@ -374,6 +375,12 @@ def build_writer_prompt(*, topic: str, description: str | None = None,
     if not WRITER_PROMPT_PATH.exists():
         raise FileNotFoundError(f"Creative Writer prompt not found: {WRITER_PROMPT_PATH}")
     template = WRITER_PROMPT_PATH.read_text(encoding="utf-8")
+    if template.count("{{STORYTELLING_REFERENCES}}") != 1:
+        raise CreativeGenerationError("Creative Writer prompt must include the reference block exactly once.")
+    references = WRITER_REFERENCES_PATH.read_text(encoding="utf-8").rstrip()
+    if not references:
+        raise CreativeGenerationError("Creative Writer references are empty.")
+    template = template.replace("{{STORYTELLING_REFERENCES}}", references)
     if duration_mode == "auto":
         if target_duration is not None:
             raise CreativeGenerationError("Automatic duration cannot include a manual target.")
@@ -396,7 +403,7 @@ def build_writer_prompt(*, topic: str, description: str | None = None,
     if "{{" in resolved:
         raise CreativeGenerationError("Creative Writer prompt contains unresolved placeholders.")
     digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:8]
-    return resolved, f"writer-v1:{digest}"
+    return resolved, f"writer-v2:{digest}"
 
 
 def build_metadata_prompt(*, topic: str, narration: str,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from app.steps.creative import (
     CreativeMetadataResponse,
     CreativePackage,
     build_creative_prompt,
+    build_writer_prompt,
     generate_creative_package,
     creative_components_from_steps,
     project_pipeline_outputs,
@@ -183,6 +185,56 @@ def test_unified_writer_prompt_prefers_indirect_dialogue_but_preserves_impactful
     assert version.startswith("creative-v5:")
 
 
+def test_writer_v2_active_prompt_context_revision_and_provenance():
+    llm = _llm()
+    previous = "The bell rang twice.\nNobody moved."
+    request = "Keep the opening but change the last line."
+    package = generate_creative_package(
+        topic="The bell", description="Aim for 60 to 75 seconds.",
+        channel_name="After School", channel_niche="Mysteries",
+        channel_settings={"storytelling_preferences": "Quiet humor", "voice_speed": 1.1},
+        visual_style_snapshot={"category": "illustrated_2d", "prompt": "private style rules"},
+        previous_package={"script": {"narration": previous}, "meta": {"writer_prompt_version": "writer-v1:old"}},
+        revision_instruction=request, llm=llm,
+    )
+    prompt = llm.writer_prompt
+    references = Path("app/prompts/creative_writer_v2_references.md").read_text(encoding="utf-8").rstrip()
+    assert prompt.startswith("version: creative-writer-v2")
+    assert references and prompt.count(references) == 1
+    assert "{{" not in prompt and "}}" not in prompt
+    assert "private style rules" not in prompt
+    for value in ("The bell", "Aim for 60 to 75 seconds.", "After School", "Mysteries",
+                  "Quiet humor", "2D illustrated visuals", "1.1", "30 seconds", "180 seconds",
+                  previous, request):
+        assert value in prompt
+    assert previous not in llm.last_prompt and request not in llm.last_prompt
+    version = "writer-v2:" + hashlib.sha256(prompt.encode()).hexdigest()[:8]
+    assert package.meta["writer_prompt_version"] == version
+    assert package.meta["prompt_version"].startswith(version + "+creative-metadata-v1:")
+    assert llm.text_calls == llm.metadata_calls == 1
+
+
+def test_writer_reference_changes_affect_fingerprint_and_reject_placeholders(tmp_path, monkeypatch):
+    path = tmp_path / "references.md"
+    monkeypatch.setattr("app.steps.creative.WRITER_REFERENCES_PATH", path)
+    path.write_text("First example.")
+    _, first = build_writer_prompt(topic="The bell")
+    path.write_text("Edited example.")
+    prompt, second = build_writer_prompt(topic="The bell")
+    assert "Edited example." in prompt and first != second
+    path.write_text("{{UNRESOLVED}}")
+    with pytest.raises(CreativeGenerationError, match="unresolved"):
+        build_writer_prompt(topic="The bell")
+
+
+def test_writer_format_failure_stops_before_metadata():
+    llm = _llm()
+    llm.response.script.narration += " [Pause]"
+    with pytest.raises(CreativeGenerationError, match="technical validation"):
+        generate_creative_package(topic="The bell", llm=llm)
+    assert llm.text_calls == 1 and llm.metadata_calls == 0
+
+
 def test_two_pass_generation_returns_verbatim_narration_and_shared_metadata():
     llm = _llm()
     llm.response.script.narration += "\n"
@@ -250,6 +302,7 @@ def test_manual_duration_is_authoritative_and_retains_existing_tolerance():
         target_duration=60,
         llm=llm,
     )
+    assert "manual target of 60 seconds" in llm.writer_prompt
     assert package.creative_direction.resolved_target_duration == 60
     assert package.meta["target_duration_seconds"] == 60
     assert package.meta["estimated_duration_seconds"] != 60
