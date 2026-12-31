@@ -862,6 +862,55 @@ def _adapt_character_prompt_description(character: Any, preset: VisualStylePrese
     return ", ".join(parts)
 
 
+def _format_palette_segment(palette: list[Any], rule: str, place_has_fixed_colors: bool) -> str:
+    """Describe the style palette, limiting it to accents when the place has its own colors.
+
+    Without the limit, a bright palette color can end up on a wall in one shot and not in the next.
+    """
+    colors = ", ".join(str(p) for p in palette)
+    if colors and place_has_fixed_colors:
+        accents = (
+            "Accent colors for clothing and small details only, "
+            f"never for walls, floors, sky or other large surfaces: {colors}"
+        )
+        return f"{accents}. Shading: {rule}" if rule else accents
+    parts = [part for part in (colors, rule) if part]
+    return f"Color palette: {'; '.join(parts)}" if parts else ""
+
+
+def get_shared_place_id(scene: Any, video_bible: dict[str, Any] | Any) -> str | None:
+    """Return the environment ID when this beat really shows that place, else None.
+
+    Standalone diagrams, abstract voids, and a room inside an outdoor environment do not
+    look like the environment they are bound to. An interior stays the same place even when
+    the scene text names another one, because one scene can cover two places.
+    """
+    def _get(obj: Any, field: str) -> Any:
+        return obj.get(field) if isinstance(obj, dict) else getattr(obj, field, None)
+
+    bindings = _get(scene, "entity_bindings")
+    env_id = str(_get(bindings, "environment_id") or "").strip()
+    if not env_id:
+        return None
+    entities = _get(video_bible, "entities")
+    env = next(
+        (e for e in (_get(entities, "environments") or []) if str(_get(e, "id") or "").strip() == env_id),
+        None,
+    )
+    if env is None or _get(env, "environment_type") == "conceptual_void":
+        return None
+    concept_id = str(_get(bindings, "concept_id") or "").strip()
+    has_concept = bool(concept_id) and any(
+        str(_get(c, "id") or "").strip() == concept_id for c in (_get(entities, "concepts") or [])
+    )
+    if determine_concept_presentation_mode(scene, has_concept) == "diagram":
+        return None
+    if _get(env, "environment_type") == "interior":
+        return env_id
+    _, _, local_setting, _ = slice_environment_for_beat(env, scene)
+    return None if local_setting else env_id
+
+
 def _compose_connected_final_prompt(
     scene: Any,
     video_bible: dict[str, Any] | Any,
@@ -996,6 +1045,11 @@ def _compose_connected_final_prompt(
         or ""
     ).strip()
 
+    shared_place_id = get_shared_place_id(scene, {"entities": entities})
+    place_has_fixed_colors = bool(
+        shared_place_id and str(_extract(envs_by_id.get(shared_place_id), "surface_colors") or "").strip()
+    )
+
     # Specialized Preset Branch (e.g. stickman_tactical_explainer, stylized_2d_narrative)
     if resolved_preset is not None and resolved_preset.id != "legacy_default":
         spec_segments: list[str] = []
@@ -1061,6 +1115,8 @@ def _compose_connected_final_prompt(
             if env_id and env_id in envs_by_id:
                 e_entry = envs_by_id[env_id]
                 sliced_props, incl_layout, local_set, env_negs = slice_environment_for_beat(e_entry, scene)
+                if place_has_fixed_colors:
+                    local_set = None  # The beat's own place wins over the scene-wide setting text
                 light_override = env_override if (env_override and any(w in str(env_override).lower() for w in ("light", "shadow", "dark", "glow", "torch", "candle", "lamp", "sun", "moon"))) else None
                 adapted_env = adapt_environment(
                     e_entry,
@@ -1136,13 +1192,9 @@ def _compose_connected_final_prompt(
             else ""
         )
         palette_list = resolved_preset.default_palette_hex or art_dir.get("primary_palette_hex") or []
-        palette_parts: list[str] = []
-        if palette_list:
-            palette_parts.append(", ".join(str(p) for p in palette_list))
-        if palette_rule:
-            palette_parts.append(palette_rule)
-        if palette_parts:
-            spec_segments.append(_clean_segment(f"Color palette: {'; '.join(palette_parts)}"))
+        palette_segment = _format_palette_segment(palette_list, palette_rule, place_has_fixed_colors)
+        if palette_segment:
+            spec_segments.append(_clean_segment(palette_segment))
 
         # Segment 8: Negative Constraints & Avoidances
         is_standalone_concept = bool(concept_id and not char_id and presentation_mode == "diagram")
@@ -1325,6 +1377,8 @@ def _compose_connected_final_prompt(
             e_desc = _extract(e_entry, "spatial_layout") or _extract(e_entry, "description", "")
             e_light = _extract(e_entry, "lighting_setup") or _extract(e_entry, "lighting", "")
             sliced_props, incl_layout, local_set, env_negs = slice_environment_for_beat(e_entry, scene)
+            if place_has_fixed_colors:
+                local_set = None  # The beat's own place wins over the scene-wide setting text
 
             setting_name = local_set or e_name
             setting_desc = e_desc if (incl_layout and not local_set) else ""
@@ -1333,6 +1387,11 @@ def _compose_connected_final_prompt(
                 env_desc += f", {setting_desc}"
             if sliced_props:
                 env_desc += f". Persistent props: {'; '.join(str(p) for p in sliced_props)}"
+            if place_has_fixed_colors:
+                env_desc += (
+                    ". Fixed colors of this place, identical in every shot: "
+                    f"{str(_extract(e_entry, 'surface_colors')).strip().rstrip('.')}"
+                )
             if env_override:
                 env_desc += f". Condition: {env_override}"
             if e_light and e_light.lower() not in lighting_phil.lower():
@@ -1394,8 +1453,7 @@ def _compose_connected_final_prompt(
     # Segment 7: Color Palette Harmony
     palette = art_dir.get("primary_palette_hex") or []
     if palette:
-        palette_str = ", ".join(str(p) for p in palette)
-        segments.append(_clean_segment(f"Color palette: {palette_str}"))
+        segments.append(_clean_segment(_format_palette_segment(palette, "", place_has_fixed_colors)))
 
     # Segment 8: Continuity Rules and Negative Constraints
     is_standalone_concept = bool(concept_id and not char_id and presentation_mode == "diagram")

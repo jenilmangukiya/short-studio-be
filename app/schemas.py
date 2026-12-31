@@ -437,6 +437,13 @@ class EnvironmentEntity(BaseModel):
     spatial_layout: str = Field(description="Stable macro spatial layout, boundary, and landscape/architectural geometry")
     lighting_setup: str = Field(description="Key light source, ambient color temperature, atmospheric mood")
     persistent_props: list[str] = Field(default_factory=list, description="Permanent world props associated with this environment")
+    surface_colors: str = Field(
+        default="",
+        description=(
+            "Exact fixed color and material of every large surface, so this place looks the same in every shot "
+            "(e.g. 'warm beige plaster walls, thin gold trim, honey-brown wooden floor')"
+        ),
+    )
     time_of_day: str = "unspecified"
     environment_type: Literal["exterior", "interior", "atmospheric", "macro_surface", "conceptual_void"] = "exterior"
 

@@ -31,7 +31,7 @@ from app.images import (
     get_image_provider,
 )
 from app.models import PipelineJob, Video, VideoStep
-from app.steps.prompt_compose import compose_final_prompt
+from app.steps.prompt_compose import compose_final_prompt, get_shared_place_id
 from app.styles import (
     ReferenceMetadata,
     VisualStylePreset,
@@ -44,6 +44,25 @@ from app.styles import (
 
 class PipelineError(Exception):
     """Raised when preconditions or step executions fail."""
+
+
+CLOSE_UP_SHOTS = {"close-up", "extreme-close-up", "macro"}
+
+
+def _shows_whole_place(beat: dict[str, Any]) -> bool:
+    """A close-up shows too little of a place to guide other shots of it."""
+    shot_type = str(beat.get("shot_type") or "").strip().lower().replace("_", "-").replace(" ", "-")
+    return shot_type not in CLOSE_UP_SHOTS and beat.get("visual_intent") != "detail_focus"
+
+
+def _same_place_instruction(position: int) -> str:
+    """Tell the image model to copy only the place from the reference image."""
+    return (
+        f" Reference image {position} shows this same place in another shot of this video. "
+        "Keep the same walls, colors, trim, floor, windows and architecture. "
+        "Light and shadow may change to suit this moment. "
+        "Do not copy its people, objects, camera angle, composition or action."
+    )
 
 
 def hash_reference_images(reference_images: list[bytes] | None) -> str:
@@ -736,13 +755,25 @@ def generate_images_step(
                 )
             )
 
-    def _select_and_load_references(target_ctx: dict[str, Any]) -> tuple[list[bytes], dict[str, Any] | None, list[str]]:
+        if (
+            active_preset.capabilities.supports_reference_images
+            and active_preset.assets.style_benchmark
+            and not (storage_root / active_preset.assets.style_benchmark).is_file()
+        ):
+            warnings.append(
+                "This style's sample picture is missing, so the drawing style may change a little between images."
+            )
+
+    def _select_and_load_references(
+        target_ctx: dict[str, Any],
+        extra_references: list[ReferenceMetadata] | None = None,
+    ) -> tuple[list[bytes], dict[str, Any] | None, list[str]]:
         if not active_preset or not active_preset.capabilities.supports_reference_images:
             return [], None, []
         sel_result = select_scene_references(
             scene=target_ctx,
             preset=active_preset,
-            available_references=available_references,
+            available_references=[*available_references, *(extra_references or [])],
             check_file_exists=True,
             storage_root=storage_root,
         )
@@ -771,6 +802,76 @@ def generate_images_step(
     }
 
     items: list[dict[str, Any]] = []
+
+    # Beats that show the same place share one look: the first finished picture of a place
+    # is shown to the image model for the other beats set there.
+    can_share_places = bool(
+        active_preset
+        and active_preset.capabilities.supports_reference_images
+        and provider.accepts_reference_images
+    )
+    bible = vb_source.get("video_bible", vb_source) if isinstance(vb_source, dict) else vb_source
+    place_beats: dict[str, list[dict[str, Any]]] = {}
+    place_by_beat: dict[str, str] = {}
+    if can_share_places and bible:
+        for sc in scenes:
+            for b in sc.get("visual_beats") or []:
+                if not isinstance(b, dict) or not b.get("id"):
+                    continue
+                place_id = get_shared_place_id({**sc, **b}, bible)
+                if place_id:
+                    place_by_beat[str(b["id"])] = place_id
+                    if _shows_whole_place(b) and b.get("image_strategy", "new_image") == "new_image":
+                        place_beats.setdefault(place_id, []).append(b)
+
+    def _beat_cache_key(prompt: str, reference_images: list[bytes]) -> str:
+        return compute_image_cache_key(
+            prompt=prompt,
+            provider_name=provider.provider_name,
+            model=provider.model,
+            size=size,
+            quality=quality,
+            visual_style_id=initial_style_id,
+            visual_style_version=initial_style_version,
+            visual_style_snapshot=initial_snapshot_dict,
+            reference_images=reference_images,
+        )
+
+    def _find_place_reference(beat_id: str) -> ReferenceMetadata | None:
+        """Find a finished picture of this beat's place: one from this run, else one kept from the last run."""
+        place_id = place_by_beat.get(beat_id)
+        if not place_id:
+            return None
+        candidates = [b for b in place_beats.get(place_id, []) if str(b["id"]) != beat_id]
+        done = {it["beat_id"]: it for it in items if it.get("status") == "ok" and it.get("file")}
+        source = next((done[str(b["id"])] for b in candidates if str(b["id"]) in done), None)
+        if source is None:
+            kept = {
+                it.get("beat_id") or it.get("id"): it
+                for it in existing_items
+                if isinstance(it, dict) and it.get("status") == "ok" and it.get("file")
+            }
+            for b in candidates:
+                item = kept.get(str(b["id"]))
+                # Only a picture that this run will keep; an outdated one may show an old look.
+                if (
+                    item
+                    and b.get("final_prompt")
+                    and item.get("prompt_hash") == _beat_cache_key(b["final_prompt"], _select_and_load_references(b)[0])
+                    and _cached_png_is_usable(storage_root / item["file"], storage_root)
+                ):
+                    source = item
+                    break
+        if source is None:
+            return None
+        return ReferenceMetadata(
+            entity_id=place_id,
+            role="style_specific",
+            asset_path=source["file"],
+            visual_style_id=active_preset.id,
+            style_version=active_preset.version,
+            description="Earlier picture of the same place in this video",
+        )
 
     # 8. Pre-flight budget check: verify estimated cost against configurable budget
     script_step = prev.get("script")
@@ -992,17 +1093,9 @@ def generate_images_step(
             ref_bytes, ref_diag, ref_paths = _select_and_load_references(beat)
 
             # Full SHA256 image cache key over all 9 canonical dimensions
-            full_hash = compute_image_cache_key(
-                prompt=prompt_text,
-                provider_name=provider.provider_name,
-                model=provider.model,
-                size=size,
-                quality=quality,
-                visual_style_id=initial_style_id,
-                visual_style_version=initial_style_version,
-                visual_style_snapshot=initial_snapshot_dict,
-                reference_images=ref_bytes,
-            )
+            # The shared place picture is left out on purpose, so changing or editing one
+            # picture never forces paid regeneration of the others set in the same place.
+            full_hash = _beat_cache_key(prompt_text, ref_bytes)
             hash8 = full_hash[:8]
 
             gen_filename = f"scene_{scene_idx:02d}_beat_{b_idx:02d}_{hash8}_{execution_id[:8]}_{uuid.uuid4().hex[:8]}.png"
@@ -1057,9 +1150,19 @@ def generate_images_step(
                     raise PipelineError(
                         f"Image generation exceeded maximum attempt safety limit ({max_attempts}). Aborted to prevent infinite loops."
                     )
+                request_prompt = prompt_text
+                place_reference = _find_place_reference(b_id)
+                if place_reference:
+                    ref_bytes, ref_diag, ref_paths = _select_and_load_references(
+                        {**beat, "entity_bindings": beat.get("entity_bindings") or scene.get("entity_bindings")},
+                        [place_reference],
+                    )
+                    if place_reference.asset_path in ref_paths:
+                        position = ref_paths.index(place_reference.asset_path) + 1
+                        request_prompt = prompt_text + _same_place_instruction(position)
                 try:
                     result = provider.generate(
-                        prompt=prompt_text,
+                        prompt=request_prompt,
                         size=size,
                         quality=quality,
                         reference_images=ref_bytes if ref_bytes else None,

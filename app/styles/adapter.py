@@ -173,6 +173,12 @@ def adapt_environment(
     else:
         layout_str = ""
 
+    # The place's fixed colors belong in every shot of it, close-ups included, but not in a
+    # different local setting (e.g. a room inside an outdoor environment).
+    surface_colors = str(_extract_field(env, "surface_colors", "") or "").strip().rstrip(".")
+    if surface_colors and not (local_setting and local_setting.strip()):
+        layout_str += f". Fixed colors of this place, identical in every shot: {surface_colors}"
+
     # Determine effective lighting setup
     if lighting_override and lighting_override.strip():
         effective_lighting = lighting_override.strip()

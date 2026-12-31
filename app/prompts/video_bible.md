@@ -1,4 +1,4 @@
-version: video-bible-v5
+version: video-bible-v6
 
 # Video Bible Guidelines for Short-Form Video
 
@@ -36,6 +36,7 @@ Only define entities that are genuinely used by the narration script. Avoid extr
   - `spatial_layout`: Stable macro spatial layout, boundary, and landscape or architectural geometry.
   - `lighting_setup`: Key light direction, color temperature in Kelvin (e.g. 2200K firelight vs 6500K overcast daylight), fill light, and ambient shadows.
   - `persistent_props`: Specific permanent world props and landmarks associated with this environment (e.g., bedside lamp, summit caldera rim). Avoid listing local or temporary items that belong only to a specific close-up.
+  - `surface_colors`: One short phrase naming one exact color and material for each large surface. Interiors: walls, trim, floor, ceiling. Exteriors: ground, main buildings, vegetation (e.g. "warm beige plaster walls, thin gold trim, honey-brown wooden floor"). Every shot of this place repeats it, so never leave it empty, never offer alternatives, and never describe light or mood here. Choose natural colors that suit the place and era. Keep bright accent colors from the style palette off large surfaces.
   - `time_of_day`: Specific time or atmospheric condition.
 
 ### Objects & Machines (`objects`)
