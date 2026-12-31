@@ -847,6 +847,37 @@ def test_generate_render_step_fast_path_consecutive_remux_and_full_fallback(db_s
     assert "visual content" in (full_out["render"].get("remux_fallback_reason") or "")
 
 
+@pytest.mark.parametrize("timing_saved", [True, False])
+def test_sound_edit_works_on_video_with_older_word_timing(db_session, tmp_path, monkeypatch, timing_saved):
+    """After ALIGNMENT_CONFIG_VERSION changes, a sound-only edit on an older video must still finish."""
+    catalog = _make_isolated_catalog(tmp_path)
+    with monkeypatch.context() as older:
+        older.setattr("app.subtitles.alignment.ALIGNMENT_CONFIG_VERSION", "v2_caption_grouping")
+        _, video, steps = _seed_full_video_in_db(db_session, tmp_path / "storage", catalog, monkeypatch)
+
+    if not timing_saved:
+        vo = copy.deepcopy(steps["voiceover"].output)
+        for part in (vo, vo["voiceover"], vo["voiceover"]["items"][0]):
+            part.pop("alignment_hash", None)
+            part.pop("timing_type", None)
+        steps["voiceover"].output = vo
+        db_session.commit()
+
+    sb_edit = copy.deepcopy(steps["storyboard"].output)
+    sb_edit["storyboard"]["audio_intentions"][2]["anchor"]["offset_seconds"] = 0.75
+    update_step_content(db_session, video, "storyboard", sb_edit, "Audio-only tweak")
+    db_session.refresh(video)
+    prev = {s.name: s.output for s in video.steps if s.name in ("storyboard", "images", "voiceover")}
+    render_st = next(s for s in video.steps if s.name == "render")
+    render_st.status = "running"
+    db_session.commit()
+    out = generate_render_step(video=video, prev=prev, step=render_st, audio_catalog=catalog)
+    assert Path(out["video_path"]).is_file()
+    # Saved timing keeps the fast path. Without it the timing is found again and the video re-renders.
+    expected_mode = "audio_only_remux" if timing_saved else "full_render"
+    assert out["render"]["render_execution_mode"] == expected_mode
+
+
 # ---------------------------------------------------------------------------
 # 5. Explicit Audio-Only API (`POST /videos/{id}/audio/regenerate`) — Modes A/B/C & HTTP 409
 # ---------------------------------------------------------------------------

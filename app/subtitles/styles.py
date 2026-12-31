@@ -35,6 +35,9 @@ class SubtitleStyle:
         active_color_ass: Highlight color for currently spoken word in ASS BGR format (&HAABBGGRR&).
         active_scale_percent: Active word scale percentage; 100 keeps every word at the same size.
         uppercase: Whether caption text should be transformed to UPPERCASE.
+        max_words: Most words shown at one time.
+        max_chars: Letter limit for one caption, checked from the third word.
+        join_last_word: Whether one leftover word may join the caption before it.
     """
 
     id: str
@@ -57,6 +60,9 @@ class SubtitleStyle:
     active_color_ass: str = "&H0028F5FC&"
     active_scale_percent: int | None = None
     uppercase: bool = False
+    max_words: int = 4
+    max_chars: int = 28
+    join_last_word: bool = True
 
     @property
     def primary_color_header(self) -> str:
@@ -188,6 +194,31 @@ DYNAMIC_HIGHLIGHT = SubtitleStyle(
     uppercase=True,
 )
 
+# D. Big Story
+# Large words with a black outline and no box, easy to read on a phone.
+BIG_STORY = SubtitleStyle(
+    id="big_story",
+    name="Big Story",
+    description="Large bold captions with a black outline and a yellow spoken word. No box.",
+    font_name="Arial Black",
+    font_size=120,
+    bold=False,  # the font is already heavy
+    outline_color_ass="&H00000000&",
+    back_color_ass="&H80000000&",
+    outline_width=9.0,
+    shadow_depth=3.0,
+    border_style=1,
+    alignment=2,
+    margin_l=60,
+    margin_r=60,
+    margin_v=500,
+    active_color_ass="&H0000E6FF&",
+    active_scale_percent=100,
+    max_words=3,
+    max_chars=16,
+    join_last_word=False,
+)
+
 
 DEFAULT_SUBTITLE_STYLE_ID = "clean_cinematic"
 
@@ -195,6 +226,7 @@ SUBTITLE_STYLES: dict[str, SubtitleStyle] = {
     CLEAN_CINEMATIC.id: CLEAN_CINEMATIC,
     REMOTION_NEON.id: REMOTION_NEON,
     DYNAMIC_HIGHLIGHT.id: DYNAMIC_HIGHLIGHT,
+    BIG_STORY.id: BIG_STORY,
 }
 
 

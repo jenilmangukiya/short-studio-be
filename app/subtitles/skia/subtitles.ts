@@ -41,7 +41,12 @@ export function resolveSubtitleStyleId(styleId?: string | null): SubtitleStyleId
     return DEFAULT_SUBTITLE_STYLE_ID;
   }
   const norm = styleId.trim().toLowerCase();
-  if (norm === "clean_cinematic" || norm === "remotion_neon" || norm === "dynamic_highlight") {
+  if (
+    norm === "clean_cinematic" ||
+    norm === "remotion_neon" ||
+    norm === "dynamic_highlight" ||
+    norm === "big_story"
+  ) {
     return norm;
   }
   return DEFAULT_SUBTITLE_STYLE_ID;
@@ -101,13 +106,28 @@ export function getSubtitleWordStyle(
   };
 }
 
-const TERMINAL_PUNCT = /[.!?]["'”’)]*$/;
-const CLAUSE_PUNCT = /[,;:—–]["'”’)]*$/;
-const PAUSE_BREAK_SEC = 0.35;
-const CLAUSE_PAUSE_SEC = 0.15;
-const MAX_CAPTION_CHARS = 28;
-const TARGET_WORDS_PER_CHUNK = 4;
-const MAX_WORDS_PER_CHUNK = 5;
+// The full stop in these words does not end a sentence.
+const TITLE_WORD = /^(?:mr|mrs|ms|dr|st|jr|sr|prof|vs)\.$/i;
+const PHRASE_END = /[.!?;:—–]$/;
+const PAUSE_BREAK_SEC = 0.28;
+const CAPTION_HOLD_SEC = 0.25;
+const CAPTION_MIN_SEC = 0.45;
+const CAPTION_FILL_GAP_SEC = 0.4;
+
+interface CaptionLimits {
+  maxWords: number;
+  /** Checked from the third word. */
+  maxChars: number;
+  /** Whether one leftover word may join the caption before it. */
+  joinLastWord: boolean;
+}
+
+/** Same limits as each style in the backend's `app/subtitles/styles.py`. */
+function getCaptionLimits(styleId?: string | null): CaptionLimits {
+  return resolveSubtitleStyleId(styleId) === "big_story"
+    ? { maxWords: 3, maxChars: 16, joinLastWord: false }
+    : { maxWords: 4, maxChars: 28, joinLastWord: true };
+}
 
 /**
  * Determine fallback chunk sizes for a segment of words such that each chunk
@@ -145,153 +165,123 @@ export function getChunkSizes(totalWords: number): number[] {
   return sizes;
 }
 
-/**
- * Partition aligned words into readable subtitle chunks respecting sentence/clause
- * punctuation, acoustic speech pauses, character length, and word count limits.
- * Mirrors backend `_partition_words_into_captions` in `app/subtitles/types.py`.
- */
-export function partitionWordsIntoChunks(words: WordTimestamp[]): WordTimestamp[][] {
-  if (!words || words.length === 0) return [];
+/** Whether a new caption must start after this word. */
+function endsPhrase(text: string): boolean {
+  return PHRASE_END.test(text) && !TITLE_WORD.test(text);
+}
 
+/**
+ * Group words into short captions. The rules are the same as
+ * `_partition_words_into_captions` in the backend's `app/subtitles/types.py`;
+ * the shared `caption_grouping.json` test file checks that they stay the same.
+ */
+export function partitionWordsIntoChunks(
+  words: WordTimestamp[],
+  styleId?: string | null
+): WordTimestamp[][] {
+  const { maxWords, maxChars, joinLastWord } = getCaptionLimits(styleId);
   const groups: WordTimestamp[][] = [];
   let current: WordTimestamp[] = [];
   let currentChars = 0;
 
-  for (let idx = 0; idx < words.length; idx++) {
-    const word = words[idx];
-    const wordText = (word.text || "").trim();
-    if (!wordText) continue;
+  for (const word of words ?? []) {
+    if (!word.text?.trim()) continue;
 
-    const wordLen = wordText.length;
-    const projectedChars = currentChars === 0 ? wordLen : currentChars + 1 + wordLen;
-
-    if (
-      current.length > 0 &&
-      (projectedChars > MAX_CAPTION_CHARS || current.length >= MAX_WORDS_PER_CHUNK)
-    ) {
-      groups.push(current);
-      current = [];
-      currentChars = 0;
+    if (current.length > 0) {
+      const prev = current[current.length - 1];
+      const shouldBreak =
+        current.length >= maxWords ||
+        (currentChars + 1 + word.text.length > maxChars && current.length >= 2) ||
+        word.start - prev.end >= PAUSE_BREAK_SEC ||
+        endsPhrase(prev.text) ||
+        (prev.text.endsWith(",") && current.length >= 2);
+      if (shouldBreak) {
+        groups.push(current);
+        current = [];
+        currentChars = 0;
+      }
     }
 
+    currentChars += word.text.length + (current.length > 0 ? 1 : 0);
     current.push(word);
-    currentChars = currentChars === 0 ? wordLen : currentChars + 1 + wordLen;
-
-    const isLast = idx === words.length - 1;
-    if (isLast) {
-      groups.push(current);
-      current = [];
-      currentChars = 0;
-      break;
-    }
-
-    const nextWord = words[idx + 1];
-    const gap = Math.max(0, nextWord.start - word.end);
-    const hasTerminal = TERMINAL_PUNCT.test(wordText);
-    const hasClause = CLAUSE_PUNCT.test(wordText);
-
-    const shouldBreak =
-      hasTerminal ||
-      gap >= PAUSE_BREAK_SEC ||
-      (hasClause && (current.length >= 2 || gap >= CLAUSE_PAUSE_SEC)) ||
-      (current.length >= TARGET_WORDS_PER_CHUNK && currentChars >= 18);
-
-    if (shouldBreak) {
-      groups.push(current);
-      current = [];
-      currentChars = 0;
-    }
   }
+  if (current.length === 0) return groups;
 
-  if (current.length > 0) {
+  const previous = groups[groups.length - 1];
+  const previousLast = previous?.[previous.length - 1];
+  if (
+    joinLastWord &&
+    current.length === 1 &&
+    previousLast &&
+    previous.length < maxWords + 1 &&
+    current[0].start - previousLast.end < PAUSE_BREAK_SEC &&
+    !endsPhrase(previousLast.text) &&
+    previous.reduce((sum, w) => sum + w.text.length, 0) + current[0].text.length + previous.length <=
+      maxChars + 4
+  ) {
+    previous.push(current[0]);
+  } else {
     groups.push(current);
   }
-
-  // Merge trailing single-word orphan into previous chunk if no pause/sentence boundary separates them
-  if (groups.length >= 2 && groups[groups.length - 1].length === 1) {
-    const prevGroup = groups[groups.length - 2];
-    const lastWord = groups[groups.length - 1][0];
-    const prevLast = prevGroup[prevGroup.length - 1];
-    const gap = Math.max(0, lastWord.start - prevLast.end);
-    const prevChars = prevGroup.reduce((sum, w) => sum + w.text.length, 0) + (prevGroup.length - 1);
-    if (
-      !TERMINAL_PUNCT.test(prevLast.text.trim()) &&
-      gap < PAUSE_BREAK_SEC &&
-      prevGroup.length < MAX_WORDS_PER_CHUNK &&
-      prevChars + 1 + lastWord.text.length <= MAX_CAPTION_CHARS + 4
-    ) {
-      prevGroup.push(lastWord);
-      groups.pop();
-    }
-  }
-
   return groups;
 }
 
+/** Give each group a start and end time so that captions never overlap or flicker. */
+function timeChunks(
+  groups: { segmentIndex: number; words: WordTimestamp[] }[],
+  totalDuration = 0
+): SubtitleChunk[] {
+  return groups.map(({ segmentIndex, words }, idx) => {
+    const start = words[0].start;
+    const lastWordEnd = words[words.length - 1].end;
+    const nextStart = groups[idx + 1]?.words[0].start;
+
+    let end = Math.max(start + CAPTION_MIN_SEC, lastWordEnd + CAPTION_HOLD_SEC);
+    if (nextStart === undefined) {
+      end = Math.min(end, Math.max(lastWordEnd + CAPTION_HOLD_SEC, totalDuration));
+    } else if (nextStart - lastWordEnd <= CAPTION_FILL_GAP_SEC) {
+      end = nextStart;
+    } else {
+      end = Math.min(end, nextStart);
+    }
+    return { id: `seg-${segmentIndex}-c-${idx}`, segmentIndex, words, start, end };
+  });
+}
+
+function groupSegmentWords(
+  words: WordTimestamp[],
+  segmentIndex: number,
+  styleId?: string | null
+): { segmentIndex: number; words: WordTimestamp[] }[] {
+  const validWords = (words ?? []).filter(
+    (w) => typeof w.text === "string" && !Number.isNaN(w.start) && !Number.isNaN(w.end)
+  );
+  return partitionWordsIntoChunks(validWords, styleId).map((group) => ({
+    segmentIndex,
+    words: group,
+  }));
+}
+
 /**
- * Group a segment's words into timed subtitle chunks.
+ * Group one segment's words into timed subtitle chunks.
  */
 export function chunkWords(
   words: WordTimestamp[],
   segmentIndex: number,
-  segmentEnd?: number
+  totalDuration?: number,
+  styleId?: string | null
 ): SubtitleChunk[] {
-  if (!words || words.length === 0) return [];
-
-  // Filter out any invalid items
-  const validWords = words.filter(
-    (w) => typeof w.text === "string" && !Number.isNaN(w.start) && !Number.isNaN(w.end)
-  );
-  if (validWords.length === 0) return [];
-
-  const groups = partitionWordsIntoChunks(validWords);
-  const chunks: SubtitleChunk[] = [];
-
-  for (let cIdx = 0; cIdx < groups.length; cIdx++) {
-    const chunkWordsSlice = groups[cIdx];
-    const isLastChunk = cIdx === groups.length - 1;
-
-    const chunkStart = chunkWordsSlice[0].start;
-    const lastWord = chunkWordsSlice[chunkWordsSlice.length - 1];
-    const lastWordEnd = Math.max(chunkStart + 0.12, lastWord.end);
-
-    let chunkEnd: number;
-    if (!isLastChunk) {
-      const nextChunkStart = groups[cIdx + 1][0].start;
-      const gap = nextChunkStart - lastWordEnd;
-      if (gap > 0.4) {
-        chunkEnd = Math.min(nextChunkStart, Math.max(chunkStart + 0.6, lastWordEnd + 0.35));
-      } else {
-        chunkEnd = Math.max(lastWordEnd, nextChunkStart);
-      }
-    } else {
-      // Hold for a natural reading pause (0.35s) at the end of the segment;
-      // if segmentEnd is strictly greater than lastWordEnd, respect it as an upper bound.
-      const desiredEnd = Math.max(chunkStart + 0.6, lastWordEnd + 0.35);
-      if (segmentEnd && segmentEnd > lastWordEnd + 0.05) {
-        chunkEnd = Math.max(lastWordEnd, Math.min(segmentEnd, desiredEnd));
-      } else {
-        chunkEnd = desiredEnd;
-      }
-    }
-
-    chunks.push({
-      id: `seg-${segmentIndex}-c-${cIdx}`,
-      segmentIndex,
-      words: chunkWordsSlice,
-      start: chunkStart,
-      end: chunkEnd,
-    });
-  }
-
-  return chunks;
+  return timeChunks(groupSegmentWords(words, segmentIndex, styleId), totalDuration);
 }
 
 /**
- * Build flat, sorted subtitle chunks across all segments for a video,
- * clamping consecutive chunk end times so cross-segment chunks never overlap.
+ * Build all timed captions for a video, scene by scene. A caption never runs across
+ * two scenes. `styleId` defaults to the style saved with the subtitles.
  */
-export function buildAllChunks(subtitles: SubtitleData | null | undefined): SubtitleChunk[] {
+export function buildAllChunks(
+  subtitles: SubtitleData | null | undefined,
+  styleId?: string | null
+): SubtitleChunk[] {
   if (!subtitles || !Array.isArray(subtitles.segments) || subtitles.segments.length === 0) {
     return [];
   }
@@ -299,35 +289,10 @@ export function buildAllChunks(subtitles: SubtitleData | null | undefined): Subt
   const sortedSegments = [...subtitles.segments].sort(
     (a, b) => (a.index ?? 0) - (b.index ?? 0) || (a.start ?? 0) - (b.start ?? 0)
   );
-
-  const allChunks: SubtitleChunk[] = [];
-  for (const seg of sortedSegments) {
-    if (!seg.words || seg.words.length === 0) continue;
-    const segChunks = chunkWords(seg.words, seg.index ?? 1, seg.end);
-    allChunks.push(...segChunks);
-  }
-
-  allChunks.sort((a, b) => a.start - b.start);
-
-  // Prevent cross-segment overlap and smoothly bridge tiny inter-segment gaps
-  for (let i = 0; i < allChunks.length - 1; i++) {
-    const curr = allChunks[i];
-    const next = allChunks[i + 1];
-    if (next.start > curr.start) {
-      const lastWordEnd = Math.max(
-        curr.start + 0.12,
-        curr.words[curr.words.length - 1]?.end ?? curr.end
-      );
-      const gap = next.start - lastWordEnd;
-      if (gap >= 0 && gap <= 0.4) {
-        curr.end = next.start;
-      } else if (curr.end > next.start) {
-        curr.end = next.start;
-      }
-    }
-  }
-
-  return allChunks;
+  const groups = sortedSegments.flatMap((seg) =>
+    groupSegmentWords(seg.words, seg.index ?? 1, styleId ?? subtitles.style)
+  );
+  return timeChunks(groups, subtitles.total_duration_seconds);
 }
 
 /**
@@ -363,7 +328,7 @@ export function findActiveSubtitle(
 
   // Find the chunk that spans currentTime
   const activeChunk = chunks.find(
-    (c) => currentTime >= c.start && currentTime <= c.end
+    (c) => currentTime >= c.start && currentTime < c.end
   );
 
   if (!activeChunk) {

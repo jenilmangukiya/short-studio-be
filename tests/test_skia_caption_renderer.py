@@ -77,7 +77,7 @@ def test_subtitles_step_can_use_skia_without_realigning_or_mutating_source(tmp_p
     assert not list((tmp_path / str(video_id)).glob("tmp_caption*.json"))
 
 
-@pytest.mark.parametrize("style", ["clean_cinematic", "remotion_neon", "dynamic_highlight"])
+@pytest.mark.parametrize("style", ["clean_cinematic", "remotion_neon", "dynamic_highlight", "big_story"])
 def test_native_renderer_outputs_each_style_and_copies_audio(tmp_path, style):
     node = shutil.which("node")
     ffmpeg = shutil.which("ffmpeg")

@@ -22,7 +22,7 @@ from .types import SubtitleResult, WordTimestamp
 
 # Bump only when the cached alignment payload format changes. Must stay in sync with the
 # subtitles step so the cache key written by voiceover/render is a cache hit for subtitles.
-ALIGNMENT_CONFIG_VERSION = "v2_caption_grouping"
+ALIGNMENT_CONFIG_VERSION = "v3_display_tokens"
 
 _SENTENCE_END_CHARS = (".", "!", "?", "…")
 

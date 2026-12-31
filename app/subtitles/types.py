@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import json
 import re
 from typing import Any
@@ -132,11 +132,28 @@ def _get_chunk_sizes(total: int) -> list[int]:
     return sizes
 
 
+# The full stop in these words does not end a sentence. Keep this list, and the grouping
+# and timing rules below, the same as in the two TypeScript copies: skia/subtitles.ts and
+# the frontend's src/lib/subtitles.ts. tests/fixtures/caption_grouping.json checks them.
+_TITLE_WORD = re.compile(r"^(?:mr|mrs|ms|dr|st|jr|sr|prof|vs)\.$", re.IGNORECASE)
+_PHRASE_END = re.compile(r"[.!?;:—–]$")
+
+_CAPTION_HOLD_SEC = 0.25
+_CAPTION_MIN_SEC = 0.45
+_CAPTION_FILL_GAP_SEC = 0.4
+
+
+def _ends_phrase(text: str) -> bool:
+    """Whether a new caption must start after this word."""
+    return bool(_PHRASE_END.search(text)) and not _TITLE_WORD.match(text)
+
+
 def _partition_words_into_captions(
     words: list[WordTimestamp],
     max_words: int = 4,
     max_chars: int = 28,
     pause_threshold: float = 0.28,
+    join_last_word: bool = True,
 ) -> list[list[WordTimestamp]]:
     """Group aligned words into readable caption chunks respecting punctuation, pauses, and character limits."""
     if not words:
@@ -153,7 +170,7 @@ def _partition_words_into_captions(
         if current_group:
             prev_w = current_group[-1]
             gap = float(w.start) - float(prev_w.end)
-            prev_has_terminal_punct = bool(re.search(r"[.!?;:—–]$", prev_w.text))
+            prev_has_terminal_punct = _ends_phrase(prev_w.text)
             prev_has_comma = bool(re.search(r"[,]$", prev_w.text))
 
             should_break = (
@@ -174,17 +191,61 @@ def _partition_words_into_captions(
 
     if current_group:
         if (
-            len(current_group) == 1
+            join_last_word
+            and len(current_group) == 1
             and captions
             and len(captions[-1]) < max_words + 1
             and (float(current_group[0].start) - float(captions[-1][-1].end) < pause_threshold)
-            and not re.search(r"[.!?]$", captions[-1][-1].text)
+            and not _ends_phrase(captions[-1][-1].text)
             and sum(len(x.text) for x in captions[-1]) + len(current_group[0].text) + len(captions[-1]) <= max_chars + 4
         ):
             captions[-1].append(current_group[0])
         else:
             captions.append(current_group)
 
+    return captions
+
+
+@dataclass
+class TimedCaption:
+    """One caption on screen, with the time it appears and disappears."""
+
+    words: list[WordTimestamp]
+    start: float
+    end: float
+
+
+def build_timed_captions(
+    segments: list[SubtitleSegment],
+    total_duration_seconds: float | None,
+    style: SubtitleStyle,
+) -> list[TimedCaption]:
+    """Group words scene by scene and time each caption so that captions never overlap."""
+    groups: list[list[WordTimestamp]] = []
+    for seg in segments:
+        groups.extend(
+            _partition_words_into_captions(
+                seg.words,
+                max_words=style.max_words,
+                max_chars=style.max_chars,
+                join_last_word=style.join_last_word,
+            )
+        )
+
+    captions: list[TimedCaption] = []
+    for idx, words in enumerate(groups):
+        start = float(words[0].start)
+        last_word_end = float(words[-1].end)
+        end = max(start + _CAPTION_MIN_SEC, last_word_end + _CAPTION_HOLD_SEC)
+        if idx + 1 < len(groups):
+            next_start = float(groups[idx + 1][0].start)
+            if next_start - last_word_end <= _CAPTION_FILL_GAP_SEC:
+                end = next_start  # fill small gaps so captions do not flicker
+            else:
+                end = min(end, next_start)
+        else:
+            end = min(end, max(last_word_end + _CAPTION_HOLD_SEC, float(total_duration_seconds or 0.0)))
+        captions.append(TimedCaption(words=words, start=start, end=end))
     return captions
 
 
@@ -278,6 +339,12 @@ class SubtitleResult:
         """
         style_obj = style if isinstance(style, SubtitleStyle) else get_subtitle_style(style)
 
+        # Every colour change draws a new piece of see-through box, and overlapping pieces show
+        # as dark patches. Box styles draw one box per caption, with the words on top of it.
+        has_box = style_obj.border_style == 3
+        text_style = replace(style_obj, border_style=1, outline_width=0.0, shadow_depth=0.0)
+        word_layer, word_style = (1, "Text") if has_box else (0, "Default")
+
         header = [
             "[Script Info]",
             "ScriptType: v4.00+",
@@ -288,40 +355,26 @@ class SubtitleResult:
             "[V4+ Styles]",
             "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
             style_obj.build_ass_style_header("Default"),
+            *([text_style.build_ass_style_header("Text")] if has_box else []),
             "",
             "[Events]",
             "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
         ]
         lines = list(header)
 
-        all_words: list[WordTimestamp] = []
-        for seg in self.segments:
-            all_words.extend(seg.words)
+        for caption in build_timed_captions(self.segments, self.total_duration_seconds, style_obj):
+            chunk_words = caption.words
 
-        if not all_words:
-            return chr(10).join(lines) + chr(10)
-
-        caption_groups = _partition_words_into_captions(all_words)
-
-        for g_idx, chunk_words in enumerate(caption_groups):
-            if not chunk_words:
-                continue
-
-            next_group_start: float | None = None
-            if g_idx + 1 < len(caption_groups) and caption_groups[g_idx + 1]:
-                next_group_start = float(caption_groups[g_idx + 1][0].start)
-
-            last_w_end = float(chunk_words[-1].end)
-            desired_end = max(float(chunk_words[0].start) + 0.45, last_w_end + 0.25)
-            if next_group_start is not None:
-                chunk_end = min(desired_end, next_group_start)
-                if chunk_end < last_w_end:
-                    chunk_end = min(last_w_end, next_group_start)
-            else:
-                chunk_end = min(
-                    desired_end,
-                    max(last_w_end + 0.25, float(self.total_duration_seconds or last_w_end + 0.25)),
-                )
+            if has_box:
+                box_start = _format_timestamp_ass(caption.start)
+                box_end = _format_timestamp_ass(caption.end)
+                if caption.end > caption.start and box_start != box_end:
+                    box_text = " ".join(w.text for w in chunk_words)
+                    if style_obj.uppercase:
+                        box_text = box_text.upper()
+                    lines.append(
+                        f"Dialogue: 0,{box_start},{box_end},Default,,0,0,0,,{{\\1a&HFF&}}{box_text}"
+                    )
 
             for w_idx, w in enumerate(chunk_words):
                 w_start = float(w.start)
@@ -330,9 +383,7 @@ class SubtitleResult:
                     # times can overlap, and allowing that overlap stacks highlighted copies.
                     w_end = float(chunk_words[w_idx + 1].start)
                 else:
-                    w_end = chunk_end
-                    if next_group_start is not None:
-                        w_end = min(w_end, next_group_start)
+                    w_end = caption.end
 
                 # Do not extend invalid or sub-centisecond intervals into the next word.
                 if w_end <= w_start:
@@ -374,6 +425,6 @@ class SubtitleResult:
                 t2 = _format_timestamp_ass(w_end)
                 if t1 == t2:
                     continue
-                lines.append(f"Dialogue: 0,{t1},{t2},Default,,0,0,0,,{line_text}")
+                lines.append(f"Dialogue: {word_layer},{t1},{t2},{word_style},,0,0,0,,{line_text}")
 
         return chr(10).join(lines) + chr(10)

@@ -24,6 +24,7 @@ from app.subtitles.mock import MockSubtitleProvider
 from app.voiceover.mock import create_mock_wav
 
 from app.subtitles.styles import (
+    BIG_STORY,
     CLEAN_CINEMATIC,
     DEFAULT_SUBTITLE_STYLE_ID,
     DYNAMIC_HIGHLIGHT,
@@ -69,11 +70,12 @@ class TestSubtitleStyleRegistry:
     """Verify registry population, style lookup, and fallback behavior."""
 
     def test_registered_style_ids(self):
-        """All three required styles must be present in the registry."""
+        """All four required styles must be present in the registry."""
         assert "clean_cinematic" in SUBTITLE_STYLES
         assert "remotion_neon" in SUBTITLE_STYLES
         assert "dynamic_highlight" in SUBTITLE_STYLES
-        assert len(SUBTITLE_STYLES) == 3
+        assert "big_story" in SUBTITLE_STYLES
+        assert len(SUBTITLE_STYLES) == 4
 
     def test_default_style_id(self):
         """DEFAULT_SUBTITLE_STYLE_ID must point to clean_cinematic."""
@@ -84,6 +86,7 @@ class TestSubtitleStyleRegistry:
         assert get_subtitle_style("clean_cinematic") is CLEAN_CINEMATIC
         assert get_subtitle_style("remotion_neon") is REMOTION_NEON
         assert get_subtitle_style("dynamic_highlight") is DYNAMIC_HIGHLIGHT
+        assert get_subtitle_style("big_story") is BIG_STORY
 
     def test_get_subtitle_style_case_insensitive_and_trimmed(self):
         """Lookup handles whitespace and uppercase input gracefully."""
@@ -102,7 +105,7 @@ class TestSubtitleStyleRegistry:
         """list_subtitle_styles returns all registered styles."""
         styles = list_subtitle_styles()
         ids = [s.id for s in styles]
-        assert ids == ["clean_cinematic", "remotion_neon", "dynamic_highlight"]
+        assert ids == ["clean_cinematic", "remotion_neon", "dynamic_highlight", "big_story"]
 
     def test_active_word_scale_is_fixed_across_styles(self):
         """Word highlighting must not resize or shift the caption line."""
@@ -166,7 +169,7 @@ class TestToAssRendering:
         ]
         res.segments[0].text = "First second third"
         ass_text = res.to_ass("clean_cinematic")
-        dialogue_lines = [line for line in ass_text.splitlines() if line.startswith("Dialogue:")]
+        dialogue_lines = [line for line in ass_text.splitlines() if line.startswith("Dialogue: 1,")]
         assert len(dialogue_lines) == 3
         intervals = [(line.split(",")[1], line.split(",")[2]) for line in dialogue_lines]
         assert intervals[0] == ("0:00:01.00", "0:00:02.00")
@@ -227,7 +230,7 @@ class TestToAssRendering:
         res = _make_sample_result()
         for style_id in ("clean_cinematic", "remotion_neon", "dynamic_highlight"):
             ass_text = res.to_ass(style_id)
-            dialogue_lines = [l for l in ass_text.splitlines() if l.startswith("Dialogue:")]
+            dialogue_lines = [l for l in ass_text.splitlines() if l.startswith("Dialogue: 1,")]
             assert len(dialogue_lines) == 6  # 6 words in sample
 
             for dl in dialogue_lines:
@@ -242,9 +245,9 @@ class TestToAssRendering:
         ass_neon = res.to_ass("remotion_neon")
         ass_dyn = res.to_ass("dynamic_highlight")
 
-        lines_clean = [l for l in ass_clean.splitlines() if l.startswith("Dialogue:")]
-        lines_neon = [l for l in ass_neon.splitlines() if l.startswith("Dialogue:")]
-        lines_dyn = [l for l in ass_dyn.splitlines() if l.startswith("Dialogue:")]
+        lines_clean = [l for l in ass_clean.splitlines() if l.startswith("Dialogue: 1,")]
+        lines_neon = [l for l in ass_neon.splitlines() if l.startswith("Dialogue: 1,")]
+        lines_dyn = [l for l in ass_dyn.splitlines() if l.startswith("Dialogue: 1,")]
 
         assert len(lines_clean) == len(lines_neon) == len(lines_dyn)
 
@@ -258,7 +261,34 @@ class TestToAssRendering:
             # End time
             assert parts_c[2] == parts_n[2] == parts_d[2]
             # Style name
-            assert parts_c[3] == parts_n[3] == parts_d[3] == "Default"
+            assert parts_c[3] == parts_n[3] == parts_d[3] == "Text"
+
+    def test_box_styles_draw_one_box_per_caption_under_the_words(self):
+        """One hidden-text box line per caption keeps the see-through box an even colour."""
+        res = _make_sample_result()
+        for style_id in ("clean_cinematic", "remotion_neon", "dynamic_highlight"):
+            lines = res.to_ass(style_id).splitlines()
+            boxes = [l for l in lines if l.startswith("Dialogue: 0,")]
+            words = [l for l in lines if l.startswith("Dialogue: 1,")]
+            assert len(boxes) == 2  # "Why do airplanes fly" and "so smoothly"
+            assert all(",Default,,0,0,0,,{\\1a&HFF&}" in l and r"\c&H" not in l for l in boxes)
+            # The first box covers its caption from the first word to the next caption
+            assert boxes[0].split(",")[1] == words[0].split(",")[1]
+            assert boxes[0].split(",")[2] == words[3].split(",")[2]
+            text_style = next(l for l in lines if l.startswith("Style: Text,"))
+            assert ",1,0,0,2," in text_style
+
+    def test_big_story_has_large_outlined_words_and_no_box(self):
+        res = _make_sample_result()
+        lines = res.to_ass("big_story").splitlines()
+        styles = [l for l in lines if l.startswith("Style:")]
+        assert len(styles) == 1
+        assert styles[0].startswith("Style: Default,Arial Black,120,")
+        assert styles[0].endswith(",0,0,0,0,100,100,0,0,1,9,3,2,60,60,500,1")
+        dialogue = [l for l in lines if l.startswith("Dialogue:")]
+        assert len(dialogue) == 6
+        assert all(l.startswith("Dialogue: 0,") for l in dialogue)
+        assert r"{\c&H0000E6FF&}Why{\c&H00FFFFFF&} do" in dialogue[0]
 
 
 # ==============================================================================
@@ -318,9 +348,9 @@ class TestSubtitleStylesAPIEndpoint:
         assert resp.status_code == 200
         data = resp.json()
 
-        assert len(data) == 3
+        assert len(data) == 4
         ids = [item["id"] for item in data]
-        assert ids == ["clean_cinematic", "remotion_neon", "dynamic_highlight"]
+        assert ids == ["clean_cinematic", "remotion_neon", "dynamic_highlight", "big_story"]
 
         clean = next(it for it in data if it["id"] == "clean_cinematic")
         assert clean["name"] == "Clean Cinematic"
@@ -446,6 +476,50 @@ class TestSubtitleStylePersistenceAndExecution:
         assert json_path.is_file()
         stored_json = json.loads(json_path.read_text(encoding="utf-8"))
         assert stored_json["style"] == "remotion_neon"
+
+    def test_second_run_saves_the_new_result(self, tmp_path, monkeypatch, db_session):
+        """A normal rerun must replace the earlier result."""
+        monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
+        monkeypatch.setattr(settings, "subtitle_renderer", "skia_canvas")
+
+        def fake_burn(*, output_video, **_kwargs):
+            output_video.write_bytes(b"captioned " + uuid.uuid4().bytes)
+            return {}
+
+        monkeypatch.setattr("app.steps.subtitles._render_skia_captions", fake_burn)
+        video, _ = _create_fixture_video(db_session)
+        for s in video.steps:
+            s.status = "done"
+        audio_dir = tmp_path / str(video.id) / "audio"
+        audio_dir.mkdir(parents=True)
+        (audio_dir / "narration_test.wav").write_bytes(create_mock_wav(2.0))
+        raw_mp4 = tmp_path / str(video.id) / "final_video.mp4"
+        raw_mp4.write_bytes(b"DUMMY_MP4_CONTENT")
+        video.output_path = str(raw_mp4)
+        text = "Why do airplanes fly smoothly?"
+        prev = {
+            "voiceover": {
+                "voiceover": {
+                    "audio_file": f"{video.id}/audio/narration_test.wav",
+                    "narration_script": text,
+                    "items": [{"index": 1, "status": "ok", "narration": text, "duration_seconds": 2.0}],
+                }
+            },
+            "render": {"video_file": f"{video.id}/final_video.mp4"},
+        }
+        sub_step = next(s for s in video.steps if s.name == "subtitles")
+
+        for style in ("clean_cinematic", "big_story"):
+            sub_step.status = "running"
+            sub_step._execution_id = uuid.uuid4().hex[:12]
+            db_session.commit()
+            output = generate_subtitles_step(
+                video, prev, step=sub_step, subtitle_provider=MockSubtitleProvider(), subtitle_style=style
+            )
+            assert output["meta"]["captioned_burned"] is True
+            db_session.expire(sub_step, ["output"])
+            assert sub_step.output["subtitles"]["style"] == style
+            assert sub_step.output["captioned_video_path"] == output["captioned_video_path"]
 
     def test_rerun_omitted_style_preserves_existing_style(self, tmp_path, monkeypatch, db_session):
         """When subtitle_style is omitted in rerun, the previously selected style is preserved."""

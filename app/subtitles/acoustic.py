@@ -26,10 +26,24 @@ _VOSK_MODEL_CACHE: dict[str, Any] = {}
 
 
 def _extract_display_tokens(text: str) -> list[str]:
-    """Extract spoken words while preserving attached trailing punctuation and curly apostrophes."""
-    normalized = text.replace("’", "'").replace("‘", "'")
-    tokens = re.findall(r"\b[\w'-]+[,.;:!?—–]*", normalized.strip())
-    return [t for t in tokens if re.search(r"[\w]", t)]
+    """Split narration into display words, keeping numbers, symbols and punctuation."""
+    text = text.replace("’", "'").replace("‘", "'")
+    # "word —" becomes "word—", and "word—next" becomes two words
+    text = re.sub(r"\s+([,.;:!?…—–]+)(?=\s|$)", r"\1", text)
+    # A dash between two digits is a range such as 1939–1945 and stays whole
+    text = re.sub(r"(—|(?<!\d)–|–(?!\d))(?=\S)", r"\1 ", text)
+    # "wait...what" is two spoken words
+    text = re.sub(r"(\.{2,}|…)(?=\w)", r"\1 ", text)
+    tokens: list[str] = []
+    for raw in text.split():
+        # opening quotes and brackets
+        token = re.sub(r"^[^\w$€£#@+-]+", "", raw)
+        # closing quotes and brackets, before or after the punctuation
+        token = re.sub(r"[\"“”)\]}*_]+(?=[,.;:!?…—–]*$)", "", token)
+        token = re.sub(r"(?<=[,.;:!?…—–])[\"'“”)\]}]+$", "", token)
+        if re.search(r"\w", token):
+            tokens.append(token)
+    return tokens
 
 
 def _normalize_word(token: str) -> str:

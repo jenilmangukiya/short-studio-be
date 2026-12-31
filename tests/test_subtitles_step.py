@@ -818,7 +818,7 @@ def test_caption_grouping_respects_sentence_boundaries_and_pauses():
         model="test",
     )
     ass_lines = [
-        line for line in res.to_ass().splitlines() if line.startswith("Dialogue:")
+        line for line in res.to_ass().splitlines() if line.startswith("Dialogue: 1,")
     ]
     assert len(ass_lines) == len(words)
 
@@ -968,3 +968,68 @@ def test_real_continuous_wav_vosk_alignment_integration():
     # Scene 2 "Your" starts around 2.55s after the natural sentence pause
     s2_start = res.segments[1].words[0].start
     assert 2.4 <= s2_start <= 2.7
+
+
+@pytest.mark.parametrize(
+    "narration, expected",
+    [
+        ("It cost $5 and 50% more.", ["It", "cost", "$5", "and", "50%", "more."]),
+        (
+            "He ran 3.5 miles in 1,000 days.",
+            ["He", "ran", "3.5", "miles", "in", "1,000", "days."],
+        ),
+        ("Meet at 5 p.m. today.", ["Meet", "at", "5", "p.m.", "today."]),
+        ("A well-known U.S. town", ["A", "well-known", "U.S.", "town"]),
+        ("“Stop!” she said (twice).", ["Stop!", "she", "said", "twice."]),
+        ('He said "go", then left.', ["He", "said", "go,", "then", "left."]),
+        ("It’s late — very late", ["It's", "late—", "very", "late"]),
+        ("One word—next word", ["One", "word—", "next", "word"]),
+        ("From 1939–1945 only", ["From", "1939–1945", "only"]),
+        ("Wait...what", ["Wait...", "what"]),
+    ],
+)
+def test_display_tokens_keep_numbers_symbols_and_short_forms(narration, expected):
+    from app.subtitles.acoustic import _extract_display_tokens
+
+    assert _extract_display_tokens(narration) == expected
+
+
+def test_decimal_number_covers_all_its_spoken_words():
+    from app.subtitles.acoustic import map_recognized_words_to_script
+
+    spoken = ["he", "ran", "three", "point", "five", "miles", "today"]
+    recognized = [
+        {"word": w, "start": i * 0.3, "end": (i + 1) * 0.3} for i, w in enumerate(spoken)
+    ]
+    aligned = map_recognized_words_to_script(
+        ["He", "ran", "3.5", "miles", "today."], recognized, audio_duration=2.2
+    )
+    assert aligned[2].text == "3.5"
+    assert (aligned[2].start, aligned[2].end) == (0.6, 1.5)
+
+
+_CAPTION_CASES = json.loads(
+    (Path(__file__).parent / "fixtures" / "caption_grouping.json").read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize("case", _CAPTION_CASES, ids=lambda case: case["name"])
+def test_caption_grouping_matches_shared_cases(case):
+    """The frontend and Skia tests check the same file, so the preview matches the final video."""
+    from app.subtitles.styles import get_subtitle_style
+    from app.subtitles.types import build_timed_captions
+
+    segments = [
+        SubtitleSegment(
+            index=i,
+            text=" ".join(w[0] for w in words),
+            start=words[0][1],
+            end=words[-1][2],
+            words=[WordTimestamp(*w) for w in words],
+        )
+        for i, words in enumerate(case["scenes"], 1)
+    ]
+    captions = build_timed_captions(segments, case["total"], get_subtitle_style(case["style"]))
+    actual = [[" ".join(w.text for w in c.words), round(c.start, 3), round(c.end, 3)] for c in captions]
+    assert actual == case["expected"]
+    assert all(a.end <= b.start for a, b in zip(captions, captions[1:]))

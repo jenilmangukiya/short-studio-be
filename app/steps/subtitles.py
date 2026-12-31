@@ -627,17 +627,6 @@ def generate_subtitles_step(
         if getattr(step, "status", None) == "stale":
             raise PipelineError("Subtitle job was superseded by visual style change; output discarded")
 
-        if sess is not None:
-            try:
-                curr_step = sess.get(VideoStep, step.id)
-                if curr_step and isinstance(curr_step.output, dict):
-                    curr_cap = curr_step.output.get("captioned_video_path") or curr_step.output.get("subtitles", {}).get("captioned_video_path")
-                    if curr_cap and curr_cap != str(captioned_abs_path):
-                        logger.warning("Subtitle job superseded by newer generation")
-                        return payload
-            except Exception:
-                pass
-
         step.output = payload
         if sess is not None:
             try:

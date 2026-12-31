@@ -3,6 +3,7 @@ import {once} from 'node:events';
 import {readFile, writeFile, stat} from 'node:fs/promises';
 import {performance} from 'node:perf_hooks';
 import {CaptionCanvasRenderer} from './caption-canvas.ts';
+import {getCaptionRegionHeight} from './caption-drawing.ts';
 import {resolveSubtitleStyleId} from './subtitles.ts';
 
 const [inputVideo, captionsPath, outputPath, metricsPath, widthArg, heightArg, fpsArg, durationArg] = process.argv.slice(2);
@@ -14,8 +15,6 @@ const width = Number(widthArg);
 const height = Number(heightArg);
 const fps = Number(fpsArg);
 const duration = Number(durationArg);
-const regionHeight = Math.min(height, Math.round(height * 600 / 1920));
-const overlayY = height - regionHeight;
 const frames = Math.ceil(duration * fps - 1e-7);
 if (![width, height, fps, duration].every(Number.isFinite) || width <= 0 || height <= 0 || fps <= 0 || duration <= 0) {
   throw new Error('invalid source media dimensions, frame rate, or duration');
@@ -24,6 +23,8 @@ if (![width, height, fps, duration].every(Number.isFinite) || width <= 0 || heig
 const started = performance.now();
 const subtitleData = JSON.parse(await readFile(captionsPath, 'utf8'));
 subtitleData.style = resolveSubtitleStyleId(subtitleData.style);
+const regionHeight = getCaptionRegionHeight(subtitleData.style, height);
+const overlayY = height - regionHeight;
 const renderer = new CaptionCanvasRenderer(subtitleData, true, width, height, regionHeight);
 const initializeMs = performance.now() - started;
 const ffmpegArgs = [

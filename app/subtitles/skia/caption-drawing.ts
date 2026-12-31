@@ -42,9 +42,30 @@ const STYLES = {
     uppercase: true,
     lineHeight: 22.5,
   },
+  // Same look as BIG_STORY in styles.py: size 120 there is 85px text on a 1080px wide video.
+  big_story: {
+    font: '"Arial Black", Arial, system-ui, sans-serif',
+    fontCss: 28.37,
+    weight: 900,
+    active: "#FFE600",
+    inactive: "#FFFFFF",
+    activeGlow: "rgba(0,0,0,0.5)",
+    activeGlowBlur: 0,
+    tracking: 0,
+    outline: 3,
+    uppercase: false,
+    lineHeight: 40,
+  },
 } as const;
 
 type StyleId = keyof typeof STYLES;
+
+/** Height of the bottom part of the video that captions may use. Big Story sits higher. */
+export function getCaptionRegionHeight(styleId: string, height: number): number {
+  const designHeight = styleId === "big_story" ? 800 : 600;
+  return Math.min(height, Math.round((height * designHeight) / 1920));
+}
+
 type Word = { text: string; start: number; end: number };
 type Chunk = { id: string; start: number; end: number; words: Word[] };
 type LineItem = { word: Word; index: number; text: string; width: number };
@@ -110,6 +131,11 @@ export class CaptionFramePresenter {
     this.regionY = height - regionHeight;
   }
 
+  private get wordGap(): number {
+    // Big Story uses a normal space, which is a third of the text size in Arial Black
+    return (this.styleId === "big_story" ? this.style.fontCss / 3 : 8) * this.scale;
+  }
+
   private getLayout(
     ctx: CanvasRenderingContext2D,
     chunk: Chunk,
@@ -120,11 +146,12 @@ export class CaptionFramePresenter {
     if (cached) return cached;
 
     const fontSize = this.style.fontCss * this.scale;
-    const maxPanelWidth = this.width * 0.9;
-    const paddingX = 16 * this.scale;
-    const paddingY = 8 * this.scale;
-    const gapX = 8 * this.scale;
-    const gapY = 6 * this.scale;
+    const isBig = this.styleId === "big_story";
+    const maxPanelWidth = this.width * (isBig ? 960 / 1080 : 0.9);
+    const paddingX = isBig ? 0 : 16 * this.scale;
+    const paddingY = isBig ? 0 : 8 * this.scale;
+    const gapX = this.wordGap;
+    const gapY = isBig ? 0 : 6 * this.scale;
     const maxTextWidth = maxPanelWidth - 2 * paddingX;
     const lines: CaptionLine[] = [];
     let line: CaptionLine = { items: [], width: 0 };
@@ -202,27 +229,30 @@ export class CaptionFramePresenter {
   ): void {
     const layout = this.getLayout(ctx, chunk, activeIndex);
     const x = (this.width - layout.panelWidth) / 2;
-    const bottom = this.height * 0.82 - this.regionY;
+    const isBig = this.styleId === "big_story";
+    const bottom = this.height * (isBig ? 1420 / 1920 : 0.82) - this.regionY;
     const y = bottom - layout.panelHeight;
 
-    ctx.save();
-    ctx.shadowColor = "rgba(0,0,0,0.70)";
-    ctx.shadowBlur = 24 * this.scale;
-    ctx.shadowOffsetX = 0;
-    ctx.shadowOffsetY = 4 * this.scale;
-    ctx.fillStyle = "rgba(0,0,0,0.65)";
-    ctx.beginPath();
-    ctx.roundRect(x, y, layout.panelWidth, layout.panelHeight, layout.radius);
-    ctx.fill();
-    ctx.restore();
+    if (!isBig) {
+      ctx.save();
+      ctx.shadowColor = "rgba(0,0,0,0.70)";
+      ctx.shadowBlur = 24 * this.scale;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 4 * this.scale;
+      ctx.fillStyle = "rgba(0,0,0,0.65)";
+      ctx.beginPath();
+      ctx.roundRect(x, y, layout.panelWidth, layout.panelHeight, layout.radius);
+      ctx.fill();
+      ctx.restore();
 
-    ctx.save();
-    ctx.lineWidth = this.scale;
-    ctx.strokeStyle = "rgba(255,255,255,0.10)";
-    ctx.beginPath();
-    ctx.roundRect(x, y, layout.panelWidth, layout.panelHeight, layout.radius);
-    ctx.stroke();
-    ctx.restore();
+      ctx.save();
+      ctx.lineWidth = this.scale;
+      ctx.strokeStyle = "rgba(255,255,255,0.10)";
+      ctx.beginPath();
+      ctx.roundRect(x, y, layout.panelWidth, layout.panelHeight, layout.radius);
+      ctx.stroke();
+      ctx.restore();
+    }
 
     let baseline = y + layout.paddingY + layout.lineHeight / 2;
     for (const line of layout.lines) {
@@ -239,16 +269,24 @@ export class CaptionFramePresenter {
         ctx.shadowBlur = (amount > 0 ? this.style.activeGlowBlur : 4) * this.scale;
         ctx.shadowOffsetX = 0;
         ctx.shadowOffsetY = 2 * this.scale * (1 - amount);
+        if (isBig) {
+          ctx.shadowColor = this.style.activeGlow;
+          ctx.shadowBlur = 0;
+          ctx.shadowOffsetX = this.scale;
+          ctx.shadowOffsetY = this.scale;
+          ctx.lineJoin = "round";
+        }
         ctx.fillStyle = amount > 0 ? this.style.active : this.style.inactive;
 
         if (this.style.outline > 0) {
           ctx.lineWidth = 2 * this.style.outline * this.scale;
           ctx.strokeStyle = "#000000";
           ctx.strokeText(item.text, 0, 0);
+          if (isBig) ctx.shadowColor = "transparent";
         }
         ctx.fillText(item.text, 0, 0);
         ctx.restore();
-        wordX += item.width + 8 * this.scale;
+        wordX += item.width + this.wordGap;
       }
       baseline += layout.lineHeight + layout.gapY;
     }
