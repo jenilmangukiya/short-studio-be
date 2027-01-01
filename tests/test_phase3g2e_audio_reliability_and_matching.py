@@ -47,7 +47,7 @@ from sqlalchemy.pool import StaticPool
 from app.audio.ai_planner import (
     AudioPlanningLLMOutput,
     build_audio_plan_prompt,
-    get_available_sfx_titles,
+    get_available_sound_lines,
     load_audio_plan_prompt_template,
     plan_and_resolve_audio_for_storyboard,
 )
@@ -748,7 +748,7 @@ def test_build_audio_plan_prompt_includes_full_context_and_excludes_visual_leaka
         voiceover_data={"voiceover": {"total_duration_seconds": 5.25, "items": [{"index": 1, "duration_seconds": 5.25}]}},
     )
 
-    assert pre_ver.startswith("audio-plan-v6:")
+    assert pre_ver.startswith("audio-plan-v7:")
     assert post_ver == pre_ver
 
     for label, prompt in [("pre_vo", pre_vo_prompt), ("post_vo", post_vo_prompt)]:
@@ -770,7 +770,7 @@ def test_adaptive_sound_design_policy_is_aligned_in_video_bible_and_audio_planne
     audio_prompt, audio_version = load_audio_plan_prompt_template()
     bible_prompt, bible_version = load_video_bible_prompt_template()
 
-    assert audio_version.startswith("audio-plan-v6:")
+    assert audio_version.startswith("audio-plan-v7:")
     assert bible_version.startswith("vb-rules-")
     for expected in (
         "Plan the Listening Experience First",
@@ -807,7 +807,7 @@ def test_adaptive_sound_design_policy_is_aligned_in_video_bible_and_audio_planne
     assert "always choose `'custom_music'` whenever" not in audio_prompt.lower()
 
 
-def test_sfx_title_hints_are_optional_deduplicated_and_versioned() -> None:
+def test_available_sounds_are_optional_deduplicated_and_versioned() -> None:
     base = {
         "topic": "A careful test",
         "script_narration": "A small sound marks the discovery.",
@@ -818,25 +818,25 @@ def test_sfx_title_hints_are_optional_deduplicated_and_versioned() -> None:
     }
     prompt, version = build_audio_plan_prompt(
         **base,
-        available_sfx_titles=["Soft Whoosh", "Button Click", "Soft Whoosh", "  "],
+        available_sounds=["Soft Whoosh", "Button Click", "Soft Whoosh", "  "],
     )
-    assert "### Available Sound-Effect Titles (Names Only)" in prompt
+    assert "### Available Sounds (id | type | name | tags | length)" in prompt
     assert "- Button Click\n- Soft Whoosh" in prompt
     assert prompt.count("Soft Whoosh") == 1
-    assert "local_asset_id" not in prompt
-    assert "never add a cue just because a title is available" in prompt.lower()
-    assert version.startswith("audio-plan-v6:")
-    assert ":sfx-titles-" in version
+    assert "never invent one" in prompt
+    assert "`unmatched_sound_opportunities`" in prompt.splitlines()[-1]
+    assert version.startswith("audio-plan-v7:")
+    assert ":sounds-" in version
 
     changed_prompt, changed_version = build_audio_plan_prompt(
         **base,
-        available_sfx_titles=["Soft Whoosh"],
+        available_sounds=["Soft Whoosh"],
     )
     assert changed_prompt != prompt
     assert changed_version != version
 
 
-def test_available_sfx_title_inventory_uses_only_eligible_sfx(tmp_path: Path) -> None:
+def test_available_sound_lines_use_only_eligible_sfx_and_ambience(tmp_path: Path) -> None:
     catalog = AudioLibraryCatalog(tmp_path / "eligible_sfx_titles")
     samples = _make_tone_stereo(0.5, (660.0,), amp=0.12)
     _register_synth(
@@ -845,6 +845,13 @@ def test_available_sfx_title_inventory_uses_only_eligible_sfx(tmp_path: Path) ->
         asset_type="sfx",
         rel_path="sfx/whoosh.wav",
         samples=samples,
+    )
+    _register_synth(
+        catalog,
+        asset_id="amb_eligible_wind",
+        asset_type="ambience",
+        rel_path="ambience/wind.wav",
+        samples=_make_tone_stereo(0.5, (990.0,), amp=0.12),
     )
     _register_synth(
         catalog,
@@ -865,8 +872,11 @@ def test_available_sfx_title_inventory_uses_only_eligible_sfx(tmp_path: Path) ->
         license_updates={"verification_status": "unverified"},
     )
 
-    titles = get_available_sfx_titles(catalog)
-    assert titles == ["Sfx Eligible Whoosh"]
+    titles = get_available_sound_lines(catalog)
+    assert [line.split(" | ")[:3] for line in titles] == [
+        ["amb_eligible_wind", "ambience", "Amb Eligible Wind"],
+        ["sfx_eligible_whoosh", "sfx", "Sfx Eligible Whoosh"],
+    ]
 
 
 def test_storyboard_audio_planner_sends_catalog_titles_to_its_llm(tmp_path: Path) -> None:
@@ -908,9 +918,9 @@ def test_storyboard_audio_planner_sends_catalog_titles_to_its_llm(tmp_path: Path
 
     sent_prompt = llm.generate_structured.call_args.kwargs["prompt"]
     assert "Sfx Soft Whoosh" in sent_prompt
-    assert "Available Sound-Effect Titles (Names Only)" in sent_prompt
-    assert result.prompt_version.startswith("audio-plan-v6:")
-    assert ":sfx-titles-" in result.prompt_version
+    assert "### Available Sounds (" in sent_prompt
+    assert result.prompt_version.startswith("audio-plan-v7:")
+    assert ":sounds-" in result.prompt_version
 
 
 # ---------------------------------------------------------------------------
@@ -1262,7 +1272,7 @@ def test_real_catalog_resolver_matching_and_contextual_safety() -> None:
     assert r_polar_wind.status == "resolved"
     assert r_polar_wind.selected_asset_id == "amb_wind_steady_synth"
 
-    # 2. Ice movement & ice fracture -> stay unresolved (wind must NOT satisfy ice fracture!)
+    # 2. Ice movement stays unresolved (wind must NOT satisfy it); ice fracture finds the real ice crack
     r_ice_move = _resolve(
         AudioIntention(
             intention_id="ice_move",
@@ -1289,8 +1299,8 @@ def test_real_catalog_resolver_matching_and_contextual_safety() -> None:
             playback=AudioPlaybackIntent(behavior="one_shot", duration_mode="natural"),
         )
     )
-    assert r_ice_crack.status in ("unresolved_no_match", "unresolved_context_incompatible")
-    assert r_ice_crack.selected_asset_id is None
+    assert r_ice_crack.status == "resolved"
+    assert r_ice_crack.selected_asset_id == "sfx_pds_ice_crack"
 
     # 3. Compound Endurance wind+ice & rough-sea intentions stay honestly unresolved (0 false positives)
     r_compound_wind_ice = _resolve(

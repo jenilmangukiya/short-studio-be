@@ -48,6 +48,7 @@ from app.audio.planning import (
     intention_fingerprint,
 )
 from app.audio.types import AudioAsset, AudioTimeRegion
+from app.audio.variety import recent_use_penalty
 from app.config import settings
 
 logger = logging.getLogger(__name__)
@@ -994,7 +995,9 @@ class AudioResolver:
         catalog: AudioLibraryCatalog | None = None,
         auto_discovery_enabled: bool | None = None,
         discovery_provider: AudioDiscoveryProvider | None = None,
+        recent_music_usage: dict[str, int] | None = None,
     ) -> None:
+        self.recent_music_usage = recent_music_usage or {}
         self.catalog = catalog or AudioLibraryCatalog(settings.resolved_audio_library_dir)
         self.auto_discovery_enabled = (
             settings.audio_auto_discovery_enabled
@@ -1472,6 +1475,9 @@ class AudioResolver:
                         final_score += 0.5
                     elif asset.technical.loop_verified:
                         final_score += 0.4
+
+            if asset.asset_type == "music":
+                final_score -= recent_use_penalty(asset.id, self.recent_music_usage)
 
             notes_low = " ".join(asset.technical.quality_notes or []).lower()
             if "people talking" in notes_low or "muttering" in notes_low:

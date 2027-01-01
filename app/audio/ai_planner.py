@@ -40,6 +40,7 @@ from app.audio.planning import (
 )
 from app.audio.remux import compute_audio_plan_identity_hash
 from app.audio.resolver import AudioDiscoveryProvider, AudioResolver, classify_recording_structure
+from app.audio.variety import load_recent_music_usage
 from app.config import settings
 from app.exceptions import PipelineError
 from app.llm import BaseLLM, LLMError, get_llm
@@ -327,17 +328,27 @@ def load_audio_plan_prompt_template(path: Path = AUDIO_PLAN_PROMPT_PATH) -> tupl
     return content, f"{label}:{digest}"
 
 
-def get_available_sfx_titles(audio_catalog: AudioLibraryCatalog | None = None) -> list[str]:
-    """Return the stable title-only list of SFX that catalog metadata marks production-eligible."""
+def get_available_sound_lines(audio_catalog: AudioLibraryCatalog | None = None) -> list[str]:
+    """Return compact `id | type | name | tags | length` lines for playable, production-eligible SFX and ambience.
+
+    Music is left out: the resolver picks tracks so recently used ones can rotate.
+    """
     catalog = audio_catalog or AudioLibraryCatalog()
-    titles = {
-        asset.name.strip()
-        for asset in catalog.load_catalog().assets
-        if asset.asset_type == "sfx"
-        and asset.name
-        and asset.is_eligible_for_production
-    }
-    return sorted(titles, key=str.casefold)
+    lines: list[str] = []
+    for asset in catalog.load_catalog().assets:
+        if asset.asset_type not in ("sfx", "ambience") or not asset.is_eligible_for_production:
+            continue
+        tech = asset.technical
+        if classify_recording_structure(asset) == "multi_take_compilation" and not any(
+            region is not None and region.verification_status == "verified"
+            for region in [tech.usable_region, *(tech.usable_regions or [])]
+        ):
+            continue
+        lines.append(
+            f"{asset.id} | {asset.asset_type} | {asset.name.strip()} | "
+            f"{', '.join(asset.tags[:6])} | {tech.duration_seconds:.1f}s"
+        )
+    return sorted(lines)
 
 
 def get_eligible_audio_asset_descriptors(audio_catalog: AudioLibraryCatalog | None = None) -> tuple[list[dict[str, Any]], str]:
@@ -396,11 +407,11 @@ def build_audio_plan_prompt(
     creative_direction_data: dict[str, Any] | None,
     voiceover_data: dict[str, Any] | None,
     user_prompt: str | None = None,
-    available_sfx_titles: list[str] | None = None,
+    available_sounds: list[str] | None = None,
     catalog_aware: bool = False,
     audio_catalog: AudioLibraryCatalog | None = None,
 ) -> tuple[str, str]:
-    """Assemble the canonical storyboard audio prompt with optional eligible SFX title hints."""
+    """Assemble the canonical storyboard audio prompt with an optional list of eligible local sounds."""
     if catalog_aware:
         template, prompt_version = load_audio_plan_prompt_template(AUDIO_PLAN_CATALOG_PROMPT_PATH)
     else:
@@ -416,19 +427,13 @@ def build_audio_plan_prompt(
             "```json\n" + json.dumps(descriptors, ensure_ascii=False, separators=(",", ":")) + "\n```"
         )
         prompt_version = f"{prompt_version}:catalog-{snapshot_hash}"
-    elif available_sfx_titles is not None:
-        titles = sorted(
-            {title.strip() for title in available_sfx_titles if isinstance(title, str) and title.strip()},
-            key=str.casefold,
-        )
-        title_payload = json.dumps(titles, ensure_ascii=False, separators=(",", ":"))
-        title_digest = hashlib.sha256(title_payload.encode("utf-8")).hexdigest()[:8]
-        prompt_version = f"{prompt_version}:sfx-titles-{title_digest}"
-        title_lines = "\n".join(f"- {title}" for title in titles) if titles else "- None"
+    elif available_sounds is not None:
+        lines = sorted({line.strip() for line in available_sounds if line and line.strip()})
+        digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:8]
+        prompt_version = f"{prompt_version}:sounds-{digest}"
         parts.append(
-            "\n### Available Sound-Effect Titles (Names Only)\n"
-            "Optional eligible local SFX suggestions:\n"
-            f"{title_lines}"
+            "\n### Available Sounds (id | type | name | tags | length)\n"
+            + ("\n".join(f"- {line}" for line in lines) if lines else "- None")
         )
     parts.append(f"- **Topic**: {topic or 'Untitled Video'}")
 
@@ -547,7 +552,7 @@ def build_audio_plan_prompt(
     if user_prompt and user_prompt.strip():
         parts.append(f"\n### User Audio Direction Guidance\n{user_prompt.strip()}")
 
-    response_fields = "`music_decision`, `sound_design_decision`, `audio_intentions`, `unmatched_sound_opportunities`" if catalog_aware else "`music_decision`, `sound_design_decision`, `audio_intentions`"
+    response_fields = "`music_decision`, `sound_design_decision`, `audio_intentions`, `unmatched_sound_opportunities`" if catalog_aware or available_sounds is not None else "`music_decision`, `sound_design_decision`, `audio_intentions`"
     parts.append(f"\nReturn ONLY JSON matching `AudioPlanningLLMOutput` ({response_fields}).")
     return "\n".join(parts), prompt_version
 
@@ -733,6 +738,7 @@ def _build_authorized_resolver(
     allow_auto_discovery: bool,
     cancellation_check: Callable[[], None] | None,
     discovery_provider: AudioDiscoveryProvider | None,
+    recent_music_usage: dict[str, int] | None = None,
 ) -> tuple[AudioResolver, list[str]]:
     """Construct AudioResolver enforcing leased background authorization for automatic discovery."""
     extra_warnings: list[str] = []
@@ -742,6 +748,7 @@ def _build_authorized_resolver(
                 catalog=audio_catalog,
                 auto_discovery_enabled=True,
                 discovery_provider=discovery_provider,
+                recent_music_usage=recent_music_usage,
             ),
             extra_warnings,
         )
@@ -759,6 +766,7 @@ def _build_authorized_resolver(
                 catalog=audio_catalog,
                 auto_discovery_enabled=True,
                 discovery_provider=provider,
+                recent_music_usage=recent_music_usage,
             ),
             extra_warnings,
         )
@@ -768,6 +776,7 @@ def _build_authorized_resolver(
             catalog=audio_catalog,
             auto_discovery_enabled=False,
             discovery_provider=None,
+            recent_music_usage=recent_music_usage,
         ),
         extra_warnings,
     )
@@ -795,6 +804,7 @@ def _build_degraded_fallback_result(
     catalog_aware: bool = False,
     cancellation_check: Callable[[], None] | None = None,
     discovery_provider: AudioDiscoveryProvider | None = None,
+    recent_music_usage: dict[str, int] | None = None,
 ) -> AudioPlanningExecutionResult:
     """Build explicit degraded initial-generation fallback using valid Video Bible music cues."""
     eff_intentions, global_constraints = build_effective_audio_intentions(
@@ -815,6 +825,7 @@ def _build_degraded_fallback_result(
         allow_auto_discovery=allow_auto_discovery,
         cancellation_check=cancellation_check,
         discovery_provider=discovery_provider,
+        recent_music_usage=recent_music_usage,
     )
     resolved_plan = resolver.resolve_plan(
         intentions=eff_intentions,
@@ -871,6 +882,7 @@ def plan_and_resolve_audio_for_storyboard(
     catalog_aware: bool | None = None,
     validated_checkpoint: dict[str, Any] | None = None,
     on_validated_plan: Callable[[dict[str, Any]], None] | None = None,
+    recent_music_usage: dict[str, int] | None = None,
 ) -> AudioPlanningExecutionResult:
     """Single canonical AI audio planning + deterministic local asset resolution orchestrator.
 
@@ -895,7 +907,7 @@ def plan_and_resolve_audio_for_storyboard(
         creative_direction_data=creative_direction_data,
         voiceover_data=voiceover_data,
         user_prompt=user_prompt,
-        available_sfx_titles=None if use_catalog_aware else get_available_sfx_titles(audio_catalog),
+        available_sounds=None if use_catalog_aware else get_available_sound_lines(audio_catalog),
         catalog_aware=use_catalog_aware,
         audio_catalog=audio_catalog,
     )
@@ -966,6 +978,7 @@ def plan_and_resolve_audio_for_storyboard(
                 catalog_aware=use_catalog_aware,
                 cancellation_check=cancellation_check,
                 discovery_provider=discovery_provider,
+                recent_music_usage=recent_music_usage,
             )
         except Exception as exc:
             if strict_mode:
@@ -991,6 +1004,7 @@ def plan_and_resolve_audio_for_storyboard(
                 catalog_aware=use_catalog_aware,
                 cancellation_check=cancellation_check,
                 discovery_provider=discovery_provider,
+                recent_music_usage=recent_music_usage,
             )
 
         total_in_tokens += llm_res.input_tokens or 0
@@ -1155,6 +1169,7 @@ def plan_and_resolve_audio_for_storyboard(
             catalog_aware=use_catalog_aware,
             cancellation_check=cancellation_check,
             discovery_provider=discovery_provider,
+            recent_music_usage=recent_music_usage,
         )
 
     if cancellation_check is not None:
@@ -1167,6 +1182,7 @@ def plan_and_resolve_audio_for_storyboard(
         allow_auto_discovery=allow_auto_discovery,
         cancellation_check=cancellation_check,
         discovery_provider=discovery_provider,
+        recent_music_usage=recent_music_usage,
     )
     resolved_plan = resolver.resolve_plan(
         intentions=effective_intentions,
@@ -1318,6 +1334,7 @@ def generate_audio_plan_only(
         audio_catalog=audio_catalog,
         allow_auto_discovery=has_worker_lease,
         discovery_provider=discovery_provider,
+        recent_music_usage=load_recent_music_usage(video),
     )
 
     # Mutate only audio-planning fields on a deep copy; all visual fields remain identical.

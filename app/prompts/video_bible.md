@@ -1,4 +1,4 @@
-version: video-bible-v6
+version: video-bible-v7
 
 # Video Bible Guidelines for Short-Form Video
 
@@ -67,8 +67,8 @@ Define a concise overall listening direction only. NEVER invent filenames, asset
 - `music_cues`: List of 0 or more music direction cues (empty when `use_background_music=false`). When music fits, prefer one coherent, narration-friendly cue for `entire_video`. Add section-specific cues only when a meaningful story change justifies a distinct musical treatment or deliberate quiet break. Each cue specifies:
   - `section`: Narrative scope (`entire_video`, `opening`, `investigation`, `climax`, `resolution`, etc.).
   - `description`: Concise musical mood and texture (instrumental, narration-friendly).
-  - `moods`, `energy` (`low`/`medium`/`high`), `musical_characteristics` (concise musical tags/phrases such as `["sustained strings", "low ambient drone", "slow", "instrumental"]` — put negative rules like `"no_vocals"` or `"no_percussion"` in `context_constraints` rather than here), `prominence` (`background`/`subtle`/`moderate`/`featured`).
-- `ambience_approach`: Optional, sparse environmental ambience philosophy. Set `"none"` when ambience adds little beyond naming the location; a setting does not automatically need a continuous hum or noise bed.
+  - `moods`, `energy` (`low`/`medium`/`high`), `musical_characteristics` (1 to 4 concise tags for the sound this story needs. Vary them between stories: for example strings, synth, orchestral, percussion, electronic, ambient. Do not default to soft piano; write `piano` only when the story truly calls for a piano, because it limits the choice to piano tracks — put negative rules like `"no_vocals"` or `"no_percussion"` in `context_constraints` rather than here), `prominence` (`background`/`subtle`/`moderate`/`featured`).
+- `ambience_approach`: Which places in the story have a strong sound of their own and deserve a quiet background bed (for example under the sea, a storm, a train, a crowd). Set `"none"` when no place does; a setting does not automatically need a continuous hum or noise bed.
 - `sound_design_preferences`: Concise guidance for recognizable, event-specific physical Foley or non-diegetic storytelling accents, plus where silence adds impact. Mention sounds only when tied to visible or reasonably implied events, meaningful reveals, or supported camera motion. The downstream planner may choose fewer sounds or none (set `"none"` when appropriate).
 - `context_constraints`: Setting, historical era, or explicit negative acoustic restrictions (e.g. `historical_19th_century`, `no_vocals`, `no_modern_traffic`, `abandoned_no_voices`, `indoor_enclosed`) to prevent anachronistic or distracting audio.
 

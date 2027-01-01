@@ -595,6 +595,7 @@ def _reconcile_storyboard_audio_plan(
     from .audio.ai_planner import reconcile_storyboard_audio_metadata
     from .audio.planning import AudioIntention, ResolvedAudioPlan
     from .audio.resolver import AudioResolver
+    from .audio.variety import load_recent_music_usage
 
     old_sb = (
         old_output.get("storyboard")
@@ -721,7 +722,11 @@ def _reconcile_storyboard_audio_plan(
 
         # Synchronous HTTP reconciliation (PATCH / rollback / re_resolve / update_intentions)
         # holds the Video publication lock and MUST remain strictly local-only (zero external network I/O).
-        resolver = AudioResolver(auto_discovery_enabled=False, discovery_provider=None)
+        resolver = AudioResolver(
+            auto_discovery_enabled=False,
+            discovery_provider=None,
+            recent_music_usage=load_recent_music_usage(video),
+        )
         rebuilt = resolver.resolve_plan(
             intentions=new_intentions,
             global_constraints=global_constraints,

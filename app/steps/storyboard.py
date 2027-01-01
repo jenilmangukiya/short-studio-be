@@ -2600,13 +2600,14 @@ def generate_storyboard_step(
     from app.audio.ai_planner import (
         AudioPlanningLLMOutput,
         build_audio_plan_prompt,
-        get_available_sfx_titles,
+        get_available_sound_lines,
         check_step_execution_active,
         compute_audio_direction_hash,
         compute_storyboard_visual_context_hash,
         plan_and_resolve_audio_for_storyboard,
     )
     from app.audio.remux import compute_audio_plan_identity_hash
+    from app.audio.variety import load_recent_music_usage
 
     prev_resolved_plan = (
         previous_storyboard.get("resolved_audio_plan")
@@ -2624,9 +2625,9 @@ def generate_storyboard_step(
         creative_direction_data=cd_data,
         voiceover_data=voiceover_data,
         user_prompt=step.user_prompt if is_revision else None,
-        available_sfx_titles=(
+        available_sounds=(
             None if settings.audio_catalog_aware_planning_enabled
-            else get_available_sfx_titles(audio_catalog)
+            else get_available_sound_lines(audio_catalog)
         ),
         catalog_aware=settings.audio_catalog_aware_planning_enabled,
         audio_catalog=audio_catalog,
@@ -2676,6 +2677,7 @@ def generate_storyboard_step(
         llm=llm,
         audio_catalog=audio_catalog,
         allow_auto_discovery=has_worker_lease,
+        recent_music_usage=load_recent_music_usage(video),
         catalog_aware=settings.audio_catalog_aware_planning_enabled,
         validated_checkpoint=cached_audio_plan,
         on_validated_plan=lambda payload: _save_audio_checkpoint(

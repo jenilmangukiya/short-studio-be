@@ -549,10 +549,10 @@ def test_initial_storyboard_runs_visual_then_dedicated_audio_planner_without_voi
     assert "beat_2_1" in fake_llm.audio_prompts[0]
     assert "Estimated Pacing Context (Pre-Voiceover)" in fake_llm.audio_prompts[0]
     assert "Authoritative Video Bible Audio Direction" in fake_llm.audio_prompts[0]
-    # Audio catalog IDs must NEVER leak into the LLM prompt
+    # SFX and ambience are listed for the planner to pick; music stays with the resolver
     assert "mus_dark_drone" not in fake_llm.audio_prompts[0]
-    assert "amb_polar_wind" not in fake_llm.audio_prompts[0]
-    assert "sfx_wood_creak" not in fake_llm.audio_prompts[0]
+    assert "amb_polar_wind | " in fake_llm.audio_prompts[0]
+    assert "sfx_wood_creak | " in fake_llm.audio_prompts[0]
 
     # Category-aware resolution succeeded across music (promoted from Video Bible), ambience, and SFX
     plan = ResolvedAudioPlan.model_validate(out["storyboard"]["resolved_audio_plan"])

@@ -1809,8 +1809,13 @@ def test_real_catalog_eight_canonical_scenario_fixtures():
     )
     by_id = {it.intention.intention_id: it for it in s1.items}
     assert by_id["hist_music"].status == "resolved"
-    assert by_id["hist_ocean"].status == "unresolved_context_incompatible"
-    assert "motorboat" in (by_id["hist_ocean"].unresolved_reason or "").lower()
+    assert by_id["hist_ocean"].selected_asset_id != "amb_pebble_beach_ocean"
+    rejected = {
+        d.asset_id: d.rejection_reason or ""
+        for d in by_id["hist_ocean"].candidate_diagnostics
+        if d.status == "rejected_context"
+    }
+    assert "motorboat" in rejected["amb_pebble_beach_ocean"].lower()
     assert by_id["hist_wind"].status == "resolved"
     assert by_id["hist_steps"].status == "resolved"
 
