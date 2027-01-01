@@ -20,6 +20,7 @@ from app.pipeline import HANDLERS
 from app.config import settings
 from app.operations import execution_scope, log_operation_event
 from app.steps.creative import project_pipeline_outputs
+from app.video_deletion import remove_files_if_video_deleted
 from .engine import (
     claim_next_job,
     complete_job,
@@ -358,6 +359,7 @@ class QueueWorker:
                         operation="queue_finalize",
                         reason="lease fencing rejected result",
                     )
+            remove_files_if_video_deleted(db, video_id)
 
         return True
 

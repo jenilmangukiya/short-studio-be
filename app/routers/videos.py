@@ -1,5 +1,6 @@
 import copy
 import hashlib
+import logging
 import os
 import re
 import uuid
@@ -9,6 +10,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from .. import pipeline
@@ -35,6 +37,9 @@ from ..schemas import (
 )
 from ..steps.prompt_compose import recompute_final_prompts
 from ..styles import canonical_snapshot_hash, get_style_by_id
+from ..video_deletion import VideoBusyError, delete_video_completely
+
+logger = logging.getLogger("shorts_studio.videos")
 
 router = APIRouter(tags=["videos"])
 
@@ -314,8 +319,15 @@ def update_video_visual_style(
 
 @router.delete("/videos/{video_id}", status_code=204)
 def delete_video(video: Video = Depends(get_owned_video), db: Session = Depends(get_db)):
-    db.delete(video)
-    db.commit()
+    """Delete the video with its steps, versions, jobs and files. Safe to repeat after a failure."""
+    video_id = video.id
+    try:
+        delete_video_completely(db, video_id)
+    except VideoBusyError:
+        raise HTTPException(409, "This video is being worked on right now. Wait for it to finish, then delete it.")
+    except (OSError, SQLAlchemyError) as exc:
+        logger.exception("Could not delete video %s", video_id)
+        raise HTTPException(500, "This video could not be fully deleted. Please try again.") from exc
 
 
 @router.post("/videos/{video_id}/start", response_model=VideoDetail)

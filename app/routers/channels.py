@@ -1,12 +1,17 @@
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from ..db import get_db
 from ..deps import current_user, get_owned_channel
 from ..models import Channel, User
 from ..schemas import ChannelCreate, ChannelOut, ChannelUpdate
+from ..video_deletion import VideoBusyError, delete_channel_completely
+
+logger = logging.getLogger("shorts_studio.channels")
 
 router = APIRouter(prefix="/channels", tags=["channels"])
 
@@ -43,5 +48,14 @@ def update_channel(body: ChannelUpdate, channel: Channel = Depends(get_owned_cha
 
 @router.delete("/{channel_id}", status_code=204)
 def delete_channel(channel: Channel = Depends(get_owned_channel), db: Session = Depends(get_db)):
-    db.delete(channel)
-    db.commit()
+    """Delete the channel with all of its videos and their files. Safe to repeat after a failure."""
+    channel_id = channel.id
+    try:
+        delete_channel_completely(db, channel_id)
+    except VideoBusyError:
+        raise HTTPException(
+            409, "A video in this channel is being worked on right now. Wait for it to finish, then delete the channel."
+        )
+    except (OSError, SQLAlchemyError) as exc:
+        logger.exception("Could not delete channel %s", channel_id)
+        raise HTTPException(500, "This channel could not be fully deleted. Please try again.") from exc
