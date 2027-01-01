@@ -86,6 +86,10 @@ For a fresh generation, create a video, initialize its steps with `/start`, then
 
 Duration supports automatic recommendation and explicit manual configuration. The unified Creative package is the authority for automatic duration during that run. A manual duration overrides the recommendation. Storyboard and later generation require resolved duration state when the pipeline contract requires it. This prevents stale outputs from previous runs silently influencing a fresh generation.
 
+## Publish details (optional, outside the pipeline)
+
+`app/publishing.py` makes three scored titles, a description and tags for YouTube, only when the user asks. One `metadata` LLM request runs as a background task of the API process, because the frontend proxy drops requests after 30 seconds. The result is saved as `publish_details.json` in the video's storage folder, so there is no table or pipeline step for it and deleting the video removes it. Title scores are the model's own estimate, not measured performance. Creating again takes an optional `prompt`: with one, the saved version is sent along and changed as asked; without one, everything is written fresh.
+
 ## Persistence and artifact conventions
 
 PostgreSQL stores workflow metadata, ownership, step outputs, revisions, and queue leases. Generated artifacts live under the configured storage directory by video identifier. Audio library assets and their catalog live separately under the configured audio library directory. File-backed asset registration validates paths, metadata, checksums, licensing, and media before catalog publication. Catalog writes use locks and atomic replacement. Keep generated media and shared catalog files out of unrelated cleanup operations.
