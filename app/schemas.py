@@ -315,6 +315,16 @@ class VideoSummary(ORM):
     created_at: datetime
 
 
+class VideoListOut(BaseModel):
+    """One page of a channel's videos."""
+
+    items: list[VideoSummary]
+    total: int  # videos matching the search and status filter
+    page: int  # the page returned; the last one when a later page was asked for
+    page_count: int
+    status_counts: dict[str, int]  # all videos in the channel, whatever the filters
+
+
 class VideoDetail(VideoSummary):
     visual_style_snapshot: dict | None = None
     steps: list[StepOut] = []

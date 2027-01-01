@@ -1,17 +1,19 @@
 import copy
 import hashlib
 import logging
+import math
 import os
 import re
 import uuid
 from pathlib import Path
 from datetime import datetime, timezone
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer, lazyload
 
 from .. import pipeline
 from ..config import settings
@@ -32,6 +34,7 @@ from ..schemas import (
     SubtitleStyleOut,
     VideoCreate,
     VideoDetail,
+    VideoListOut,
     VideoStyleUpdate,
     VideoSummary,
 )
@@ -160,9 +163,54 @@ def create_video(body: VideoCreate, channel: Channel = Depends(get_owned_channel
     return video
 
 
-@router.get("/channels/{channel_id}/videos", response_model=list[VideoSummary])
-def list_videos(channel: Channel = Depends(get_owned_channel), db: Session = Depends(get_db)):
-    return db.scalars(select(Video).where(Video.channel_id == channel.id).order_by(Video.created_at.desc())).all()
+VIDEO_SORT_ORDERS = {
+    "newest": Video.created_at.desc(),
+    "oldest": Video.created_at.asc(),
+    "title": func.lower(Video.topic).asc(),
+}
+
+
+@router.get("/channels/{channel_id}/videos", response_model=VideoListOut)
+def list_videos(
+    channel: Channel = Depends(get_owned_channel),
+    db: Session = Depends(get_db),
+    page: int = Query(default=1, ge=1, le=1_000_000),
+    page_size: int = Query(default=12, ge=1, le=100),
+    q: str = Query(default="", max_length=300, description="Text to find in the topic or description"),
+    status: Literal["draft", "in_progress", "completed", "failed"] | None = None,
+    sort: Literal["newest", "oldest", "title"] = "newest",
+):
+    """One page of the channel's videos, searched, filtered and sorted across all of them."""
+    matches = [Video.channel_id == channel.id]
+    if status:
+        matches.append(Video.status == status)
+    if text := q.strip():
+        matches.append(
+            or_(Video.topic.icontains(text, autoescape=True), Video.description.icontains(text, autoescape=True))
+        )
+
+    total = db.scalar(select(func.count()).select_from(Video).where(*matches))
+    page_count = max(1, math.ceil(total / page_size))
+    page = min(page, page_count)
+    items = db.scalars(
+        select(Video)
+        .where(*matches)
+        .order_by(VIDEO_SORT_ORDERS[sort], Video.id)  # the id keeps pages stable when values are equal
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        # Steps and their versions hold large outputs that the list never shows.
+        .options(lazyload(Video.steps), defer(Video.visual_style_snapshot))
+    ).all()
+    status_counts = db.execute(
+        select(Video.status, func.count()).where(Video.channel_id == channel.id).group_by(Video.status)
+    ).all()
+    return VideoListOut(
+        items=items,
+        total=total,
+        page=page,
+        page_count=page_count,
+        status_counts={name: count for name, count in status_counts},
+    )
 
 
 @router.get("/videos/subtitle-styles", response_model=list[SubtitleStyleOut])

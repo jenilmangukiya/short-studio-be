@@ -325,7 +325,7 @@ def test_existing_legacy_video_with_null_style_fields_preserved_and_prompt_parit
     # 2. Verify summary in list_videos returns None
     list_resp = client.get(f"/channels/{test_channel.id}/videos")
     assert list_resp.status_code == 200
-    summary = next(v for v in list_resp.json() if v["id"] == str(legacy_video.id))
+    summary = next(v for v in list_resp.json()["items"] if v["id"] == str(legacy_video.id))
     assert summary["visual_style_id"] is None
     assert summary["visual_style_version"] is None
 
